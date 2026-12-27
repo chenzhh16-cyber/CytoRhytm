@@ -99,6 +99,67 @@ struct MapWorkbench: View {
     }
 }
 
+// The renderer assigns nine discrete colors in padded, transformed space.
+// The outer ticks mark the observed extrema, slightly inside that padding.
+struct MapScaleBar: View {
+    let scale: MapColorScale
+    private var labels: [String] {
+        for precision in 4...9 {
+            let text = scale.values.map { value in
+                if (0.001..<1e7).contains(abs(value)) {
+                    return value.formatted(.number.precision(.significantDigits(1...precision)))
+                }
+                return String(format:"%.*g",precision,value)
+            }
+            if Set(text).count == text.count { return text }
+        }
+        return scale.values.map { String($0) }
+    }
+    var body: some View {
+        let ticks = labels
+        Canvas { context, size in
+            let colors = LinkedMap.gradient
+            let single = ticks.count == 1
+            let font = Font.system(size:11.5,design:.monospaced)
+            let text = ticks.map { context.resolve(Text($0).font(font).foregroundColor(Theme.ink)) }
+            let maxWidth = text.map { $0.measure(in:size).width }.max() ?? 0
+            let margin = ceil(maxWidth/2)
+            let width = max(1,size.width-2*margin)
+            let n = single ? 1 : colors.count
+            for i in 0..<n {
+                let left = margin+width*CGFloat(i)/CGFloat(n)
+                let right = margin+width*CGFloat(i+1)/CGFloat(n)
+                let rgb = colors[single ? colors.count/2 : i]
+                context.fill(Path(CGRect(x:left,y:0,width:right-left,height:9)),with:.color(Color(plotRGB:rgb)))
+            }
+            let span = width*(1-2*scale.inset)
+            let step = span >= (maxWidth+8)*4 ? 1 : span >= (maxWidth+8)*2 ? 2 : 4
+            for j in stride(from:0,to:ticks.count,by:step) {
+                let x = margin+width*scale.inset+span*CGFloat(j)/4
+                context.fill(Path(CGRect(x:x-0.5,y:9,width:1,height:4)),with:.color(Theme.muted))
+                context.draw(text[j],at:CGPoint(x:x,y:14),anchor:.top)
+            }
+        }.frame(height:30).accessibilityLabel(ticks.joined(separator:", "))
+    }
+}
+
+struct MapChannelLegend: View {
+    @ObservedObject var m: Workspace
+    let scale: MapColorScale
+    var body: some View {
+        let channel = m.label(scale.channel)
+        HStack(spacing:16) {
+            VStack(alignment:.leading,spacing:2) {
+                Text(channel).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(channel)
+                Text(m.scaleName(scale.scale) + m.tr(" · All fitted events"," · 全部拟合事件")).supporting()
+            }
+            MapScaleBar(scale:scale).frame(width:460)
+        }.frame(height:42)
+            .help(m.tr("Ticks show channel values. Both plots use the same scale across all fitted tubes.",
+                       "刻度为通道数值。两图共用全部拟合样本的色阶，切换样本或高亮时保持不变。"))
+    }
+}
+
 struct MapResults: View {
     @ObservedObject var m: Workspace
     @State private var showGroups = false
@@ -186,11 +247,6 @@ struct MapResults: View {
                         Text(m.tr("\(map.outside) offscreen","图外 \(map.outside) 个"))
                             .font(.system(size:11)).foregroundStyle(.orange).fixedSize()
                     }
-                    if !filter.color.isEmpty && filter.color != MapFilter.byCluster {
-                        LinearGradient(colors:LinkedMap.gradient.map(palette),startPoint:.leading,endPoint:.trailing)
-                            .frame(width:58,height:6).clipShape(Capsule())
-                            .help(m.tr("Low to high","从低到高"))
-                    }
                     if run.details.count >= 1000 {
                         Button { m.filterMap { $0.zoomed.toggle() } } label: {
                             Image(systemName:filter.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass")
@@ -234,6 +290,8 @@ struct MapResults: View {
                 ScrollView(.horizontal) {
                     ClusterLegend(m:m,map:map).padding(.horizontal,17)
                 }.frame(height:25)
+            } else if let scale = map.rows.colorScale {
+                MapChannelLegend(m:m,scale:scale).padding(.horizontal,22)
             }
             HStack(spacing:20) { plot(original:false); plot(original:true) }
                 .padding(.horizontal,17).padding(.bottom,15)

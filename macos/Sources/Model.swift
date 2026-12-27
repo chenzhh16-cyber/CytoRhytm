@@ -470,6 +470,7 @@ struct Figure: Codable, Hashable, Identifiable {
     let xLimits, yLimits: [Double]?
     let histogram, density, full: Bool
     let dots: Double
+    var fitGate: Bool?
     var mode:HistogramMode?
     var overlay:OverlayStyle?
     var map:MapSource?
@@ -481,6 +482,7 @@ struct Figure: Codable, Hashable, Identifiable {
         x = doc.x; y = doc.y
         xScale = doc.scales[x] ?? "linear"; yScale = doc.scales[y] ?? "linear"
         xLimits = doc.ranges?[x]; yLimits = doc.ranges?[y]
+        fitGate = doc.fitGate
         histogram = doc.isHistogram; density = doc.density; full = doc.fullRange == true; dots = doc.dotSize
     }
     // Two plot views can show the same data on different layout pages.
@@ -501,6 +503,7 @@ struct Figure: Codable, Hashable, Identifiable {
         d.ranges = ranges.isEmpty ? nil : ranges
         if histogram { d.histogramMode = mode }
         d.isHistogram = histogram; d.density = density; d.fullRange = full ? true : nil
+        d.fitGate = fitGate
         d.pointSize = dots == 1 ? nil : dots
         return d
     }
@@ -547,6 +550,8 @@ struct Project: Codable, Equatable {
     var wspSource: String?
     var wspReview: [String]?
     var fullRange: Bool?
+    // This view temporarily overrides the tube range and any manual limits.
+    var fitGate: Bool?
     var scales: [String:String] = [:]
     var gates: [Gate] = []
     var tubeGates: [String:TubeStrategy]?
@@ -846,6 +851,11 @@ struct Sample: Decodable {
     var label: String { (file as NSString).deletingPathExtension }
 }
 struct Tick: Decodable { let label: String; let position: Double }
+struct MapColorScale: Decodable, Equatable {
+    let channel, scale: String
+    let values: [Double]
+    let inset: Double
+}
 struct Domain: Decodable {
     let low, high: Double
     let minimum, maximum: Double
@@ -863,8 +873,12 @@ struct Frame: Decodable {
     let channels: [Channel]
     let x, y: String
     let scales: [String:String]
+    let pointToken: String?
     var points = Data()
-    enum CodingKeys: String, CodingKey { case histogram, pointCount, axes, count, samples, channels, x, y, scales }
+    func outsideCount(histogram showingHistogram: Bool) -> Int {
+        count - (showingHistogram ? histogram.reduce(0,+) : pointCount)
+    }
+    enum CodingKeys: String, CodingKey { case histogram, pointCount, axes, count, samples, channels, x, y, scales, pointToken }
     func applying(to original: Project) -> Project {
         var doc = original
         doc.fingerprints = samples.map(\.sha)

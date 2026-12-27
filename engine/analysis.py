@@ -5,7 +5,7 @@ from math import isfinite
 import numpy as np
 from flowutils import compensate, transforms
 
-from .fcs import AnalysisError, Sample
+from .fcs import AnalysisError, Sample, freeze_correction
 
 
 def fields(obj, allowed, context, required=()):
@@ -164,6 +164,7 @@ def prepare(sample: Sample, compensation, scales, *, time_axis=None):
                 # Start at acquisition ticks. sample.acquired already includes TIMESTEP.
                 corrected[:,i] = sample.raw[:,i] * gain
             fields(scales, sample.detectors, "变换通道")
+            corrected = freeze_correction(corrected)
             values = corrected.copy() if scales else corrected
             for name, rule in scales.items():
                 i = sample.detectors.index(name)

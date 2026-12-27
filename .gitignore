@@ -15,6 +15,9 @@ __pycache__/
 .env.*
 *.pem
 *.key
+*.[pP]12
+*.[pP][fF][xX]
+*.[pP]8
 *.wsp
 *.csv
 *.npz

@@ -79,6 +79,16 @@ struct ParentPreview {
     let histogram: [Int]?
 }
 
+// Only the progress row observes frequent training updates, not the plots and tables.
+final class AnalysisActivity: ObservableObject {
+    let name: String
+    @Published var update: AnalysisProgress
+    init(_ name: String, _ update: AnalysisProgress) {
+        self.name = name
+        self.update = update
+    }
+}
+
 final class Workspace: ObservableObject {
     @Published var language = InterfaceLanguage.launch
     var languageDidChange: (() -> Void)?
@@ -96,6 +106,7 @@ final class Workspace: ObservableObject {
         language = value; note = ""; languageDidChange?()
     }
     let bridge = Bridge()
+    let trainingBridge = Bridge(background:true)
     var matrixDraft: Adjustment?
     func warmUp() {
         bridge.warmUp()
@@ -121,6 +132,7 @@ final class Workspace: ObservableObject {
     var showMain: (() -> Void)?
     var report: Report? { project.reportFor(panel) }
     @Published var showingExcel = false
+    @Published var showingGitHub = false
     @Published var cleaning = false
     @Published var overlayDraft:Figure?
     @Published private(set) var gateProjection: GateProjection?
@@ -137,6 +149,10 @@ final class Workspace: ObservableObject {
     @Published var polygon: [CGPoint] = []
     @Published var draft: Gate?
     @Published var busy: String?
+    @Published private var foregroundActivity: AnalysisActivity?
+    @Published private var trainingActivity: AnalysisActivity?
+    var analysisActivity: AnalysisActivity? { foregroundActivity ?? trainingActivity }
+    var training: Bool { trainingActivity != nil }
     @Published var note = ""
     @Published var failure: String?
     @Published var savedURL: URL?
@@ -169,6 +185,7 @@ final class Workspace: ObservableObject {
             let result = Result { try work(token) }
             DispatchQueue.main.async {
                 guard self.bridge.ticket() == token else { return }
+                if self.foregroundActivity != nil { self.foregroundActivity = nil }
                 self.busy = nil
                 switch result {
                 case .success(let value):
@@ -182,10 +199,86 @@ final class Workspace: ObservableObject {
             }
         }
     }
+    func analysisProgress(_ name: String, _ token: Int, worker:Bridge? = nil) -> (AnalysisProgress) -> Void {
+        let engine = worker ?? bridge
+        let notify: (AnalysisProgress) -> Void = { update in
+            DispatchQueue.main.async {
+                guard engine.ticket() == token else { return }
+                if engine === self.trainingBridge {
+                    guard let activity = self.trainingActivity else { return }
+                    if activity.name == name { activity.update = update }
+                    else { self.trainingActivity = AnalysisActivity(name, update) }
+                } else if self.busy != nil {
+                    if let activity = self.foregroundActivity, activity.name == name {
+                        activity.update = update
+                    } else { self.foregroundActivity = AnalysisActivity(name, update) }
+                }
+            }
+        }
+        notify(AnalysisProgress(stage:"prepare"))
+        return notify
+    }
+
+    // The training worker has its own pipes, scratch directory and cancellation
+    // generation. Navigation and gate edits keep using the interactive worker.
+    private func train<T>(_ name:String, work:@escaping (Bridge,Int) throws -> T,
+                          apply:@escaping (T,Bool) -> Void) {
+        guard !training, busy == nil, !importing else {return}
+        let snapshot = project, initialPanel = panel, view = viewport
+        let worker = trainingBridge, token = worker.ticket()
+        trainingActivity = AnalysisActivity(name,AnalysisProgress(stage:"prepare"))
+        note = ""
+        worker.queue.async {
+            let result = Result { try work(worker,token) }
+            DispatchQueue.main.async {
+                self.finishTraining(result,token,snapshot,initialPanel,view,apply)
+            }
+        }
+    }
+
+    private func finishTraining<T>(_ result:Result<T,Error>, _ token:Int, _ before:Project,
+                                   _ origin:Panel, _ view:UUID, _ apply:@escaping (T,Bool)->Void) {
+        guard training, trainingBridge.ticket() == token else {return}
+        // A foreground render owns an earlier project snapshot until it commits.
+        guard busy == nil, !importing, gateNaming == nil else {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.05) {
+                self.finishTraining(result,token,before,origin,view,apply)
+            }
+            return
+        }
+        trainingBridge.cancel() // release the second copy of the panel and MLX
+        trainingActivity = nil
+        guard project.fingerprints == before.fingerprints, project.paths == before.paths,
+              project.mode == before.mode, project.residual == before.residual,
+              project.wspMatrices == before.wspMatrices, project.wspTime == before.wspTime else {
+            staleTraining()
+            return
+        }
+        switch result {
+        case .failure(let e): failure = e.localizedDescription
+        case .success(let output):
+            apply(output, panel == origin && view == viewport && project == before &&
+                  polygon.isEmpty && draft == nil)
+        }
+    }
+    private func staleTraining() {
+        note = tr("Analysis inputs changed. Run again to update the result.",
+                  "分析数据或父门已更改，未采用旧结果，请重新计算。")
+    }
+    func cancelTraining() {
+        guard training else { return }
+        trainingBridge.cancel()
+        trainingActivity = nil
+        note = tr("Cancelled. Previous results retained.","已取消，保留上一次结果")
+    }
+    func cancelActivity() {
+        if foregroundActivity != nil { cancel() } else { cancelTraining() }
+    }
     func cancel() {
-        guard busy != nil else { return }
+        guard busy != nil else { cancelTraining(); return }
         if importing { batch = nil }
         bridge.cancel()
+        foregroundActivity = nil
         busy = nil; note = self.tr("Cancelled. Previous results retained.","已取消，保留上一次结果")
         clearDraft()
     }
@@ -210,7 +303,7 @@ final class Workspace: ObservableObject {
         clearDraft(); planeTool = next
     }
     func shortcut(_ event: NSEvent) -> Bool {
-        guard frame != nil, busy == nil, failure == nil, gateNaming == nil, !showingExcel else { return false }
+        guard frame != nil, busy == nil, failure == nil, gateNaming == nil, !showingExcel, !showingGitHub else { return false }
         let editor = event.window?.firstResponder as? NSTextView
         let mods = event.modifierFlags.intersection([.command,.control,.option,.shift])
         if editor == nil, mods == [.command], panel == .clusters, !editingExploration,
@@ -382,10 +475,16 @@ final class Workspace: ObservableObject {
     }
     func setFullRange(_ full: Bool) {
         var doc = project
+        doc.fitGate = nil
         doc.fullRange = full ? true : nil
         doc.ranges?[doc.x] = nil
         if !doc.isHistogram { doc.ranges?[doc.y] = nil }
         if doc.ranges?.isEmpty == true { doc.ranges = nil }
+        if doc != project { load(doc,edit:true) }
+    }
+    func setGateFit(_ enabled: Bool) {
+        var doc = project
+        doc.fitGate = enabled ? true : nil
         if doc != project { load(doc,edit:true) }
     }
     func applyMatrix(_ matrix: Adjustment) {
@@ -454,8 +553,10 @@ final class Workspace: ObservableObject {
     }
     func configureAxes(_ names: [String], _ scales: [String], _ limits: [[Double]?]) {
         var doc = project
+        if limits.contains(where: { $0 != nil }) { doc.fitGate = nil }
         var ranges = doc.ranges ?? [:]
         for i in names.indices {
+            if doc.fitGate == true && doc.scales[names[i]] == scales[i] { continue }
             doc.scales[names[i]] = scales[i]
             ranges[names[i]] = limits[i]
         }
@@ -466,12 +567,7 @@ final class Workspace: ObservableObject {
         configureAxis(axis,scale:value,limits:nil)
     }
     func configureAxis(_ axis: String, scale: String, limits: [Double]?) {
-        var d = project
-        d.scales[axis] = scale
-        var ranges = d.ranges ?? [:]
-        ranges[axis] = limits
-        d.ranges = ranges.isEmpty ? nil : ranges
-        if d != project { load(d, edit:true) }
+        configureAxes([axis],[scale],[limits])
     }
     func resizePlot(zoom: Double, dots: Double) {
         guard let frame, busy == nil else { return }
@@ -639,7 +735,7 @@ final class Workspace: ObservableObject {
         guard !importing, busy == nil, discardOK() else { return }
         closeMap()
         boardWindow?.orderOut(nil); tiles = [:]; layouts = [:]; layoutIssues = [:]
-        bridge.cancel(); frame = nil; image = nil; parentPreview = nil; project = Project()
+        cancelTraining(); bridge.cancel(); frame = nil; image = nil; parentPreview = nil; project = Project()
         gateProjection = nil; projectionError = nil
         matrixDraft = nil; lastSaved = project; savedURL = nil; history = []; gateNaming = nil; clearDraft(); note = ""; exportURL = nil
         warmUp()
@@ -767,6 +863,7 @@ final class Workspace: ObservableObject {
         guard discardOK() else {return}
         do {
             let d = try Project.open(url)
+            cancelTraining()
             load(d) {
                 self.matrixDraft = nil
                 self.panel = .gating
@@ -817,35 +914,40 @@ extension Workspace {
         if let last = project.embeddingIndex { displayMap(last) }
     }
     private func makeMap(_ doc: Project, _ run: Embedding, _ index: Int, _ filter: MapFilter,
-                         _ previous: LinkedMap?, _ token: Int, groups:Set<Int>? = nil) throws -> LinkedMap {
+                         _ previous: LinkedMap?, _ token: Int, groups:Set<Int>? = nil, worker:Bridge? = nil) throws -> LinkedMap {
+        let bridge = worker ?? self.bridge
         var sourceDoc = doc
         sourceDoc.x = filter.x; sourceDoc.y = filter.y
         sourceDoc.focus = filter.gate ?? "All"
         sourceDoc.selected = run.options.indices[0]
-        let points: Data
+        let rows: LinkedRows
         if let previous, previous.filter.x == filter.x, previous.filter.y == filter.y,
            previous.filter.color == filter.color, previous.filter.gate == filter.gate {
-            points = previous.source
-        } else { points = try bridge.link(sourceDoc,run,filter.color == MapFilter.byCluster ? "" : filter.color,token) }
+            rows = previous.rows
+        } else { rows = try bridge.link(sourceDoc,run.keys,filter.color == MapFilter.byCluster ? "" : filter.color,token) }
         let normalized: [SIMD2<Float>]
         if let previous, previous.filter.zoomed == filter.zoomed { normalized = previous.normalized }
         else { normalized = try LinkedMap.normalize(run,zoomed:filter.zoomed) }
         let clusters = try previous?.clusterIDs ?? LinkedMap.currentLabels(run,doc,bridge:bridge,token:token)
-        return try LinkedMap.render(index:index,run:run,filter:filter,source:points,clusters:clusters,normalized:normalized,groups:groups)
+        return try LinkedMap.render(index:index,run:run,filter:filter,rows:rows,clusters:clusters,normalized:normalized,groups:groups)
     }
     func fitMap(_ options: FitOptions) {
         let doc = project
         let index = doc.embeddings?.count ?? 0
         let filter = MapFilter(x:doc.x,y:doc.y)
-        job(tr("Fitting UMAP on Metal","正在使用 Metal 拟合 UMAP")) { token in
-            let run = try self.bridge.fit(doc,options,token)
-            let map = try self.makeMap(doc,run,index,filter,nil,token)
+        train("UMAP") { worker, token in
+            let run = try worker.fit(doc,options,token,progress:self.analysisProgress("UMAP",token,worker:worker))
+            let map = try self.makeMap(doc,run,index,filter,nil,token,worker:worker)
             return (run,map)
-        } apply: { run,map in
-            self.project.embeddings = (doc.embeddings ?? []) + [run]
-            self.project.selectedEmbedding = run.id
-            self.panel = .umap; self.editingExploration = false; self.population = nil
-            self.linked = map
+        } apply: { result, present in
+            let (run,map) = result
+            guard run.current(self.project) else { self.staleTraining(); return }
+            self.project.embeddings = (self.project.embeddings ?? []) + [run]
+            if present {
+                self.project.selectedEmbedding = run.id
+                self.panel = .umap; self.editingExploration = false; self.population = nil
+                self.linked = map
+            }
             self.note = self.tr("UMAP added to project","UMAP 已加入项目")
         }
     }
@@ -1303,6 +1405,7 @@ extension Workspace {
         }
     }
     func adoptWorkspace(_ sourceProject:Project, source:URL, review:[String]) {
+        cancelTraining()
         var doc = sourceProject
         doc.schema = 4; doc.wspSource = source.lastPathComponent; doc.wspReview = review
         load(doc) {
@@ -1318,31 +1421,64 @@ extension Workspace {
         return PopulationFilter(x:names.first ?? doc.x,y:names.dropFirst().first ?? doc.y,marker:names.first ?? doc.x)
     }
 
+    // A previous map is optional when viewing clusters. Surface refit failures
+    // without discarding a successful cluster-only analysis.
+    private func refreshOptionalMap(_ doc: inout Project, token: Int, worker:Bridge? = nil) throws -> String? {
+        let bridge = worker ?? self.bridge
+        guard let index = doc.embeddingIndex else { return nil }
+        do {
+            _ = try ensureMap(&doc,index:index,token:token,worker:bridge)
+            return nil
+        } catch {
+            guard bridge.ticket() == token else { throw CancellationError() }
+            return error.localizedDescription
+        }
+    }
+
     func runExplore(_ options:AnalysisOptions?, _ fit:FitOptions?) {
         guard let options else { if let fit { fitMap(fit) }; return }
         let before = project
         let title = options.method + (fit == nil ? "" : " + UMAP")
-        job(tr("Running ","正在运行 ") + title) { token in
+        train(title) { worker,token in
             var doc = before
-            let report = try self.bridge.analyze(doc,options,token)
+            let method = fit == nil ? options.method : "1/2 · " + options.method
+            let report = try worker.analyze(doc,options,token,progress:self.analysisProgress(method,token,worker:worker))
             let name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k)"
             let run = ClusterRun(report,doc,name:name)
             doc.clusterRuns = (doc.clusterRuns ?? []) + [run]
             doc.selectedCluster = run.id; doc.schema = max(5,doc.schema)
             if let fit {
-                let map = try self.bridge.fit(doc,fit,token)
+                let map = try worker.fit(doc,fit,token,progress:self.analysisProgress("2/2 · UMAP",token,worker:worker))
                 doc.embeddings = (doc.embeddings ?? []) + [map]
                 doc.selectedEmbedding = map.id
             }
-            if let index = doc.embeddingIndex, fit == nil {
-                _ = try? self.ensureMap(&doc,index:index,token:token)
-            }
+            let issue = fit == nil ? try self.refreshOptionalMap(&doc,token:token,worker:worker) : nil
             let filter = self.initialFilter(doc,run)
-            return try (doc,PopulationLink.make(doc,filter:filter,previous:nil,bridge:self.bridge,token:token))
-        } apply: { doc, link in
-            self.project = doc; self.population = link; self.linked = nil
-            self.panel = .clusters; self.editingExploration = false
-            self.note = self.tr("Analysis saved in project","分析结果已加入项目")
+            return try (doc,PopulationLink.make(doc,filter:filter,previous:nil,bridge:worker,token:token),issue)
+        } apply: { result, present in
+            let (doc,link,issue) = result
+            guard let run = doc.cluster, run.current(self.project),
+                  fit == nil || doc.embeddings?.last?.current(self.project) == true else {
+                self.staleTraining()
+                return
+            }
+            if present {
+                self.project = doc; self.population = link; self.linked = nil
+                self.panel = .clusters; self.editingExploration = false
+            } else {
+                // Append only the new results. Never replace intervening edits,
+                // brushes, tables, selection, or the user's current panel.
+                self.project.clusterRuns = (self.project.clusterRuns ?? []) + [run]
+                self.project.schema = max(5,self.project.schema)
+                if fit != nil, let map = doc.embeddings?.last {
+                    self.project.embeddings = (self.project.embeddings ?? []) + [map]
+                }
+            }
+            if let issue {
+                self.note = self.tr("Clusters saved · UMAP refit failed · ","分群已加入项目，UMAP 重算失败 · ") + self.message(issue)
+            } else {
+                self.note = self.tr("Analysis saved in project","分析结果已加入项目")
+            }
         }
     }
 
@@ -1362,12 +1498,11 @@ extension Workspace {
         let doc = next, target = filter
         job(tr("Linking populations","正在回查群体")) { token in
             var current = doc
-            if let index = current.embeddingIndex {
-                _ = try? self.ensureMap(&current,index:index,token:token)
-            }
-            return try (current,PopulationLink.make(current,filter:target,previous:previous,bridge:self.bridge,token:token))
-        } apply: { current,result in
+            let issue = try self.refreshOptionalMap(&current,token:token)
+            return try (current,PopulationLink.make(current,filter:target,previous:previous,bridge:self.bridge,token:token),issue)
+        } apply: { current,result,issue in
             self.project = current; self.population = result
+            if let issue { self.note = self.tr("UMAP refit failed · ","UMAP 重算失败 · ") + self.message(issue) }
         }
     }
 

@@ -1,5 +1,64 @@
 import SwiftUI
 
+private struct AnalysisBar: ProgressViewStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GeometryReader { bounds in
+            Capsule().fill(Theme.pale).overlay(alignment:.leading) {
+                Capsule().fill(Theme.green)
+                    .frame(width:bounds.size.width * (configuration.fractionCompleted ?? 0))
+            }
+        }.frame(height:7)
+    }
+}
+
+private struct AnalysisProgressRow: View {
+    let m: Workspace
+    @ObservedObject var activity: AnalysisActivity
+
+    private var stage: String {
+        switch activity.update.stage {
+        case "prepare": return m.tr("Preparing samples and gates…","正在准备样本与门控…")
+        case "sample": return m.tr("Selecting events…","正在选取事件…")
+        case "features": return m.tr("Reading channel columns","提取通道数据列")
+        case "scale": return m.tr("Preprocessing features…","正在预处理特征…")
+        case "umapInit": return m.tr("Building the neighbor graph and initializing…","正在构建近邻图并初始化坐标…")
+        case "umapEpochs": return m.tr("Optimization epochs","坐标优化轮数")
+        case "som": return m.tr("Training steps","训练步数")
+        case "kmeans": return m.tr("Iterations","迭代轮数")
+        case "meta": return m.tr("Grouping SOM nodes…","正在合并 SOM 节点…")
+        case "assign": return m.tr("Assigning all events…","正在为全部事件分群…")
+        case "agreement": return m.tr("Comparing partitions…","正在比较分群一致性…")
+        case "profiles": return m.tr("Summarizing populations…","正在汇总群体特征…")
+        case "medians": return m.tr("Marker medians","计算标记中位数")
+        case "write": return m.tr("Writing results…","正在写入结果…")
+        case "finish": return m.tr("Validating and linking results…","正在校验并关联结果…")
+        default: return m.tr("Processing…","正在处理…")
+        }
+    }
+
+    var body: some View {
+        let update = activity.update
+        HStack(spacing:14) {
+            Text(activity.name).fontWeight(.semibold).foregroundStyle(Theme.ink)
+            if let run = update.run, let runs = update.runs {
+                Text(m.tr("Seed \(run) of \(runs)","随机种子 \(run)/\(runs)"))
+            }
+            Text(stage).lineLimit(1)
+            Spacer(minLength:0)
+            if let value = update.fraction, let current = update.current, let total = update.total {
+                Text("\(current) / \(total)").foregroundStyle(Theme.ink)
+                ProgressView(value:value).progressViewStyle(AnalysisBar()).frame(width:250)
+                    .accessibilityLabel(stage).accessibilityValue("\(current) / \(total)")
+            } else {
+                ProgressView().progressViewStyle(.linear).frame(width:250)
+                    .accessibilityLabel(stage)
+            }
+            Button(m.tr("Cancel","取消"),action:m.cancelActivity).buttonStyle(.plain)
+                .foregroundStyle(Theme.green).keyboardShortcut(.cancelAction)
+        }.font(.system(size:12.5)).monospacedDigit().fixedSize(horizontal:false,vertical:true)
+    }
+}
+
 struct Workbench: View {
     @ObservedObject var m: Workspace
     @State private var targeted = false
@@ -26,13 +85,15 @@ struct Workbench: View {
                     Button(m.tr("Open Layout","打开排图")) { m.navigate(.layout) }
                 }
                 .padding(.trailing,10)
-            GateBar(m:m,frame:f)
+            GateBar(m:m)
             }
         }.canvasPane()
     }
     private var footer: some View {
         HStack(spacing:10) {
-            if let task = m.batch {
+            if let activity = m.analysisActivity {
+                AnalysisProgressRow(m:m,activity:activity)
+            } else if let task = m.batch {
                 ProgressView(value:Double(task.next),total:Double(task.urls.count)).frame(width:92)
                 Text(m.tr("Reading tubes","读取样本") + "  \(task.next) / \(task.urls.count)").monospacedDigit()
                 Button(m.tr("Stop","停止"),action:m.stopImport).buttonStyle(.plain).foregroundStyle(Theme.green)
@@ -49,8 +110,8 @@ struct Workbench: View {
                         .buttonStyle(.plain).foregroundColor(Theme.green)
                 }
             }
-            Spacer()
-            if let f = m.frame, let s = m.sample {
+            if m.analysisActivity == nil { Spacer() }
+            if m.analysisActivity == nil, let f = m.frame, let s = m.sample {
 
                 if m.project.wspSource != nil {
                     Button {m.showImportReview()} label: {Label("WSP",systemImage:"info.circle")}
@@ -131,6 +192,7 @@ struct Workbench: View {
                 if let f = m.frame { OverlayEditor(m:m,frame:f,original:figure) }
             }
             .sheet(isPresented:$m.showingExcel) { ExcelExportDialog(m:m) }
+            .sheet(isPresented:$m.showingGitHub) { GitHubUpdateSheet(m:m) }
             .alert(m.tr("Couldn’t complete the operation","无法完成操作"),isPresented:Binding(get:{ m.failure != nil },set:{ if !$0 { m.failure = nil } })) {
                 if let detail = m.failure, m.message(detail) != detail {
                     Button(m.tr("Copy details","复制详情")) {

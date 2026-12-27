@@ -6,6 +6,11 @@ final class Raster {
     private let device = MTLCreateSystemDefaultDevice()
     private var bin, shade: MTLComputePipelineState?
     private var queue: MTLCommandQueue?
+    // Only touched on the serial rendering queue, after completion of the
+    // previous command buffer. CGImages always own a copy of the result.
+    private var sourceBuffer, histogramBuffer, outputBuffer: MTLBuffer?
+    private var sourceToken: String?
+    private var images: [(token:String, width:Int, density:Bool, radius:Double, image:CGImage, backend:String)] = []
     private(set) var backend = "CPU"
     // Identical color stops for Metal, CPU and the legend.
     static let ramp: [SIMD4<Float>] = [
@@ -70,25 +75,49 @@ final class Raster {
     func image(_ frame: Frame, density: Bool, thumbnail: Bool = false, pointSize: Double = 1) -> CGImage? {
         let w = thumbnail ? 512 : (density ? 1024 : 1408), h = w
         guard frame.pointCount > 0 else { return nil }
+        if let key = frame.pointToken, let hit = images.last(where: {
+            $0.token == key && $0.width == w && $0.density == density && $0.radius == pointSize
+        }) {
+            backend = hit.backend
+            return hit.image
+        }
         let rgba: Data
         if let data = metal(frame, w, h, density, Float(pointSize)) {
             backend = "Metal"; rgba = data
         } else {
             backend = "CPU"; rgba = fallback(frame, w, h, density, Float(pointSize))
         }
-        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
+        let result = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
                        bytesPerRow: w*4, space: CGColorSpace(name:CGColorSpace.sRGB)!,
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                        provider: CGDataProvider(data: rgba as CFData)!, decode: nil,
                        shouldInterpolate: true, intent: .defaultIntent)
+        if let key = frame.pointToken, let result {
+            if images.count >= 4 { images.removeFirst() }
+            images.append((key,w,density,pointSize,result,backend))
+        }
+        return result
     }
     private func metal(_ f: Frame, _ w: Int, _ h: Int, _ density: Bool, _ radius: Float) -> Data? {
-        guard let gpu = device, let bin, let shade, let cmd = queue?.makeCommandBuffer(),
-              let hist = gpu.makeBuffer(length:w*h*4, options:.storageModePrivate),
-              let output = gpu.makeBuffer(length:w*h*4, options:.storageModeShared),
-              let src = f.points.withUnsafeBytes({ gpu.makeBuffer(bytes:$0.baseAddress!, length:$0.count, options:.storageModeShared) }),
+        guard let gpu = device, let bin, let shade, let cmd = queue?.makeCommandBuffer() else { return nil }
+        let pixels = w*h*4
+        if (histogramBuffer?.length ?? 0) < pixels {
+            histogramBuffer = gpu.makeBuffer(length:pixels, options:.storageModePrivate)
+        }
+        if (outputBuffer?.length ?? 0) < pixels {
+            outputBuffer = gpu.makeBuffer(length:pixels, options:.storageModeShared)
+        }
+        if (sourceBuffer?.length ?? 0) < f.points.count {
+            sourceBuffer = gpu.makeBuffer(length:f.points.count, options:.storageModeShared)
+            sourceToken = nil
+        }
+        guard let hist = histogramBuffer, let output = outputBuffer, let src = sourceBuffer,
               let clear = cmd.makeBlitCommandEncoder() else { return nil }
-        clear.fill(buffer: hist, range: 0..<hist.length, value: 0)
+        if sourceToken == nil || sourceToken != f.pointToken {
+            f.points.copyBytes(to:src.contents().assumingMemoryBound(to:UInt8.self), count:f.points.count)
+            sourceToken = f.pointToken
+        }
+        clear.fill(buffer: hist, range: 0..<pixels, value: 0)
         clear.endEncoding()
         var params = SIMD4<UInt32>(UInt32(w), UInt32(h), UInt32(f.pointCount), UInt32((radius*100).rounded())*2 + (density ? 1 : 0))
         for i in 0...1 {
@@ -106,7 +135,7 @@ final class Raster {
         }
         cmd.commit(); cmd.waitUntilCompleted()
         guard cmd.status == .completed else { return nil }
-        return Data(bytes:output.contents(), count:output.length)
+        return Data(bytes:output.contents(), count:pixels)
     }
     private func fallback(_ f: Frame, _ w: Int, _ h: Int, _ density: Bool, _ radius: Float) -> Data {
         var coverage = Array(repeating: Float.zero, count:w*h)

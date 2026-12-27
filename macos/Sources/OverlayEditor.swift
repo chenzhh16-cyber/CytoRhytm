@@ -44,12 +44,12 @@ extension Workspace {
     // A single raw range and transform per axis are essential. Re-bin all traces
     // after taking the union of the automatic ranges, preserving manual limits.
     func overlayTile(_ docs:[Project],token:Int,large:Bool) throws -> BoardTile {
-        var limits = docs[0].ranges ?? [:]
+        var limits = docs[0].fitGate == true ? [:] : docs[0].ranges ?? [:]
         let names = docs[0].isHistogram ? [docs[0].x] : [docs[0].x,docs[0].y]
         if docs.count > 1 && names.contains(where:{limits[$0] == nil}) {
             for d in docs {
                 let axes = try bridge.render(d,token).axes
-                for (j,key) in names.enumerated() where d.ranges?[key] == nil {
+                for (j,key) in names.enumerated() where d.fitGate == true || d.ranges?[key] == nil {
                     let a = axes[j]
                     limits[key] = [min(limits[key]?.first ?? a.minimum,a.minimum),
                                    max(limits[key]?.last ?? a.maximum,a.maximum)]
@@ -58,6 +58,7 @@ extension Workspace {
         }
         var tiles = [BoardTile]()
         for var d in docs {
+            if docs.count > 1 { d.fitGate = nil }
             d.ranges = limits.isEmpty ? nil : limits
             tiles.append(try makeTile(d,token,large:large))
         }

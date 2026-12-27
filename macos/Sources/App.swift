@@ -95,7 +95,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if workspace.busy != nil { workspace.cancel() }
         closing = workspace.discardOK()
-        if closing { workspace.boardWindow?.close() }
+        if closing { workspace.cancelTraining(); workspace.boardWindow?.close() }
         return closing
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -103,7 +103,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if workspace.busy != nil { workspace.cancel() }
         return (closing || workspace.discardOK()) ? .terminateNow : .terminateCancel
     }
-    func applicationWillTerminate(_ notification: Notification) { workspace.bridge.shutdown() }
+    func applicationWillTerminate(_ notification: Notification) { workspace.trainingBridge.shutdown(); workspace.bridge.shutdown() }
 
     @objc private func showAbout() {
         let paragraph = NSMutableParagraphStyle()
@@ -139,6 +139,8 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let app = section("CytoRhytm")
         app.addItem(withTitle:workspace.tr("About CytoRhytm","关于 CytoRhytm"),action:#selector(showAbout),keyEquivalent:"").target = self
+        app.addItem(withTitle:workspace.tr("Check GitHub for Updates…","检查 GitHub 更新…"),
+                    action:#selector(checkGitHub),keyEquivalent:"").target = self
         #if CYTO_UPDATES
         app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
                     action:#selector(SPUStandardUpdaterController.checkForUpdates(_:)),keyEquivalent:"").target = updates
@@ -192,6 +194,10 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               Panel.allCases.indices.contains(sender.tag) else {return}
         workspace.navigate(Panel.allCases[sender.tag])
     }
+    @objc func checkGitHub() {
+        guard window.attachedSheet == nil, workspace.busy == nil else { return }
+        workspace.showingGitHub = true
+    }
     @objc func newProject() { workspace.newProject() }
     @objc func openProject() { workspace.open() }
     @objc func importWSP() { workspace.pickWorkspace() }
@@ -205,6 +211,15 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func histogram() { workspace.showHistogram() }
     @objc func previousTube() { workspace.stepTube(-1) }
     @objc func nextTube() { workspace.stepTube(1) }
+}
+
+extension DesktopDelegate: NSMenuItemValidation {
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(checkGitHub) {
+            return workspace.busy == nil && window?.attachedSheet == nil
+        }
+        return true
+    }
 }
 
 #if CYTO_UPDATES

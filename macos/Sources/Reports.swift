@@ -188,6 +188,9 @@ struct PopulationTable: View {
     let report: Report
     var printed = false
     @State private var search = ""
+    @State private var fullNames = false
+    private var nameWidth: CGFloat { fullNames ? 218 : 132 }
+    private var gateWidth: CGFloat { fullNames ? 152 : 102 }
     private var opts: AnalysisOptions { report.options }
     private var freq: Bool { opts.features.isEmpty }
     private var columns: [StatColumn] {
@@ -200,31 +203,41 @@ struct PopulationTable: View {
     private func cell(_ value: String, width: CGFloat, right: Bool = false) -> some View {
         Text(value).lineLimit(1).truncationMode(.middle).frame(width:width,alignment:right ? .trailing : .leading).help(value)
     }
+    @ViewBuilder private func nameCell(_ value:String, width:CGFloat, full:String? = nil) -> some View {
+        if fullNames {
+            Text(verbatim:full ?? value).lineLimit(nil).fixedSize(horizontal:false,vertical:true)
+                .frame(width:width,alignment:.leading).textSelection(.enabled).padding(.vertical,6)
+        } else {
+            Text(verbatim:value).lineLimit(1).truncationMode(.middle)
+                .frame(width:width,alignment:.leading).help(full ?? value)
+        }
+    }
     private var header: some View {
         HStack(spacing:12) {
-            cell(m.tr("Sample","样本"),width:132)
-            cell(m.tr("Population","群体"),width:102)
-            cell(freq ? m.tr("Parent","父门") : m.tr("Channel","通道"),width:132)
+            cell(m.tr("Sample","样本"),width:nameWidth)
+            cell(m.tr("Population","群体"),width:gateWidth)
+            cell(freq ? m.tr("Parent","父门") : m.tr("Channel","通道"),width:nameWidth)
             ForEach(columns,id:\.self) { c in cell(c.title(m,opts),width:width(c),right:true) }
         }.fontWeight(.medium).foregroundStyle(Theme.muted).frame(height:34).background(.white)
             .overlay(alignment:.bottom){Rectangle().fill(Theme.border).frame(height:1)}
     }
     @ViewBuilder private func entries(_ row: SummaryRow) -> some View {
-        let tube = URL(fileURLWithPath:m.project.paths[row.index]).deletingPathExtension().lastPathComponent
+        let file = URL(fileURLWithPath:m.project.paths[row.index]).lastPathComponent
+        let tube = (file as NSString).deletingPathExtension
         let gate = m.gateLabel(row.gate ?? opts.parent)
         ForEach(0..<(freq ? 1 : opts.features.count),id:\.self) { j in
             let name = freq ? row.parentGate.map(m.gateLabel) ?? "—" : m.label(opts.features[j])
-            if search.isEmpty || (tube+" "+gate+" "+name).localizedCaseInsensitiveContains(search) {
+            if search.isEmpty || (file+" "+gate+" "+name).localizedCaseInsensitiveContains(search) {
                 HStack(spacing:12) {
-                    cell(tube,width:132)
-                    cell(gate,width:102)
-                    cell(name,width:132)
+                    nameCell(tube,width:nameWidth,full:file)
+                    nameCell(gate,width:gateWidth)
+                    nameCell(name,width:nameWidth)
                     ForEach(columns,id:\.self) { c in
                         let absent = row.missing == true || (c.reference.map{row.comparison($0).refMissing == true} ?? false)
                         cell(absent ? m.tr("Missing","无此门") : (row.value(c.key,j,reference:c.reference ?? 0).map(number) ?? "—"),
                              width:width(c),right:true)
                     }
-                }.frame(height:printed ? 31 : 34)
+                }.frame(minHeight:printed ? 31 : 34)
                 .background((freq ? row.index : j) % 2 == 0 ? Color.white : Theme.background.opacity(0.62))
             }
         }
@@ -240,6 +253,10 @@ struct PopulationTable: View {
                 HStack {
                     Text(m.tr("\(opts.indices.count) tubes · \(columns.count) statistics","\(opts.indices.count) 管 · \(columns.count) 项统计")).supporting()
                     Spacer()
+                    Toggle(m.tr("Show full names","显示全名"),isOn:$fullNames)
+                        .toggleStyle(.checkbox).fixedSize()
+                        .help(m.tr("Wrap sample, population and channel names for reading and copying.",
+                                   "样本、群体和通道全名换行显示，可选中复制。"))
                     SearchField(placeholder:m.tr("Filter rows","筛选样本、门或通道"),text:$search).frame(maxWidth:215)
                 }
             }
@@ -259,7 +276,9 @@ struct PopulationTable: View {
                         Section { bodyRows } header: { header }
                     }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-                Text(m.tr("CSV includes the selected statistics for all rows.","CSV 导出本次选中的指标及全部行。")).supporting()
+                Text(m.tr("CSV exports the current table. Excel exports the tables you select.",
+                          "CSV 导出当前表，Excel 可勾选多张表。") + " " + m.statisticsExportNote)
+                    .supporting().fixedSize(horizontal:false,vertical:true)
             }
         }.font(.system(size:printed ? 12 : 12.5)).monospacedDigit()
     }

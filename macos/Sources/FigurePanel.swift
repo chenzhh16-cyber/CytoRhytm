@@ -127,6 +127,8 @@ struct FigurePanel:View {
         if let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
             parts.append(cluster.name)
             if !cluster.current(m.project) {parts.append(m.tr("Original labels","原分群标签"))}
+        } else if let scale = tile.mapCounts?.colorScale {
+            parts.append(m.label(scale.channel)+" · "+m.scaleName(scale.scale))
         } else if map.gradient {parts.append(m.label(map.filter.color))}
         if let hits = tile.mapCounts?.selected {
             let kind = map.groups == nil ? m.tr("Selection","选区") : m.tr("Groups","所选群体")
@@ -148,13 +150,15 @@ struct FigurePanel:View {
                     .overlay {FigureAxes(x:tile.axes[0],y:tile.axes[1],xLabel:"UMAP 1",yLabel:"UMAP 2")}
             } else {
             Image(decorative:image,scale:1).resizable().aspectRatio(1,contentMode:.fit).border(Theme.border)
+                .padding(.leading,56).padding(.trailing,14).padding(.top,7).padding(.bottom,36)
                 .overlay(alignment:.bottom) {
-                    if map.gradient {
-                        LinearGradient(colors:LinkedMap.gradient.map{Color(plotRGB:$0)},startPoint:.leading,endPoint:.trailing)
-                            .frame(width:112,height:6).padding(7)
-                    }
-                }.padding(.leading,56).padding(.trailing,14).padding(.top,7).padding(.bottom,36)
-                .overlay(alignment:.bottom) {Text("UMAP 1").padding(.bottom,4)}
+                    if let scale = tile.mapCounts?.colorScale {
+                        HStack {
+                            Text("UMAP 1").fixedSize()
+                            MapScaleBar(scale:scale)
+                        }.padding(.leading,56).padding(.trailing,14)
+                    } else { Text("UMAP 1").padding(.bottom,4) }
+                }
                 .overlay(alignment:.leading) {Text("UMAP 2").rotationEffect(.degrees(-90))}
                 .font(.system(size:11,weight:.semibold))
             }

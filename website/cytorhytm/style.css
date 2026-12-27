@@ -36,6 +36,11 @@ header::before { content:""; position:absolute; inset:0 0 -16px; z-index:-1; bac
 .bar { height:var(--bar); font-size:15px; font-weight:500 }
 .brand { font-size:23px; letter-spacing:-.04em; font-weight:710; gap:8px }
 [data-theme=dark] .brand img { filter:brightness(2.4) saturate(.6) }
+#nav-labrhytm { display:inline-flex; align-items:center; flex:none; min-height:42px; margin-left:18px; gap:6px; color:var(--green); font-size:17px; font-weight:650; letter-spacing:-.034em }
+#nav-labrhytm::before { content:""; width:1px; height:21px; background:var(--line); margin-right:12px }
+#nav-labrhytm svg { width:17px; height:21px }
+#nav-labrhytm:hover { color:var(--ink) }
+.repo .compact { display:none }
 nav,.controls { margin-left:auto }
 nav { gap:clamp(25px,3.1vw,52px) }
 .controls { font-size:14px; gap:20px }
@@ -79,6 +84,7 @@ p { color:var(--body); line-height:1.7; text-wrap:pretty }
 .actions .pill { min-height:clamp(40px,4.6cqw,60px); padding-inline:1.8cqw }
 .more { font-weight:570; gap:4px }
 .more .icon { width:20px; height:20px }
+.platform a { pointer-events:auto; text-decoration:underline; text-underline-offset:3px; white-space:nowrap }
 .platform { color:var(--body); margin-top:1.18cqw; font-size:clamp(12px,1.25cqw,16px) }
 b { margin-inline:4px }
 .scene { min-height:calc(100svh - var(--bar)); padding-block:clamp(68px,10vh,146px); display:grid; align-items:center }
@@ -163,9 +169,11 @@ footer a { gap:5px }
   .controls { gap:12px }
   nav { gap:20px }
 }
-@media (min-width:1121px) and (max-width:1230px) {
-  nav { gap:20px }
-  .controls { gap:12px }
+@media (min-width:1121px) and (max-width:1420px) {
+  .bar { width:94%; font-size:14px }
+  nav { gap:clamp(16px,calc(6vw - 51px),24px) }
+  .controls { gap:10px }
+  .controls .pill { padding-inline:14px }
 }
 @media (max-width:1120px) {
   #menu { display:grid }
@@ -186,9 +194,18 @@ footer a { gap:5px }
   .libraries { width:min(100%,490px); margin:auto }
   .toolbar { flex-wrap:wrap; justify-content:center }
 }
+@media (min-width:651px) and (max-width:750px) {
+  .bar { width:94% }
+  .controls { gap:8px }
+  .controls .pill { padding-inline:12px }
+}
 @media (max-width:650px) {
   :root { --bar:60px }
+  .bar { width:94% }
   .brand { font-size:20px; gap:5px }
+  #nav-labrhytm { margin-left:10px; font-size:15px; gap:4px }
+  #nav-labrhytm::before { height:17px; margin-right:6px }
+  #nav-labrhytm svg { width:15px; height:18px }
   .brand img { width:24px; height:24px }
   .controls { gap:8px }
   .controls .pill { font-size:12px; min-height:33px; padding:0 12px }
@@ -229,7 +246,8 @@ footer a { gap:5px }
   footer a:last-child { margin-left:auto }
 }
 @media (max-width:375px),(max-height:550px) {
-  .actions .more,.platform { display:none }
+  .actions .more { display:none }
+  .platform { font-size:10px }
   .controls { gap:4px }
   .hero { --size:min(170vw,660px) }
   .hub p,.local-link { font-size:13px }
@@ -248,11 +266,25 @@ footer a { gap:5px }
 @media (prefers-reduced-motion:no-preference) {
   #rotor:not(.dragging) .thumb { transition:transform .42s cubic-bezier(.2,.75,.26,1),box-shadow .2s }
 }
+@media (max-width:460px) {
+  .brand { font-size:17px; gap:4px }
+  .brand img { width:20px; height:20px }
+  #nav-labrhytm { margin-left:7px; font-size:14px; gap:3px }
+  #nav-labrhytm::before { margin-right:4px }
+  .controls { gap:3px }
+  .controls .repo { width:32px; padding:0; background:none; color:var(--ink) }
+  .repo span { display:none }
+  .repo .compact { display:block; width:21px; height:21px }
+}
+@media (max-width:375px) {
+  .brand { font-size:15px }
+  #nav-labrhytm { font-size:13px }
+  .controls { gap:1px }
+  .controls .pill { padding-inline:6px }
+}
 @media (max-width:350px) {
-  .brand { font-size:17px; gap:3px }
-  .brand img { width:21px; height:21px }
-  .controls .pill { padding-inline:9px }
-  .bar { width:94% }
+  .bar { width:96% }
+  #nav-labrhytm svg { display:none }
   .segment button { padding-inline:10px }
   #clusters button { padding-inline:5px }
 }

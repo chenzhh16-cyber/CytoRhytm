@@ -15,7 +15,7 @@ struct TablesBar: View {
             PageStrip(m:m,tabs:tabs,selected:m.project.currentTable?.id,
                       placeholder:m.tr("Table 1","统计表 1"),canCreate:canCreate,
                       select:m.selectTable,create:{m.newTable(options)},rename:m.renameTable,remove:m.deleteTable)
-            Button { m.showingExcel = true } label: { Label(m.tr("Export Excel","导出 Excel"),systemImage:"tablecells") }
+            Button { m.showingExcel = true } label: { Label(m.excelExportTitle,systemImage:"tablecells") }
                 .buttonStyle(ActionStyle(plain:true)).disabled(!tables.contains(where:{$0.result != nil}))
                 .keyboardShortcut("e",modifiers:[.command,.shift])
         }.padding(.horizontal,16).frame(height:Theme.bar)
@@ -56,7 +56,7 @@ struct ExcelExportDialog: View {
                     }
                 }.padding(3)
             }.frame(height:min(260,CGFloat(tables.count)*31+10))
-            Text(m.tr("Exports the latest calculated results. Run any pending settings first.","导出最近算出的结果。尚未运行的设置需先计算。")).supporting()
+            Text(m.statisticsExportNote).supporting().fixedSize(horizontal:false,vertical:true)
             HStack {
                 Spacer()
                 Button(m.tr("Cancel","取消")) { m.showingExcel = false }.keyboardShortcut(.cancelAction)
@@ -72,6 +72,11 @@ struct ExcelExportDialog: View {
 }
 
 extension Workspace {
+    var excelExportTitle: String { tr("Export tables to Excel…","导出 Excel…") }
+    var statisticsExportNote: String {
+        tr("Exports include all rows from the last calculation, even when filtered. Run again to apply changed settings.",
+           "导出最近计算结果的全部行，不受筛选影响。更改设置后请先运行统计。")
+    }
     @MainActor func exportExcel(_ tables:[StatTable], separate: Bool) {
         guard busy == nil, !tables.isEmpty else {return}
         let url: URL

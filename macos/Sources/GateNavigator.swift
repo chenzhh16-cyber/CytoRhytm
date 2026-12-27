@@ -67,7 +67,7 @@ struct PlotThumbnail: View {
         if let p = m.parentPreview, item.sha == m.sample?.sha, p.source.focus == item.gate,
            item.x == p.source.x, item.y == p.source.y, item.histogram == p.source.isHistogram,
            item.xScale == p.source.scales[item.x], item.yScale == p.source.scales[item.y],
-           item.full == (p.source.fullRange == true), item.density,
+           item.full == (p.source.fullRange == true), item.fitGate == p.source.fitGate, item.density,
            item.xLimits == p.source.ranges?[item.x], item.yLimits == p.source.ranges?[item.y] {
             return BoardTile(image:p.image,bins:p.histogram,axes:p.axes,count:p.count,visible:p.count)
         }

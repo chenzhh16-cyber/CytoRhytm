@@ -183,7 +183,7 @@ private struct ExploreSetup: View {
         return nil
     }
     private func run() {
-        guard error == nil else {return}
+        guard error == nil, !m.training else {return}
         let indices = samples.sorted()
         let opts = clustering ? AnalysisOptions(kind:.clusters,indices:indices,features:names.filter(cluster.contains),
              parent:parent,k:Int(k)!,algorithm:method,side:som ? Int(grid) : nil,epochs:Int(epochs),
@@ -435,7 +435,7 @@ private struct ExploreSetup: View {
                     .help(m.tr("Reset channels and parameters, keeping the parent and tubes","恢复默认通道与参数，保留父门和样本"))
                 if canCancel {Button(m.tr("Cancel","取消")) {m.editingExploration = false}.buttonStyle(.plain)}
                 Button {run()} label: {Label(m.tr("Run","开始计算"),systemImage:"play.fill")}
-                    .buttonStyle(ActionStyle(primary:true)).disabled(error != nil)
+                    .buttonStyle(ActionStyle(primary:true)).disabled(error != nil || m.training)
             }.padding(.horizontal,16).frame(height:Theme.bar).background(.white)
             Divider()
             GeometryReader { g in

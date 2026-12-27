@@ -91,7 +91,7 @@ def summarize(session, opts, scales):
     axes = []
     for j, name in enumerate(names):
         extremes = [extrema(session,i,columns[i][j])
-                    for i in indices if session.masks[i]["All"].any()]
+                    for i in indices if session.masks[i].records["All"].count]
         lo = min((e[0] for e in extremes),default=0.)
         hi = max((e[1] for e in extremes),default=1.)
         scale = scales.get(name, "linear")
@@ -100,17 +100,24 @@ def summarize(session, opts, scales):
         bounds = transform_axis(np.array([lo,hi]), scale)
         axes.append(dict(scale=scale, bounds=bounds.tolist(), bins=BINS))
     rows = []
-    signature = (tuple(names), tuple(gates), tuple(references), percentile, frozenset(methods),
+    signature = (tuple(names), tuple(references), percentile, frozenset(methods),
                  tuple((a["scale"], *a["bounds"]) for a in axes))
     for i in indices:
         cache = session.stat_cache[i]
-        if signature in cache:
-            rows.extend(cache[signature])
-            continue
-        start = len(rows)
         masks = session.masks[i]
         summary = {s["gate_id"]:s for s in session.summaries[i]}
+        def token(name):
+            return masks.records[name].token if name in masks else None
+        refs = tuple(token(ref) for ref in references)
         for gate in gates:
+            ancestor = summary[gate]["parent_id"] if gate in masks else None
+            grand = summary[ancestor]["parent_id"] if ancestor else None
+            key = (signature, gate, token(gate), ancestor, token(ancestor), grand, token(grand),
+                   token("All"), refs)
+            if key in cache:
+                cache.move_to_end(key)
+                rows.append(cache[key])
+                continue
             row = dict(index=i, gate=gate, count=0, missing=gate not in masks, means=[], medians=[], metrics=[])
             rows.append(row)
             n = summary[gate]["count"] if gate in masks else 0
@@ -121,7 +128,7 @@ def summarize(session, opts, scales):
                     denominator = summary[ref]["count"]
                     item["refCount"] = denominator
                     if gate in masks:
-                        overlap = int(np.count_nonzero(masks[gate] & masks[ref]))
+                        overlap = masks.overlap(gate,ref)
                         item.update(intersection=overlap, pctReference=ratio(overlap,denominator),
                                     pctTarget=ratio(overlap,n))
                 if j == 0:
@@ -138,13 +145,14 @@ def summarize(session, opts, scales):
                        pctGrand=ratio(n,summary[grand]["count"]) if grand else None)
             if not n:
                 continue
+            mask = masks[gate] if names else None
             for col, axis in zip(columns[i],axes):
-                values = data[i][masks[gate],col]
+                values = data[i][mask,col]
                 item = channel_stats(values, axis["scale"], axis["bounds"], percentile, methods)
                 row["means"].append(item.pop("mean"))
                 row["medians"].append(item.pop("median"))
                 row["metrics"].append({key:v for key,v in item.items() if key in methods})
-        if len(cache) >= 8:
-            del cache[next(iter(cache))]
-        cache[signature] = rows[start:]
+            cache[key] = row
+            if len(cache) > 512:
+                cache.popitem(last=False)
     return dict(rows=rows, cycles=[], profiles=[], statAxes=axes)

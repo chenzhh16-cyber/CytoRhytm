@@ -1,15 +1,16 @@
 import SwiftUI
 
 private struct HiddenEvents: View {
-    let m: Workspace
+    @ObservedObject var m: Workspace
     let frame: Frame
     var body: some View {
-        let shown = m.project.isHistogram ? frame.histogram.reduce(0,+) : frame.pointCount
-        if shown < frame.count {
-            let count = (frame.count-shown).formatted()
-            Text(m.tr("\(count) hidden","隐藏 \(count) 个"))
-                .font(.system(size:12)).foregroundStyle(.orange)
-                .help(m.tr("Gate totals include events outside the visible range.","范围外事件仍计入门统计。"))
+        let outside = frame.outsideCount(histogram:m.project.isHistogram)
+        if outside > 0 {
+            let count = outside.formatted()
+            Text(m.tr("\(count) outside · counted","范围外 \(count) 个 · 计入统计"))
+                .font(.system(size:11.5,weight:.medium)).foregroundStyle(Color(red:0.67,green:0.32,blue:0.04))
+                .help(m.tr("Gate totals include events beyond the axes and nonpositive values on log axes.",
+                           "范围外事件仍计入门统计，包括 Log 轴无法显示的非正值。"))
         }
     }
 }
@@ -57,11 +58,19 @@ struct PlotControls: View {
     }
     var body: some View {
         let pct = m.tr("Of all ","占全部 ") + percent(m.sample?.stats.first { $0.id == m.project.focus }?.pct_all)
-        return HStack(spacing:10) {
+        return HStack(spacing:m.project.availableMaps.isEmpty ? 10 : 6) {
             sample
             Divider().frame(height:17)
-            Text(m.gateLabel(m.project.focus)).font(.system(size:15,weight:.semibold))
-                .truncationMode(.middle).frame(minWidth:50).help(m.gateLabel(m.project.focus)+" · "+pct)
+            VStack(alignment:.leading,spacing:2) {
+                Text(m.gateLabel(m.project.focus)).font(.system(size:15,weight:.semibold))
+                    .truncationMode(.middle).frame(minWidth:50,alignment:.leading)
+                if m.project.focus != "All" {
+                    ViewThatFits(in:.horizontal) {
+                        Text(pct).fixedSize()
+                        Text(percent(m.sample?.stats.first { $0.id == m.project.focus }?.pct_all))
+                    }.supporting().monospacedDigit()
+                }
+            }.help(m.gateLabel(m.project.focus)+" · "+pct)
             VStack(alignment:.leading,spacing:2) {
                 if let view = m.gateProjection {
                     let count = view.tile.count.formatted()+" / "+frame.count.formatted()
@@ -69,10 +78,9 @@ struct PlotControls: View {
                         .help(m.tr("Mapped events / gate total","有 UMAP 坐标的事件数 / 门内全部事件数"))
                 } else {
                     Text(m.tr("\(frame.count.formatted()) events","\(frame.count.formatted()) 个事件")).supporting()
+                    HiddenEvents(m:m,frame:frame)
                 }
-                if m.draft != nil || !m.polygon.isEmpty { HiddenEvents(m:m,frame:frame) }
             }.monospacedDigit().fixedSize()
-            if m.project.focus != "All" { Text(pct).supporting().monospacedDigit().layoutPriority(-1) }
             if collapsed { Text(m.scopeNote).supporting().fixedSize() }
             Spacer(minLength:2)
             if !m.project.availableMaps.isEmpty {GateMapPicker(m:m)}
@@ -118,17 +126,36 @@ struct PlotToolbar: View {
                         .frame(width:36,height:36)
                         .background(active ? Theme.green : hovered == tool ? Theme.background : Color.clear,
                                     in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
-                }.buttonStyle(.plain).help(tool.title(m)+"  "+tool.key+"\n"+tool.hint(m))
-                    .accessibilityLabel(tool.title(m)).accessibilityAddTraits(active ? .isSelected : [])
-                    .onHover {inside in hovered = inside ? tool : nil}
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(tool.title(m)+"  "+tool.key).accessibilityHint(tool.hint(m))
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .onHover { inside in
+                        if inside { hovered = tool }
+                        else if hovered == tool { hovered = nil }
+                    }
+                    .overlay(alignment:.leading) {
+                        if hovered == tool {
+                            VStack(alignment:.leading,spacing:5) {
+                                HStack {
+                                    Text(tool.title(m)).fontWeight(.semibold)
+                                    Text(tool.key).font(.system(size:11,weight:.medium,design:.monospaced))
+                                        .padding(.horizontal,5).padding(.vertical,2).background(Theme.background,in:RoundedRectangle(cornerRadius:4))
+                                }
+                                Text(tool.hint(m)).supporting().lineLimit(nil)
+                            }.padding(11).frame(width:216,alignment:.leading).fixedSize()
+                                .background(.white,in:RoundedRectangle(cornerRadius:9))
+                                .overlay(RoundedRectangle(cornerRadius:9).stroke(Theme.border))
+                                .shadow(color:.black.opacity(0.09),radius:5,y:2)
+                                .offset(x:44).allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
             }
-        }.fixedSize()
+        }.fixedSize().zIndex(1)
     }
 }
 
 struct GateBar: View {
     @ObservedObject var m: Workspace
-    let frame: Frame
     @State private var showingHelp = false
 
     private var status: some View {
@@ -137,7 +164,16 @@ struct GateBar: View {
                 Label(m.project.fullRange == true ? m.tr("Initial range","初始范围") : m.tr("Full range","完整范围"),
                       systemImage:"scope").frame(height:30).contentShape(Rectangle())
             }.buttonStyle(.plain).help(m.tr("Switch between the initial range for this sample and the full range including outliers","在当前样本的初始范围和包含离群事件的完整范围之间切换"))
-            HiddenEvents(m:m,frame:frame)
+            let fitting = m.project.fitGate == true
+            Button { m.setGateFit(!fitting) } label: {
+                Label(m.tr("Fit current gate","适配当前门"),systemImage:fitting ? "checkmark" : "viewfinder")
+                    .fontWeight(.medium).foregroundStyle(Theme.green)
+                    .padding(.horizontal,7).frame(height:28)
+                    .background(fitting ? Theme.pale : Color.clear,in:RoundedRectangle(cornerRadius:7))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).fixedSize().accessibilityAddTraits(fitting ? .isSelected : [])
+                .help(m.tr("Fit the main distribution in this gate. Click again to restore the previous range. Gate counts stay the same.",
+                           "按当前门内事件的主要分布缩放，再点一次恢复原范围。门内计数不变。"))
             Button {m.cleaning = true} label: {
                 let removed = (m.sample?.acquired ?? 0) - (m.sample?.stats.first?.count ?? 0)
                 Label(removed > 0 ? m.tr("\(removed.formatted()) excluded","已排除 \(removed.formatted())") : m.tr("Data cleaning","数据清洗"),
@@ -155,7 +191,7 @@ struct GateBar: View {
                     LinearGradient(colors:Theme.spectrum,startPoint:.leading,endPoint:.trailing)
                         .frame(width:86,height:6).clipShape(Capsule())
                     Text(m.tr("High","高"))
-                }.help(m.tr("Low to high density","密度从低到高"))
+                }.fixedSize().help(m.tr("Low to high density","密度从低到高"))
             }
             Button { showingHelp.toggle() } label: { Image(systemName:"questionmark.circle").barIcon(13) }
                 .buttonStyle(.plain).help(m.tr("Gating gestures and shortcuts","圈门操作与快捷键"))
@@ -190,11 +226,16 @@ struct GateBar: View {
                 Button(m.tr("Undo point","撤回一点")) { m.polygon.removeLast() }.buttonStyle(ActionStyle(plain:true)).help(m.tr("Delete","退格键"))
                 Button(m.tr("Close polygon","闭合多边形"), action:m.finishPolygon).buttonStyle(ActionStyle(primary:true)).disabled(m.polygon.count < 3)
                 clear
-            } else {
-                if m.tool == .quadrant {
-                    regions
-                    Spacer()
+            } else if m.tool == .quadrant {
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:16) { regions; status }
+                    HStack(spacing:12) {
+                        RegionPicker(m:m,region:Binding(get:{m.region},set:m.selectRegion),compact:true)
+                            .fixedSize().help(m.tr("0 for all four, 1–4 for one quadrant","按 0 创建四象限，按 1–4 选择单个象限"))
+                        status
+                    }
                 }
+            } else {
                 status
             }
         }.lineLimit(1).padding(.horizontal,18).frame(height:46)

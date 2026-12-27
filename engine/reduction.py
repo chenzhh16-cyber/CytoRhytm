@@ -56,7 +56,7 @@ def select_rows(session, options):
     return keys, available
 
 
-def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4"):
+def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4", progress=None):
     """Aligned columns at immutable (sample index, original row) pairs."""
     if transform not in ("logicle", "asinh", "wide", "linear"):
         raise AnalysisError("Invalid signal transform")
@@ -67,7 +67,10 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4")
     values = np.empty((len(keys), len(names) + int(gate is not None)), dtype=dtype)
     if len(keys) == 0 or keys[-1, 0] >= len(session.masks) or np.any(keys[1:, 0] < keys[:-1, 0]):
         raise AnalysisError("UMAP 样本索引无效")
-    for i in np.unique(keys[:, 0]):
+    tubes = np.unique(keys[:, 0])
+    if progress:
+        progress("features", 0, len(tubes) * len(names))
+    for tube, i in enumerate(tubes):
         lo, hi = keys[:, 0].searchsorted([int(i), int(i) + 1])
         rows = keys[lo:hi, 1]
         if rows[-1] >= len(session.masks[i]["All"]) or np.any(rows[1:] <= rows[:-1]):
@@ -75,6 +78,8 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4")
         for j, name in enumerate(names):
             col, _ = session.columns(int(i), name, scales[name])
             values[lo:hi, j] = col[rows]
+            if progress:
+                progress("features", tube * len(names) + j + 1, len(tubes) * len(names))
         if gate is not None:
             if gate not in session.masks[i]:
                 raise AnalysisError("UMAP 通道或门无效")
@@ -84,7 +89,8 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4")
     return values
 
 
-def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=1., negative_sample_rate=5):
+def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=1., negative_sample_rate=5,
+          progress=None):
     try:
         import mlx.core as mx
         from mlx_vis import UMAP
@@ -100,7 +106,10 @@ def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate
     mx.synchronize()
     start = perf_counter()
     try:
-        xy = np.asarray(model.fit_transform(values), dtype="<f4")
+        # mlx-vis reports epoch 0 after initialization, then completed epochs.
+        # Never retain or send the coordinate snapshots.
+        callback = (lambda epoch, _: progress("umapEpochs", epoch, epochs)) if progress else None
+        xy = np.asarray(model.fit_transform(values, epoch_callback=callback), dtype="<f4")
         mx.synchronize()
         elapsed = perf_counter() - start
         if xy.shape != (len(values), 2) or not np.isfinite(xy).all() or not np.ptp(xy, axis=0).all():
@@ -110,7 +119,9 @@ def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate
         mx.clear_cache()
 
 
-def fit(session, options):
+def fit(session, options, *, progress=None):
+    if progress:
+        progress("sample")
     keys, available = select_rows(session, options)
     if len(keys) < 32:
         raise AnalysisError("UMAP 至少需要 32 个事件")
@@ -129,7 +140,9 @@ def fit(session, options):
             or not 0 <= minimum <= spread or spread <= 0 or rate <= 0 or type(normalize) is not bool):
         raise AnalysisError("请检查最小距离、分布范围与学习率")
     transform = options.get("transform","logicle")
-    values = gather(session, keys, features, transform=transform)
+    values = gather(session, keys, features, transform=transform, progress=progress)
+    if progress:
+        progress("scale")
     mean, std = values.mean(axis=0, dtype=np.float64), values.std(axis=0, dtype=np.float64)
     if np.count_nonzero(std) < 2:
         raise AnalysisError("UMAP 至少需要两个有变化的通道")
@@ -137,13 +150,32 @@ def fit(session, options):
         values -= mean
         values /= np.where(std > 0, std, 1)
     # Keep third-party diagnostics off the JSON line protocol.
+    if progress:
+        progress("umapInit")
     with redirect_stdout(sys.stderr):
         xy, seconds = embed(values, neighbors=neighbors, epochs=epochs, min_dist=minimum, seed=seed,
-                            spread=spread, learning_rate=rate, negative_sample_rate=negatives)
+                            spread=spread, learning_rate=rate, negative_sample_rate=negatives,
+                            **({"progress": progress} if progress else {}))
+    if progress:
+        progress("write")
     xy.tofile(session.directory / "umap.f32")
     keys.tofile(session.directory / "keys.u32")
     return dict(count=len(keys), available=available, seconds=seconds, seed=seed, neighbors=neighbors,
                 epochs=epochs, minDist=minimum, preprocessing=transform+"-signals-linear-other-"+("zscore" if normalize else "unscaled")+"-v1")
+
+
+def color_scale(session, name, low, high, pad):
+    """Report channel units at equally spaced positions in the linked color column."""
+    from .desktop import transform_axis
+    channel = next(c for c in session.panel.samples[0].channels if c.detector == name)
+    scale = "logicle" if channel.role == "signal" else "linear"
+    ticks = np.linspace(low, high, 5 if high > low else 1)
+    values = transform_axis(ticks, scale, inverse=True)
+    if scale == "logicle":
+        # A zero stored in the Float32 display column inverts to a tiny offset.
+        zero = transform_axis(np.zeros(1), scale).astype("<f4")[0]
+        values[ticks == float(zero)] = 0
+    return dict(channel=name, scale=scale, values=values.tolist(), inset=pad/(high-low+2*pad))
 
 
 def link(session, project, options):
@@ -152,11 +184,14 @@ def link(session, project, options):
     data = gather(session, keys, names, project["focus"])
     # Common limits across tubes. Switching the active tube never changes the view.
     axes = []
-    for col in data[:, :3].T:
+    legend = None
+    for i, col in enumerate(data[:, :3].T):
         low, high = float(col.min()), float(col.max())
         pad = (high-low)*.035 if high > low else 1.
+        if i == 2 and options.get("color"):
+            legend = color_scale(session, names[2], low, high, pad)
         col -= low-pad
         col /= high-low+2*pad
         axes.append([low-pad, high+pad])
     data.tofile(session.directory / "linked.f32")
-    return dict(limits=axes[:2])
+    return dict(limits=axes[:2], colorScale=legend)

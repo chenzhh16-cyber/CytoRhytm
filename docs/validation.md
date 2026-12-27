@@ -1,5 +1,13 @@
 # CytoRhytm 验证记录
 
+## v0.3.2 多管门控与后台任务（2026-12-27）
+
+- 对照为本次优化前保留的 CytoRhytm 内核。8 份公开 WSP 样例中，含 All 的 59,019,610 个事件归属标记逐一一致。原有 E03 的 CD4+ 与 WSP 保存值相差 2 个事件，仍会提示。
+- 另在一管已解混数据（314,830 个事件、17 个参数）上切换父门并修改子门。5 次结果的逐事件归属、坐标文件、门计数及完整统计与旧内核一致。固定种子下 FlowSOM、K-means 的完整分配文件与报告一致。该样本不随仓库发布。
+- 新增 [性能相关回归](../tests/test_performance.py)。运行 `bash macos/build-som.sh` 后执行 `.venv-engine/bin/python -m unittest discover -s tests`，可核对压缩位图、增量失效、参照门、预处理映射和原生训练。C 内核关闭浮点收缩，候选距离无法可靠区分时按原 SciPy 路径重算该批次。
+- [原生窗口测试](../macos/Tests/Window.swift) 的 `CYTO_CONCURRENCY=1` 覆盖后台分析期间切换样本、编辑门、拒绝过期结果、取消和重新开始。使用与 `CYTO_PROGRESS=1` 相同的合成双管项目。
+
+
 ## 群体探索
 
 使用两管合成事件，原生窗口测试与[独立导出检查](../tests/check_populations.py)覆盖以下操作。

@@ -130,12 +130,17 @@ extension Project {
 struct RegionPicker: View {
     let m: Workspace
     @Binding var region: Int
+    var compact = false
 
-    var body: some View {
+    private var picker: some View {
         Picker(m.tr("Quadrants","象限"),selection:$region) {
             Text(m.tr("All four","四象限")).tag(0)
             ForEach(1...4,id:\.self) { i in Text("Q\(i)").tag(i) }
-        }.pickerStyle(.segmented).labelsHidden()
+        }.labelsHidden()
+    }
+    var body: some View {
+        if compact { picker.pickerStyle(.menu) }
+        else { picker.pickerStyle(.segmented) }
     }
 }
 

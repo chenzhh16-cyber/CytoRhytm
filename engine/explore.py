@@ -55,7 +55,7 @@ def _cycle(values, center=None):
                 residual=residual)
 
 
-def analyze(session, opts, scales=None):
+def analyze(session, opts, scales=None, *, progress=None):
     kind, names = opts["kind"], opts["features"]
     if (kind not in ("statistics", "clusters", "cycle") or (not names and kind != "statistics")
             or len(set(names)) != len(names) or not set(names) <= set(session.panel.detectors)):
@@ -65,7 +65,7 @@ def analyze(session, opts, scales=None):
         return summarize(session, opts, scales or {})
     if kind == "clusters":
         from .clustering import cluster
-        return cluster(session, opts)
+        return cluster(session, opts, progress=progress)
     select_rows(session, dict(opts, limit=0))
     parent, indices = opts["parent"], opts["indices"]
     if len(names) != 1 or not opts.get("confirmed"):

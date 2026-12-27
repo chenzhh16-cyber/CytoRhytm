@@ -5,6 +5,7 @@ import numpy as np
 
 from .analysis import Prepared, fields, number, _transform
 from .fcs import AnalysisError
+from .cache import Masks
 
 
 def _point(point):
@@ -169,12 +170,19 @@ def gate_column(prepared, name, transform, *, rows=slice(None)):
     return result, None
 
 
-def populations(prepared: Prepared, gates, *, column=None, exclusion=None):
+def populations(prepared: Prepared, gates, *, column=None, exclusion=None, packed=False, previous=None):
     if not isinstance(gates, list):
         raise AnalysisError("gates 需要按父门在前排列的数组")
     channels = prepared.sample.detectors
     from .cleaning import retained
-    masks = {"All": retained(prepared, exclusion)}
+    if packed:
+        masks = Masks(len(prepared.values))
+        if previous is None:
+            masks.add("All", retained(prepared, exclusion))
+        else:
+            masks.records["All"] = previous.records["All"]
+    else:
+        masks = {"All": retained(prepared, exclusion)}
     absent = set()
 
     @lru_cache(maxsize=4)
@@ -213,6 +221,10 @@ def populations(prepared: Prepared, gates, *, column=None, exclusion=None):
         axes = (rule["x"], rule["y"])
         if axes[0] == axes[1] or any(a not in channels for a in axes):
             raise AnalysisError(f"{name} 的通道无效 {axes}")
+        if packed:
+            key = masks.reuse(name, parent, rule, previous)
+            if name in masks:
+                continue
         if rule["kind"] == "membership":
             # A frozen set can be absent from a tube, e.g. one appended after the fit.
             # Never count such a set (or its descendants) as an observed zero.
@@ -226,13 +238,16 @@ def populations(prepared: Prepared, gates, *, column=None, exclusion=None):
                 continue
             n = len(prepared.corrected)
             try:
-                packed = base64.b64decode(rule["members"][sha], validate=True)
+                payload = base64.b64decode(rule["members"][sha], validate=True)
             except (ValueError,TypeError) as exc:
                 raise AnalysisError("Invalid population membership") from exc
-            if len(packed) != (n+7)//8 or n%8 and packed[-1] >> (n%8):
+            if len(payload) != (n+7)//8 or n%8 and payload[-1] >> (n%8):
                 raise AnalysisError("Invalid population length")
-            flags = np.unpackbits(np.frombuffer(packed,dtype=np.uint8), bitorder="little", count=n)
-            masks[name] = masks[parent] & flags.astype(bool)
+            flags = np.unpackbits(np.frombuffer(payload,dtype=np.uint8), bitorder="little", count=n)
+            if packed:
+                masks.add(name, flags, parent, key)
+            else:
+                masks[name] = masks[parent] & flags.astype(bool)
             continue
         transforms = rule.get("axis_transforms", {})
         fields(transforms, axes, "门坐标变换")
@@ -250,7 +265,13 @@ def populations(prepared: Prepared, gates, *, column=None, exclusion=None):
                     inside &= vx
                 if vy is not None and rule["kind"] != "rangeX":
                     inside &= vy
-                if rows is None:
+                if packed:
+                    if rows is not None:
+                        full = np.zeros(masks.n, dtype=bool)
+                        full[rows] = inside
+                        inside = full
+                    masks.add(name, inside, parent, key)
+                elif rows is None:
                     masks[name] = masks[parent] & inside
                 else:
                     masks[name] = np.zeros_like(masks[parent])
@@ -262,7 +283,8 @@ def populations(prepared: Prepared, gates, *, column=None, exclusion=None):
 
 def statistics(masks, gates):
     parents = {g["id"]: g.get("parent", "All") for g in gates}
-    counts = {k: int(v.sum()) for k, v in masks.items()}
+    counts = ({k:r.count for k,r in masks.records.items()} if isinstance(masks, Masks)
+              else {k: int(v.sum()) for k, v in masks.items()})
     for name, count in counts.items():
         parent = parents.get(name)
         total = counts[parent or "All"]

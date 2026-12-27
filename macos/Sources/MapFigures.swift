@@ -4,6 +4,7 @@ import SwiftUI
 struct MapCounts {
     let selected:Int?, outside:Int
     let clusters:[Int]
+    var colorScale:MapColorScale?
 }
 struct MapKey {
     let label:String, color:UInt32
@@ -18,7 +19,7 @@ extension BoardTile {
             guard let groups,!groups.isEmpty else {return true}
             return groups.contains(id-1)
         }
-        mapCounts = MapCounts(selected:map.highlighting ? hits : nil,outside:map.outside,clusters:ids.sorted())
+        mapCounts = MapCounts(selected:map.highlighting ? hits : nil,outside:map.outside,clusters:ids.sorted(),colorScale:map.rows.colorScale)
     }
 }
 
@@ -53,11 +54,12 @@ extension Workspace {
         } catch {failure = error.localizedDescription}
     }
     // Refit only on demand, once per affected run, never during a drag.
-    func ensureMap(_ doc:inout Project,index:Int,token:Int) throws -> Embedding {
+    func ensureMap(_ doc:inout Project,index:Int,token:Int,worker:Bridge? = nil) throws -> Embedding {
+        let bridge = worker ?? self.bridge
         guard let runs = doc.embeddings,runs.indices.contains(index) else {throw Failure("Missing UMAP")}
         let old = runs[index]
         if old.current(doc) {return old}
-        var fresh = try bridge.fit(doc,old.options,token)
+        var fresh = try bridge.fit(doc,old.options,token,progress:analysisProgress("UMAP",token,worker:bridge))
         fresh.inheritSelection(from:old)
         doc.embeddings?[index] = fresh
         return fresh

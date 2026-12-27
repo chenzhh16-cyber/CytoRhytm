@@ -8,7 +8,12 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/CytoRhytm.app"
 info=$app/Contents/Info.plist
 account=org.cytorhytm.desktop
-: "${NOTARY_PROFILE:?Set NOTARY_PROFILE to a notarytool Keychain profile}"
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    auth=(--keychain-profile "$NOTARY_PROFILE")
+else
+    auth=(--key "${NOTARY_KEY_PATH:?Set a Keychain profile or a team API key path}" \
+          --key-id "${NOTARY_KEY_ID:?Missing API key ID}" --issuer "${NOTARY_ISSUER:?Missing team issuer}")
+fi
 # Synced folders may add Finder metadata after signing. Work on a clean copy.
 ditto --noextattr --norsrc CytoRhytm.app "$app"
 codesign --verify --deep --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
@@ -19,7 +24,7 @@ version=$(plutil -extract CFBundleShortVersionString raw "$info")
 [[ $build =~ ^[0-9]+$ && $version =~ ^[0-9]+(\.[0-9]+)*$ ]]
 [[ ! -e "$build" ]] || { echo "Build $build already has artifacts. Use a fresh build number." >&2; exit 1; }
 ditto -c -k --keepParent "$app" "$stage/submit.zip"
-xcrun notarytool submit "$stage/submit.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+xcrun notarytool submit "$stage/submit.zip" "${auth[@]}" --wait
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose "$app"

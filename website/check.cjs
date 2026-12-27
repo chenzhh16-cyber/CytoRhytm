@@ -16,6 +16,9 @@ async function test() {
     await p.goto(url);
     await p.waitForFunction(()=>document.querySelectorAll("#dots button").length===6);
     const repo = await p.evaluate(()=>window.CYTO_REPO);
+    const release = await p.evaluate(()=>window.CYTO_RELEASE);
+    assert.equal(await p.getAttribute("[data-download]", "href"),release.download);
+    assert.equal(await p.getAttribute("[data-version-source]", "href"),repo+"/tree/v"+release.version);
     const checkLinks = async base => {
       assert.deepEqual(await p.locator("[data-repo]:not([hidden])").evaluateAll(ls=>ls.map(l=>l.href)),
         base?[base,base+"/blob/main/docs/benchmarks.md",base]:[]);
@@ -28,7 +31,7 @@ async function test() {
     const free = {en:"no subscription",es:"sin suscripción","zh-Hant":"無需訂閱","zh-Hans":"无需订阅"};
     const regions = {en:"en-us",es:"es-es","zh-Hant":"zh-tw","zh-Hans":"zh-cn"};
     assert.ok(await p.evaluate(()=>Array.from(document.querySelectorAll(".thumb img")).every(el=>el.complete&&el.naturalWidth>0)));
-    const screens = [[1440,900],[1280,720],[1231,800],[1121,800],[1051,800],[1024,768],[921,700],[768,1024],[390,844],[320,568]];
+    const screens = [[1440,900],[1421,850],[1331,800],[1280,720],[1231,800],[1121,800],[1051,800],[1024,768],[921,700],[768,1024],[651,850],[461,850],[390,844],[376,780],[351,780],[320,568]];
     for (const [width,height] of screens) {
       await p.setViewportSize({width,height});
       for (const lang of ["en","es","zh-Hant","zh-Hans"]) {
@@ -41,7 +44,7 @@ async function test() {
         assert.equal(await p.locator('footer a[href="#brand"]').textContent(),await p.locator("#brand-title").textContent());
         assert.equal(await p.getAttribute("#rosetta","href"),"https://support.apple.com/"+regions[lang]+"/102527");
         assert.equal(await p.getAttribute(".lab-shot img","src"),"assets/labrhytm-"+(lang.startsWith("zh")?"zh":"en")+".png");
-        assert.deepEqual(await p.locator("[data-lab]").evaluateAll(ls=>ls.map(l=>l.href)),Array(3).fill("https://labrhytm.com/?lang="+lang));
+        assert.deepEqual(await p.locator("[data-lab]").evaluateAll(ls=>ls.map(l=>l.href)),Array(4).fill("https://labrhytm.com/?lang="+lang));
         if (lang==="zh-Hans" || lang==="en") assert.equal(await p.locator('[data-t="openTitle"]').textContent(),
           lang==="en"?"Built on open science. Shared with those who respect it.":"源于开放科学，与尊重开放科学的人共享。");
         for (const theme of ["light","dark"]) {
@@ -53,9 +56,11 @@ async function test() {
               title.width<=hub.width && title.top>=hub.top,
               [...document.querySelectorAll("[data-t]")].every(el=>el.textContent.trim().length>0 && el.textContent!=="undefined"),
               [...document.querySelectorAll("[data-label]")].every(el=>el.getAttribute("aria-label")!=="undefined"),
-              rect(".controls").right<=innerWidth && rect(".controls").left>rect(".brand").right,
-              rect(".local-link").bottom<rect(".actions").top && rect(".actions").bottom<hub.bottom,
-              rect("nav").width===0 || (rect("nav").left>=rect(".brand").right+12 &&
+              rect(".controls").right<=innerWidth && rect("#nav-labrhytm").width>60 &&
+              rect("#nav-labrhytm").left>rect(".brand").right &&
+              rect(".controls").left>rect("#nav-labrhytm").right,
+              rect(".local-link").bottom<rect(".actions").top && rect(".platform").bottom<hub.bottom && rect(".actions").width<=hub.width,
+              rect("nav").width===0 || (rect("nav").left>=rect("#nav-labrhytm").right+12 &&
                 rect("nav").right+12<=rect(".controls").left && [...document.querySelectorAll("nav a")].every(a=>a.offsetHeight<31))];
           });
           assert.deepEqual(result,[lang,theme,0,true,true,true,true,true,true],width+"px "+JSON.stringify(result));

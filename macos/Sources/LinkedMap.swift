@@ -6,7 +6,8 @@ struct LinkedMap {
     static let gradient: [UInt32] = [0x303563,0x3259a3,0x3685a2,0x189e90,0x25b57b,0x9ace56,0xf5d544,0xf18d2b,0xda5439]
     let index: Int
     let filter: MapFilter
-    let source: Data
+    let rows: LinkedRows
+    var source: Data { rows.points }
     let normalized: [SIMD2<Float>]
     let left, right: CGImage
     let counts, totals: [Int:Int]
@@ -130,7 +131,7 @@ struct LinkedMap {
             if !dim || pixels[index+offset] == 0xffffff { pixels[index+offset] = color }
         }
     }
-    static func render(index: Int, run: Embedding, filter: MapFilter, source: Data, clusters: [Int],
+    static func render(index: Int, run: Embedding, filter: MapFilter, rows: LinkedRows, clusters: [Int],
                        normalized: [SIMD2<Float>], groups:Set<Int>? = nil) throws -> LinkedMap {
         var a = [UInt32](repeating:0xffffff,count:size*size), b = a
         var counts = [Int:Int](), totals = [Int:Int]()
@@ -139,7 +140,7 @@ struct LinkedMap {
         let highlight = groups.map{!$0.isEmpty} ?? (filter.gate != nil || run.selection != nil)
         run.keys.withUnsafeBytes { keys in
             let ids = keys.bindMemory(to:UInt32.self)
-            source.withUnsafeBytes { raw in
+            rows.points.withUnsafeBytes { raw in
                 let v = raw.bindMemory(to:Float.self)
                 for i in drawOrder(normalized.count) {
                     let tube = Int(ids[2*i])
@@ -167,7 +168,7 @@ struct LinkedMap {
                 }
             }
         }
-        return try LinkedMap(index:index,filter:filter,source:source,normalized:normalized,
+        return try LinkedMap(index:index,filter:filter,rows:rows,normalized:normalized,
                              left:bitmap(a),right:bitmap(b),counts:counts,totals:totals,
                              highlighting:highlight,outside:outside,clusterIDs:clusters,
                              groupCounts:groupCounts,groupTotals:groupTotals)

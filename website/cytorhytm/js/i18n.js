@@ -1,8 +1,10 @@
-const locales = {
+globalThis.CYTORHYTM_I18N = {
   "zh-Hans": {
     labTitle:"上机前，先排好每一管。",labAction:"了解 LabRhytm",labAlt:"LabRhytm 中的 96 孔板、对照和染色矩阵",
     labBody:"在 LabRhytm 里搭配抗体和荧光染料，安排样本和 FMO 对照，按孔位计算配液量。上机后，把仪器导出的 FCS 放进 CytoRhytm，逐管比较。",
-    title:"CytoRhytm · Apple 芯片加速的 Mac 流式分析工作台",
+    title:"CytoRhytm · 免费开源的 Mac 流式细胞术分析软件",
+    metaDesc:"用 CytoRhytm 在 Mac 上打开 FCS 文件，批量圈门、比较样本，进行 FlowSOM 聚类和多样本联合 UMAP。数据留在本机，支持 Apple 芯片加速。永久免费，永久开源。",
+    labLink:"LabRhytm，实验规划与记录",
     mac:"Mac 工作台", silicon:"Apple 芯片", ecosystem:"开源生态", menu:"导航", theme:"切换外观",
     lead:"在 Mac 上流畅圈门，逐管比较。", promise:"永久免费，永久开源。", local:"本地分析",
     freeQ:"以后会有付费版吗？", freeA:"不会。官方版的所有功能对每个人永久免费，无需订阅。每次发布，我们都会按 GNU GPLv3 公开对应版本的源码。",
@@ -32,12 +34,14 @@ const locales = {
     readLicense:"阅读 GPLv3", brandTitle:"品牌使用规则",
     brandBody:"论文、教程和评测可以引用 CytoRhytm，也可以展示界面截图。发布修改版时，请使用独立的名称和图标，注明发布者。可用“基于 CytoRhytm 开发”说明来源。",
     brandTerms:"CytoRhytm 官方永久免费，谨防第三方倒卖。GPLv3 不授予商标权。未经许可，请勿将 CytoRhytm 的名称、标志或应用图标用作自己的品牌，也不得暗示官方发布或背书。",
-    source:"在 GitHub 查看源码",load:"读取 FCS、补偿和标度变换",compute:"数值计算和聚类",gpu:"GPU 加速联合降维",preview:"研究预览版",top:"回到顶部"
+    source:"在 GitHub 查看源码",load:"读取 FCS、补偿和标度变换",compute:"数值计算和聚类",gpu:"GPU 加速联合降维",download:"下载 Mac 版",versionSource:"0.3.2 源码",release:"0.3.2 正式版",top:"回到顶部"
   },
   "zh-Hant": {
     labTitle:"上機前，先排好每一管。",labAction:"瞭解 LabRhytm",labAlt:"LabRhytm 中的 96 孔盤、對照和染色矩陣",
     labBody:"在 LabRhytm 裡搭配抗體和螢光染料，安排樣本和 FMO 對照，依孔位計算配液量。上機後，將儀器匯出的 FCS 放進 CytoRhytm，逐管比較。",
-    title:"CytoRhytm · Apple 晶片加速的 Mac 流式分析工作台",
+    title:"CytoRhytm · 免費開源的 Mac 流式細胞術分析軟體",
+    metaDesc:"用 CytoRhytm 在 Mac 上開啟 FCS 檔案，批次圈門、比較樣本，進行 FlowSOM 分群和多樣本聯合 UMAP。資料留在本機，支援 Apple 晶片加速。永久免費，永久開源。",
+    labLink:"LabRhytm，實驗規劃與紀錄",
     mac:"Mac 工作台",silicon:"Apple 晶片",ecosystem:"開源生態",menu:"導覽",theme:"切換外觀",
     lead:"在 Mac 上流暢圈門，逐管比較。", promise:"永久免費，永久開源。", local:"本機分析",
     freeQ:"未來會推出付費版嗎？", freeA:"不會。官方版的所有功能對每個人永久免費，無需訂閱。每次發布，我們都會依 GNU GPLv3 公開該版本的原始碼。",
@@ -67,12 +71,14 @@ const locales = {
     readLicense:"閱讀 GPLv3", brandTitle:"品牌使用規範",
     brandBody:"論文、教學和評測可以引用 CytoRhytm，也可以展示介面截圖。發布修改版時，請使用獨立的名稱和圖示，註明發布者。可用「以 CytoRhytm 為基礎開發」說明來源。",
     brandTerms:"CytoRhytm 官方永久免費，慎防第三方轉售。GPLv3 不授予商標權。未經許可，請勿將 CytoRhytm 的名稱、標誌或應用程式圖示用作自己的品牌，也不得暗示官方發布或背書。",
-    source:"在 GitHub 查看原始碼",load:"讀取 FCS、補償和尺度轉換",compute:"數值計算和分群",gpu:"GPU 加速聯合降維",preview:"研究預覽版",top:"回到頂端"
+    source:"在 GitHub 查看原始碼",load:"讀取 FCS、補償和尺度轉換",compute:"數值計算和分群",gpu:"GPU 加速聯合降維",download:"下載 Mac 版",versionSource:"0.3.2 原始碼",release:"0.3.2 正式版",top:"回到頂端"
   },
   en: {
     labTitle:"Plan every tube before acquisition.",labAction:"Explore LabRhytm",labAlt:"A 96-well plate, controls and staining matrix in LabRhytm",
     labBody:"Pair antibodies with fluorochromes, lay out samples and FMO controls, and calculate staining mixes by well in LabRhytm. After acquisition, open the FCS files in CytoRhytm to compare tubes.",
-    title:"CytoRhytm · Flow cytometry for Mac with Apple silicon",
+    title:"CytoRhytm · Free, open-source flow cytometry software for Mac",
+    metaDesc:"Analyze FCS files locally on your Mac with CytoRhytm. Apply gates across samples, run FlowSOM clustering and explore joint UMAP. Free and open source, forever.",
+    labLink:"LabRhytm, experiment planner and lab notebook",
     mac:"Mac workspace",silicon:"Apple silicon",ecosystem:"Open-source ecosystem",menu:"Navigation",theme:"Switch appearance",
     lead:"Flow cytometry that feels native on Mac.", promise:"Free and open source, forever.", local:"Local analysis",
     freeQ:"Will there ever be a paid edition?", freeA:"No. Every feature of the official app will always be free for everyone, with no subscription. We’ll publish the source for every release under GNU GPLv3.",
@@ -101,12 +107,14 @@ const locales = {
     readLicense:"Read GPLv3", brandTitle:"Brand policy",
     brandBody:"You may cite CytoRhytm and show screenshots in papers, tutorials and reviews. Give your fork a distinct name and icon, identify the publisher and use “Based on CytoRhytm” to credit the project.",
     brandTerms:"The official CytoRhytm app will always be free. Beware of third-party resellers. GPLv3 grants no trademark rights. Please get permission before using the CytoRhytm name, logo or app icon as your own branding. Do not imply official distribution or endorsement.",
-    source:"View source on GitHub",load:"FCS parsing, compensation and transforms",compute:"Numerical methods and clustering",gpu:"GPU-accelerated joint UMAP",preview:"Research preview",top:"Back to top"
+    source:"View source on GitHub",load:"FCS parsing, compensation and transforms",compute:"Numerical methods and clustering",gpu:"GPU-accelerated joint UMAP",download:"Download for Mac",versionSource:"0.3.2 source",release:"Version 0.3.2",top:"Back to top"
   },
   es: {
     labTitle:"Planifica cada tubo antes de la adquisición.",labAction:"Descubre LabRhytm",labAlt:"Placa de 96 pocillos, controles y matriz de tinción en LabRhytm",
     labBody:"En LabRhytm, combina anticuerpos y fluorocromos, distribuye las muestras y los controles FMO y calcula las mezclas por pocillo. Tras la adquisición, abre los archivos FCS en CytoRhytm para comparar los tubos.",
-    title:"CytoRhytm · Citometría de flujo para Mac con chip de Apple",
+    title:"CytoRhytm · Software libre de citometría de flujo para Mac",
+    metaDesc:"Analiza archivos FCS en tu Mac con CytoRhytm. Aplica puertas, agrupa células con FlowSOM y compara muestras en un UMAP conjunto. Gratis y de código abierto para siempre.",
+    labLink:"LabRhytm, planificación de experimentos y cuaderno de laboratorio",
     mac:"Para Mac",silicon:"Chip de Apple",ecosystem:"Código abierto",menu:"Navegación",theme:"Cambiar aspecto",
     lead:"Cambia de muestra con fluidez en Mac.", promise:"Gratis y de código abierto para siempre.", local:"Análisis local",
     freeQ:"¿Habrá una edición de pago?", freeA:"No. Todas las funciones de la aplicación oficial serán siempre gratuitas para todos, sin suscripción. Publicaremos el código fuente de cada versión bajo la licencia GNU GPLv3.",
@@ -136,6 +144,6 @@ const locales = {
     readLicense:"Leer la GPLv3", brandTitle:"Uso de la marca",
     brandBody:"Puedes citar CytoRhytm y mostrar capturas en artículos, tutoriales y reseñas. Si publicas una versión modificada, elige un nombre y un icono propios e identifica al responsable de la publicación. Puedes indicar «Basado en CytoRhytm».",
     brandTerms:"La aplicación oficial de CytoRhytm siempre será gratuita. Ten cuidado con la reventa por parte de terceros. La GPLv3 no concede derechos de marca. No uses el nombre, el logotipo ni el icono de CytoRhytm como marca propia sin permiso. Evita sugerir que el proyecto publica o respalda tu versión.",
-    source:"Ver código en GitHub",load:"Lectura de FCS, compensación y transformaciones",compute:"Cálculo numérico y agrupamiento",gpu:"UMAP conjunto acelerado por GPU",preview:"Versión preliminar para investigación",top:"Volver arriba"
+    source:"Ver código en GitHub",load:"Lectura de FCS, compensación y transformaciones",compute:"Cálculo numérico y agrupamiento",gpu:"UMAP conjunto acelerado por GPU",download:"Descargar para Mac",versionSource:"Código 0.3.2",release:"Versión 0.3.2",top:"Volver arriba"
   }
 };

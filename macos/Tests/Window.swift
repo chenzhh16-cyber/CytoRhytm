@@ -20,9 +20,9 @@ extension DesktopDelegate {
         for _ in 0..<1800 {
             try await Task.sleep(nanoseconds:100_000_000)
             if let message = workspace.failure { throw Failure(message) }
-            if workspace.busy == nil {
+            if workspace.busy == nil && !workspace.training {
                 try await Task.sleep(nanoseconds:180_000_000)
-                if workspace.busy == nil { return }
+                if workspace.busy == nil && !workspace.training { return }
             }
         }
         throw Failure("Timed out")
@@ -108,7 +108,13 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if ProcessInfo.processInfo.environment["CYTO_HEATMAP"] != nil {
+                if ProcessInfo.processInfo.environment["CYTO_CONCURRENCY"] != nil {
+                    try await verifyConcurrency()
+                } else if ProcessInfo.processInfo.environment["CYTO_PROGRESS"] != nil {
+                    try await verifyAnalysisProgress(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_READABILITY"] != nil {
+                    try await verifyReadability(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_HEATMAP"] != nil {
                     try await verifyHeatmap(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_ACQUISITION"] != nil {
                     try await verifyAcquisition(dir)
@@ -130,15 +136,255 @@ extension DesktopDelegate {
                     try await verifyWindow(dir)
                 }
                 print("Window smoke done")
-                workspace.bridge.shutdown()
+                workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
                 exit(0)
             } catch {
                 print("Window test failed", error.localizedDescription)
-                workspace.bridge.shutdown()
+                workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
                 exit(3)
             }
         }
     }
+    private func verifyConcurrency() async throws {
+        let m = workspace
+        try await waitUntilReady()
+        guard let frame = m.frame, frame.samples.count == 2, var gate = m.project.activeGates.first,
+              frame.pointToken != nil, m.backend == "Metal" else {throw Failure("Expected two tubes on Metal")}
+        let features = ["Blue-A","Red-A","Green-A"]
+        let opts = AnalysisOptions(kind:.clusters,indices:[0,1],features:features,parent:gate.id,k:4,
+                                   algorithm:"flowsom",side:8,epochs:10,limit:20000)
+        let initial = m.project
+        // Hold the background queue to guarantee the same interleaving on fast Macs.
+        let barrier = DispatchSemaphore(value:0)
+        m.trainingBridge.queue.async { _ = barrier.wait(timeout:.now()+8) }
+        defer { barrier.signal() }
+        m.runExplore(opts,nil)
+        guard m.training, m.busy == nil else {throw Failure("Worker blocked foreground")}
+        gate.bounds![0] += 8000
+        m.moveGate(gate)
+        for _ in 0..<400 where m.busy != nil {try await Task.sleep(nanoseconds:10_000_000)}
+        guard m.training, m.busy == nil, m.project.gates.first == gate,
+              m.frame?.pointToken == frame.pointToken, m.frame?.points == frame.points,
+              m.frame?.samples[0].stats != frame.samples[0].stats else {throw Failure("Membership vs plane reuse")}
+        barrier.signal()
+        try await waitUntilReady()
+        guard m.project.cluster == nil, m.project.gates.first == gate else {throw Failure("Stale parent committed")}
+        let fit = FitOptions(indices:[0,1],features:features,limit:8000,parent:"All",epochs:80)
+        m.fitMap(fit)
+        m.stepTube(1)
+        for _ in 0..<400 where m.busy != nil {try await Task.sleep(nanoseconds:10_000_000)}
+        guard m.training, m.project.selected == 1, m.frame?.pointToken != frame.pointToken else {
+            throw Failure("Tube change during UMAP")
+        }
+        try await waitUntilReady()
+        guard m.panel == .gating, m.project.selected == 1, m.project.embeddings?.last?.current(m.project) == true
+        else {throw Failure("Background merge changed view")}
+        let retained = m.project
+        m.runExplore(opts,nil)
+        m.cancelTraining()
+        try await waitUntilReady()
+        guard m.project == retained, m.training == false else {throw Failure("Cancel changed live project")}
+        m.runExplore(opts,nil)
+        try await waitUntilReady()
+        guard let run = m.project.cluster, run.current(m.project), m.population?.id == run.id,
+              m.project.gates != initial.gates else {throw Failure("Restart failed")}
+        print("Background gate edit, plane reuse, stale rejection, navigation during UMAP, cancellation and restart OK")
+    }
+    private func verifyAnalysisProgress(_ dir: URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        guard let f = m.frame, f.samples.count == 2 else { throw Failure("Use make_workbench.py") }
+        let names = ["Blue-A","Orange-A","Red-A","Green-A"]
+        let som = AnalysisOptions(kind:.clusters,indices:[0,1],features:names,parent:"All",k:4,
+                                  algorithm:"flowsom",side:8,epochs:10,limit:24000,stability:true)
+        let fit = FitOptions(indices:[0,1],features:names,limit:18000,parent:"All",epochs:200)
+        func during(_ stage: String, minimum: Double = 0) async throws {
+            for _ in 0..<3000 {
+                guard m.training else { throw Failure(m.failure ?? "Missed \(stage)") }
+                if let update = m.analysisActivity?.update, update.stage == stage {
+                    if stage == "umapInit" && update.fraction == nil { return }
+                    if let value = update.fraction, value > minimum, value < 1 { return }
+                }
+                try await Task.sleep(nanoseconds:20_000_000)
+            }
+            throw Failure("No progress: \(stage)")
+        }
+        func cancelled(_ doc: Project) throws {
+            guard m.busy == nil, m.analysisActivity == nil, m.failure == nil, m.project == doc,
+                  m.note == m.tr("Cancelled. Previous results retained.","已取消，保留上一次结果")
+            else { throw Failure("Cancel state or document changed") }
+        }
+        func release(_ tag: String, status: Int = 200) -> GitHubUpdate {
+            GitHubUpdate.evaluate(Data("{\"tag_name\":\"\(tag)\"}".utf8),status:status,installed:"0.3.1")
+        }
+        guard NSApp.mainMenu?.items.first?.submenu?.items.contains(where:{$0.action == #selector(checkGitHub)}) == true,
+              release("v0.10.0") == .newer("0.10.0"), release("0.3.1") == .current,
+              release("0.2.9") == .ahead("0.2.9"), release("preview") == .unrecognized,
+              release("",status:404) == .missing, release("",status:403) == .unavailable
+        else { throw Failure("GitHub release check") }
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.language = .chinese
+        m.navigate(.clusters)
+        try await waitUntilReady()
+        mouse(.leftMouseDown,970,86)
+        mouse(.leftMouseUp,970,86)
+        try await Task.sleep(nanoseconds:150_000_000)
+        try await during("som",minimum:0.3)
+        try capture("progress-som",in:dir)
+        try await during("umapInit")
+        try capture("progress-init",in:dir)
+        try await during("umapEpochs",minimum:0.4)
+        guard m.analysisActivity?.update.total == fit.epochs else { throw Failure("Wrong UMAP total") }
+        try capture("progress-umap",in:dir)
+        try await waitUntilReady()
+        let events = f.samples.reduce(0) { $0 + ($1.stats.first?.count ?? 0) }
+        guard m.analysisActivity == nil, m.population?.mapped == min(events,100000),
+              m.project.cluster?.result.training == min(events,40000) else { throw Failure("Combined run") }
+        print("Events, training, UMAP",events,m.project.cluster!.result.training!,m.population!.mapped)
+        let before = m.project
+        m.language = .english
+        m.runExplore(som,nil)
+        try await during("som")
+        guard m.analysisActivity?.update.runs == 3 else { throw Failure("Missing stability pass") }
+        let bounds = window.contentView!.bounds
+        mouse(.leftMouseDown,bounds.width-40,bounds.height-15)
+        mouse(.leftMouseUp,bounds.width-40,bounds.height-15)
+        try await Task.sleep(nanoseconds:100_000_000)
+        try cancelled(before)
+        m.fitMap(fit)
+        try await during("umapEpochs",minimum:0.25)
+        try capture("progress-umap-en",in:dir)
+        try await press("\u{1b}",53)
+        try cancelled(before)
+        var kmeans = som
+        kmeans.algorithm = "kmeans"; kmeans.stability = false; kmeans.epochs = 200
+        kmeans.limit = 0; kmeans.k = 16
+        m.runExplore(kmeans,nil)
+        try await during("kmeans")
+        try capture("progress-kmeans",in:dir)
+        try await waitUntilReady()
+        guard m.project.cluster?.options == kmeans, m.analysisActivity == nil else { throw Failure("Restart") }
+        let saved = m.project
+        kmeans.epochs = 2
+        var invalid = fit
+        invalid.epochs = 1
+        m.runExplore(kmeans,invalid)
+        for _ in 0..<600 where m.training { try await Task.sleep(nanoseconds:20_000_000) }
+        guard m.failure != nil, m.analysisActivity == nil, m.busy == nil, m.project == saved
+        else { throw Failure("Failed second stage committed partial results") }
+        print("Progress, combined run, cancel, restart, failure rollback and local GitHub fixtures OK")
+    }
+    private func verifyReadability(_ dir: URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.switchLanguage(.chinese)
+        guard let frame = m.frame, frame.samples.count == 2, m.project.hasPopulation("Region A")
+        else { throw Failure("Use the two-tube workbench demo") }
+        var doc = m.project
+        doc.focus = "Low scatter"
+        doc.gates.append(Gate(id:doc.focus,parent:"Region A",kind:"rectangle",x:"FSC-A",y:"SSC-A",
+                              bounds:[12000,31000,15000,32000],xScale:"linear",yScale:"linear"))
+        m.load(doc); try await waitUntilReady()
+        guard let initial = m.frame, initial.count > 100 else {throw Failure("Low scatter fixture")}
+        try capture("initial",in:dir)
+        try await click(430,746)
+        guard m.project.fitGate == true, let fitted = m.frame, fitted.count == initial.count,
+              zip(fitted.axes,initial.axes).allSatisfy({$0.high-$0.low < ($1.high-$1.low)/3}),
+              initial.samples.map(\.stats) == fitted.samples.map(\.stats), doc.gates == m.project.gates
+        else { throw Failure("Fit gate control, viewport or counts") }
+        try capture("fit",in:dir)
+        try m.png(.gating).write(to:dir.appendingPathComponent("fit-export.png"))
+        let plot = try plotRect()
+        // AppKit's tracking areas follow the physical pointer. Move only our
+        // test window and leave the user's cursor and other apps untouched.
+        let savedFrame = window.frame, pointer = NSEvent.mouseLocation
+        var target = savedFrame
+        target.size.width += 1
+        target.origin = NSPoint(x:pointer.x-Theme.rail-38,y:pointer.y-window.contentView!.bounds.height+plot.midY-42)
+        window.setFrame(target,display:true)
+        mouse(.mouseMoved,Theme.rail+38,plot.midY-42)
+        try await Task.sleep(nanoseconds:100_000_000)
+        print("Tool hover location",window.mouseLocationOutsideOfEventStream,"target",Theme.rail+38,window.contentView!.bounds.height-plot.midY+42)
+        try capture("tool-hint",in:dir)
+        window.setFrame(savedFrame,display:true)
+        mouse(.mouseMoved,plot.midX,plot.midY)
+        let figure = Figure(m.project,0)
+        m.setFullRange(true); try await waitUntilReady()
+        guard m.project.fitGate == nil, m.frame?.pointCount == fitted.count,
+              figure.source(m.project)?.fitGate == true else {throw Failure("Full range or pinned fit")}
+        m.configureAxis(doc.x,scale:"linear",limits:[15000,20000]); try await waitUntilReady()
+        let manual = m.project
+        m.setGateFit(true); try await waitUntilReady()
+        m.showHistogram(); try await waitUntilReady()
+        guard m.frame?.histogram == fitted.histogram else {throw Failure("Histogram fit")}
+        m.setDensity(doc.density); try await waitUntilReady()
+        m.setGateFit(false); try await waitUntilReady()
+        guard m.project == manual, m.frame?.axes[0].minimum == 15000 else {throw Failure("Restore manual limits")}
+        m.setFullRange(false); try await waitUntilReady()
+        guard m.frame?.points == initial.points else {throw Failure("Restore initial view")}
+
+        let options = AnalysisOptions(kind:.statistics,indices:[0,1],features:["Blue-A","Red-A"],parent:"All",
+                                      populations:["All"],methods:["count","median"])
+        m.analyze(options); try await waitUntilReady()
+        m.navigate(.statistics); try await waitUntilReady()
+        try capture("names",in:dir)
+        try await click(971,174)
+        try capture("full-names",in:dir)
+        try await click(1110,174)
+        guard let search = window.firstResponder as? NSTextView else { throw Failure("Table search") }
+        search.insertText("Tube A",replacementRange:NSRange(location:0,length:0))
+        try await waitUntilReady()
+        try capture("filtered",in:dir)
+        try await click(1204,86)
+        try await captureSheet("excel",in:dir)
+        let csv = try DataExport(doc:m.project,frame:frame,linked:nil).csv(.statistics)
+        let text = String(decoding:csv,as:UTF8.self)
+        guard frame.samples.allSatisfy({text.contains($0.file)}),
+              frame.channels.filter({options.features.contains($0.name)}).allSatisfy({text.contains($0.marker)})
+        else {throw Failure("Row filtering or shortening names affected CSV")}
+        try csv.write(to:dir.appendingPathComponent("table.csv"))
+        m.writeExcel(m.project.tables!,separate:false,url:dir.appendingPathComponent("table.xlsx"))
+        try await waitUntilReady()
+        let tables = m.project.tables
+        m.navigate(.gating); m.setGateFit(true); try await waitUntilReady()
+        guard m.project.tables == tables else {throw Failure("Viewport changed table results")}
+        m.pin(0)
+        let url = dir.appendingPathComponent("Fit.cytorhytm")
+        try m.project.save(url)
+        guard try Project.open(url) == m.project else {throw Failure("Fit or pinned figure persistence")}
+
+        m.navigate(.umap); try await waitUntilReady()
+        m.fitMap(FitOptions(indices:[0,1],features:["Blue-A","Red-A","Green-A"],limit:4000,parent:"All",
+                            epochs:75,transform:"asinh"))
+        try await waitUntilReady()
+        guard let map = m.linked, map.rows.colorScale == nil else {throw Failure("Sample legend")}
+        m.filterMap { $0.color = "Blue-A" }; try await waitUntilReady()
+        guard let scale = m.linked?.rows.colorScale, scale.scale == "logicle", scale.channel == "Blue-A",
+              scale.values.count == 5, scale.values.first! < 0, scale.values.last! > 0 else {throw Failure("Signal ticks")}
+        try capture("channel",in:dir)
+        try m.png(.umap).write(to:dir.appendingPathComponent("both.png"))
+        try m.png(.umap,mapOnly:true).write(to:dir.appendingPathComponent("map.png"))
+        m.filterMap { $0.tube = 1; $0.zoomed = true }; try await waitUntilReady()
+        guard m.linked?.rows.colorScale == scale else {throw Failure("Shared scale across tubes")}
+        m.filterMap { $0.color = "FSC-A"; $0.zoomed = false }; try await waitUntilReady()
+        guard let linear = m.linked?.rows.colorScale, linear.scale == "linear", linear.channel == "FSC-A",
+              m.linked?.normalized == map.normalized else {throw Failure("Scatter ticks or coordinates")}
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.switchLanguage(.english); try await waitUntilReady()
+        try capture("channel-compact",in:dir)
+        m.pinCurrentMap()
+        m.navigate(.layout); try await waitUntilReady()
+        let figures = m.project.currentLayout.figures
+        guard let last = figures.last, m.layouts[last.id]?.mapCounts?.colorScale == linear,
+              let first = figures.first, m.layouts[first.id]?.axes[0].low == fitted.axes[0].low
+        else {throw Failure("Layout range or scale")}
+        try m.png(.layout).write(to:dir.appendingPathComponent("layout.png"))
+        m.navigate(.gating); m.pickTool(.quadrant); try await waitUntilReady()
+        try capture("fit-compact",in:dir)
+        print("Gate fit, manual ranges, statistics, channel scales and layout verified")
+    }
+
     private func inspectWorkbench(_ dir: URL) async throws {
         let m = workspace
         try await Task.sleep(nanoseconds:700_000_000)

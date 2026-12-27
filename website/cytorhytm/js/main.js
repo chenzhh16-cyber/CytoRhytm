@@ -2,6 +2,7 @@
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const root = document.documentElement;
+const locales = globalThis.CYTORHYTM_I18N;
 const rotor = $("#rotor"), viewer = $("#viewer"), shot = $("#shot");
 const slides = ["board", "gating", "color-clusters", "population", "statistics", "cycle"];
 const step = 360 / slides.length;
@@ -218,14 +219,18 @@ function translate(value) {
   lang=value;
   copy=locales[lang];
   root.lang=lang;
+  const meta=globalThis.CYTORHYTM_METADATA(lang,new URLSearchParams(location.search).get("lang")===lang);
   document.title=copy.title;
-  $('meta[name=description]').content=[copy.lead,copy.promise,copy.localTitle,"GNU GPLv3.",copy.mapBody].join(" ");
-  const region={"zh-Hans":"zh-cn","zh-Hant":"zh-tw",en:"en-us",es:"es-es"}[lang];
-  $("#rosetta").href="https://support.apple.com/"+region+"/102527";
-  $$("[data-lab]").forEach(a=>a.href="https://labrhytm.com/?lang="+lang);
+  $('link[rel="canonical"]').href=meta.url;
+  $('meta[property="og:url"]').content=meta.url;
+  $('meta[property="og:title"]').content=copy.title;
+  $$('meta[name="description"],meta[property="og:description"]').forEach(el=>el.content=copy.metaDesc);
+  $('script[type="application/ld+json"]').textContent=meta.json;
+  $("#rosetta").href=meta.appleUrl;
+  $$("[data-lab]").forEach(a=>a.href=meta.labUrl);
   const labImage=$(".lab-shot img");
   labImage.alt=copy.labAlt;
-  labImage.src="assets/labrhytm-"+(lang.startsWith("zh")?"zh":"en")+".png";
+  labImage.src=meta.labImage;
   $("#lang").value=lang;
   $$("[data-t]").forEach(el=>el.textContent=copy[el.dataset.t]);
   $$("[data-label]").forEach(el=>el.setAttribute("aria-label",copy[el.dataset.label]));
@@ -238,13 +243,17 @@ function translate(value) {
 }
 $("#lang").onchange=e=>{
   preference("lang",e.target.value);
-  translate(e.target.value);
   const url=new URL(location.href);
-  if (url.searchParams.has("lang")) {
-    url.searchParams.set("lang",lang);
+  if (url.protocol!=="file:") {
+    url.searchParams.set("lang",e.target.value);
     history.replaceState(null,"",url);
   }
+  translate(e.target.value);
 };
+if (window.CYTO_RELEASE) {
+  $("[data-download]").href=window.CYTO_RELEASE.download;
+  $("[data-version-source]").href=window.CYTO_RELEASE.source;
+}
 if (window.CYTO_REPO) {
   $$("[data-preview]").forEach(a=>a.hidden=true);
   $$("[data-repo]").forEach(a=>{

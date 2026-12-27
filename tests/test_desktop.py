@@ -6,9 +6,10 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+import flowio
 import numpy as np
 
-from engine.desktop import Session
+from engine.desktop import Session, transform_axis
 from engine import reduction
 from engine.fcs import AnalysisError
 from engine.run import run
@@ -73,6 +74,60 @@ class DesktopTests(unittest.TestCase):
                 child = self.session.execute("render", dict(project, focus="Region A"))
                 self.assertLess(child["count"], root["count"])
                 self.assertEqual(child["axes"], root["axes"])
+
+    def test_fit_gate_is_local_and_only_changes_visibility(self):
+        # A low scatter population with one extreme on each axis and a much
+        # brighter population in the same tube. Select independently of FSC/SSC.
+        path = self.root / "scatter.fcs"
+        a = np.arange(200)
+        low = np.column_stack((a + 100, a + 200, np.ones(len(a))))
+        low[0, 0], low[-1, 1] = 1e7, 1e8
+        values = np.vstack((low, np.tile([50000, 70000, 0], (2000, 1))))
+        with path.open("xb") as stream:
+            flowio.create_fcs(stream, values.ravel(), ["FSC-A", "SSC-A", "Blue-A"])
+        gate = dict(id="low", parent="All", kind="rangeX", x="Blue-A", y="SSC-A",
+                    xScale="linear", bounds=[0.5, 1.5])
+        doc = dict(self.doc, paths=[str(path)], fingerprints=[], mode="already",
+                   scales={}, gates=[gate], focus="low")
+        initial = self.session.execute("render", doc)
+        members = self.session.masks[0]["low"].copy()
+        full = self.session.execute("render", dict(doc, fullRange=True))
+        manual = dict(doc, fullRange=True, ranges={"FSC-A": [1, 20]})
+        self.assertEqual(self.session.execute("render", manual)["pointCount"], 0)
+        fit = self.session.execute("render", dict(manual, fitGate=True))
+        self.assertEqual((fit["count"], fit["pointCount"], sum(fit["histogram"])), (200, 198, 199))
+        self.assertTrue((np.ptp(self.points(), axis=0) > .85).all())
+        self.assertEqual(full["pointCount"], 200)
+        for j in range(2):
+            self.assertLess(fit["axes"][j]["maximum"], 500)
+            self.assertGreater(initial["axes"][j]["maximum"], 40000)
+            self.assertGreaterEqual(fit["axes"][j]["rail"][-1], 1e7)
+        self.assertEqual(fit["samples"], initial["samples"])
+        np.testing.assert_array_equal(members, self.session.masks[0]["low"])
+        self.assertEqual(self.session.execute("render", manual)["pointCount"], 0)
+        self.assertEqual(self.session.execute("render", doc), initial)
+        # Changing the rule under the same ID must not reuse an old viewport.
+        gate["bounds"] = [-.5, .5]
+        moved = self.session.execute("render", dict(doc, fitGate=True))
+        self.assertEqual(moved["pointCount"], 2000)
+        self.assertGreater(moved["axes"][0]["minimum"], 40000)
+
+    def test_fit_gate_small_empty_and_log_axes(self):
+        gate = dict(id="small", parent="All", kind="rangeX", x="FSC-A", y="SSC-A", bounds=[10, 20])
+        doc = dict(self.doc, fitGate=True, gates=[gate], focus="small", y="FITC-A",
+                   scales={**self.doc["scales"], "FITC-A":"log10"})
+        small = self.session.execute("render", doc)
+        self.assertEqual((small["count"], small["pointCount"], sum(small["histogram"])), (2, 0, 2))
+        self.assertLess(small["axes"][0]["maximum"], 21)
+        self.assertGreater(small["axes"][1]["minimum"], 0)
+        gate["bounds"] = [30, 31]
+        single = self.session.execute("render", doc)
+        self.assertEqual(single["pointCount"], 1)
+        np.testing.assert_allclose(self.points(), [[.5,.5]])
+        gate["bounds"] = [0, 1]
+        empty = self.session.execute("render", doc)
+        self.assertEqual(empty["count"], 0)
+        self.assertEqual(empty["axes"], self.session.execute("render", dict(doc, fitGate=False))["axes"])
 
     def test_preview_commit_export(self):
         gates = json.loads((Path(__file__).resolve().parents[1] / "examples/plan.json").read_text())["gates"]
@@ -148,6 +203,32 @@ class DesktopTests(unittest.TestCase):
                 reduction.gather(self.session,wrong,options["features"])
         with self.assertRaises(AnalysisError):
             reduction.fit(self.session,options)
+
+    def test_link_color_ticks_match_rendered_values(self):
+        keys, _ = reduction.select_rows(self.session, dict(indices=[0, 1], parent="All", limit=0))
+        keys.tofile(self.root / "keys.u32")
+        def link(channel):
+            reply = reduction.link(self.session, self.doc, {"color": channel})
+            rows = np.fromfile(self.root / "linked.f32", dtype="<f4").reshape(-1, 4)
+            return reply["colorScale"], rows
+
+        none, original = link("")
+        self.assertIsNone(none)
+        for channel, kind, ends in (("FITC-A","logicle",[-8,16]), ("FSC-A","linear",[10,60])):
+            scale, rows = link(channel)
+            self.assertEqual((scale["channel"],scale["scale"]), (channel,kind))
+            np.testing.assert_allclose(np.array(scale["values"])[[0,-1]], ends, atol=1e-5)
+            ticks = transform_axis(np.array(scale["values"]), kind)
+            np.testing.assert_allclose(ticks, np.linspace(ticks[0],ticks[-1],5))
+            inset = scale["inset"]
+            col = reduction.gather(self.session, keys, [channel])[:,0]
+            expected = inset + (col-ticks[0])/(ticks[-1]-ticks[0])*(1-2*inset)
+            np.testing.assert_allclose(rows[:,2], expected, atol=1e-6)
+            np.testing.assert_array_equal(rows[:,[0,1,3]], original[:,[0,1,3]])
+        keys[[1,7]].tofile(self.root / "keys.u32")
+        scale, rows = link("FITC-A")
+        self.assertEqual(scale["values"], [0])
+        np.testing.assert_allclose(rows[:,2], .5)
 
     def test_missing_or_changed_source(self):
         original = self.doc["fingerprints"]

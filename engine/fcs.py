@@ -3,6 +3,10 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 import re
+from copy import copy
+import mmap
+import shutil
+import tempfile
 import struct
 import warnings
 
@@ -78,6 +82,62 @@ def _channels(f):
     return tuple(result)
 
 
+# Keep small panels in RAM. Large matrices are read-only snapshots, never
+# mappings of a mutable user file (which may be replaced or truncated).
+MAP_BYTES = 32 << 20
+
+
+def backing_store(size):
+    if size < MAP_BYTES:
+        return None
+    try:
+        path = tempfile.gettempdir()
+        if shutil.disk_usage(path).free > size + (2 << 30):
+            return tempfile.TemporaryFile(dir=path)
+    except OSError:
+        pass
+    return None
+
+
+def mapped_array(stream, shape):
+    stream.flush()
+    view = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+    return np.ndarray(shape, dtype=np.float64, buffer=view)
+
+
+def event_matrix(f, preprocess):
+    shape = (f.event_count, f.channel_count)
+    store = backing_store(f.event_count * f.channel_count * 8)
+    if store is None:
+        result = f.as_array(preprocess=preprocess)
+        if not np.isfinite(result).all():
+            raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+        return result
+    # Keep FlowIO's integer decoding and exact gain/log/time preprocessing.
+    # Hashing, decoding and validation still cover every row on first import.
+    with store:
+        block = copy(f)
+        width = max(1, (4 << 20) // (8*f.channel_count)) * f.channel_count
+        for start in range(0, len(f.events), width):
+            block.events = f.events[start:start+width]
+            data = block.as_array(preprocess=preprocess)
+            if not np.isfinite(data).all():
+                raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+            store.write(memoryview(data).cast("B"))
+        return mapped_array(store, shape)
+
+
+def freeze_correction(data):
+    # Already a view of the acquisition snapshot for unmixed panels.
+    if data.dtype == np.float64 and data.flags.c_contiguous and data.flags.owndata:
+        store = backing_store(data.nbytes)
+        if store is not None:
+            with store:
+                store.write(memoryview(data).cast("B"))
+                return mapped_array(store, data.shape)
+    return data
+
+
 def _read(path: Path):
     with path.open("rb") as stream:
         header = stream.read(58)
@@ -102,13 +162,11 @@ def _read(path: Path):
     step = float(time_value) if time_value else None
     if step is not None and (not np.isfinite(step) or step <= 0):
         raise AnalysisError("$TIMESTEP 必须为正数")
-    raw = f.as_array(preprocess=False)
+    raw = event_matrix(f, False)
     needs_scaling = (step is not None and f.time_index is not None) or any(
         c.gain not in (0, 1) or c.amplification[0] > 0 for c in channels
     )
-    acquired = f.as_array(preprocess=True) if needs_scaling else raw
-    if not np.isfinite(raw).all() or not np.isfinite(acquired).all():
-        raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+    acquired = event_matrix(f, True) if needs_scaling else raw
     raw.setflags(write=False)
     acquired.setflags(write=False)
     spill = {k: f.text[k] for k in ("spillover", "spill") if k in f.text}

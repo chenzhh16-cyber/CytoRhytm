@@ -1,6 +1,7 @@
 """High-dimensional grouping. The host owns identity, sampling, transforms and exports."""
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import Callable, Protocol
 
 import numpy as np
 from scipy.cluster.hierarchy import cut_tree, linkage
@@ -8,6 +9,7 @@ from scipy.cluster.vq import ClusterError, kmeans2, vq
 from scipy.spatial.distance import cdist
 
 from .fcs import AnalysisError
+from . import som
 from .reduction import SEED, gather, integer, select_rows
 
 
@@ -21,6 +23,7 @@ class ClusterInput:
     epochs: int
     seed: int
     side: int
+    progress: Callable | None = None
 
 
 @dataclass
@@ -38,11 +41,23 @@ class ClusterMethod(Protocol):
 
 
 def kmeans(data):
+    training = data.values[data.train]
     try:
-        codes, _ = kmeans2(data.values[data.train], data.k, iter=data.epochs,
-                           minit="++", missing="raise", rng=data.seed)
+        # scipy has no iteration callback. Initialize once, then continue Lloyd's
+        # updates with the preceding centroids, using the same empty-cluster rule.
+        if data.progress:
+            data.progress("kmeans", 0, data.epochs)
+        batch = 1 if data.progress else data.epochs
+        codes = data.k
+        for start in range(0, data.epochs, batch):
+            codes, _ = kmeans2(training, codes, iter=batch, minit="matrix" if start else "++",
+                               missing="raise", rng=data.seed)
+            if data.progress:
+                data.progress("kmeans", start + batch, data.epochs)
     except ClusterError as exc:
         raise AnalysisError("存在空簇，请减少聚类数") from exc
+    if data.progress:
+        data.progress("assign")
     labels, _ = vq(data.values, codes)
     if len(np.unique(labels)) != data.k:
         raise AnalysisError("存在空簇，请减少聚类数")
@@ -52,7 +67,11 @@ def kmeans(data):
 def _meta(data, codes):
     # Average-linkage on the prototypes, not on UMAP coordinates. Retain empty
     # nodes so changing K never changes the grid or the event-to-node mapping.
+    if data.progress:
+        data.progress("meta")
     groups = cut_tree(linkage(codes, method="average"), n_clusters=[data.k])[:, 0]
+    if data.progress:
+        data.progress("assign")
     nodes, distances = vq(data.values, codes)
     return Partition(groups[nodes], codes, nodes, groups, distances)
 
@@ -72,13 +91,23 @@ def flowsom(data):
                         for x in range(side) for y in range(side)])
     steps = len(data.train)*data.epochs
     step = 0
+    if data.progress:
+        data.progress("som", 0, steps)
     for _ in range(data.epochs):
-        for i in rng.choice(data.train, len(data.train)):
-            t = step / max(1, steps-1)
-            winner = cdist(data.values[i:i+1], codes, "sqeuclidean").argmin()
-            patch = windows[int(start * (1-t))][winner]
-            patch += (.05 - .04*t) * (data.values[i] - patch)
-            step += 1
+        order = rng.choice(data.train, len(data.train))
+        for offset in range(0,len(order),512):
+            batch = order[offset:offset+512]
+            if som.advance(data.values,codes,side,batch,step,steps,start):
+                step += len(batch)
+            else:
+                for i in batch:
+                    t = step / max(1, steps-1)
+                    winner = cdist(data.values[i:i+1], codes, "sqeuclidean").argmin()
+                    patch = windows[int(start * (1-t))][winner]
+                    patch += (.05 - .04*t) * (data.values[i] - patch)
+                    step += 1
+            if data.progress:
+                data.progress("som", step, steps)
     return _meta(data, codes)
 
 
@@ -120,12 +149,14 @@ def _positions(keys, subset):
     return np.searchsorted(pack(keys), pack(subset))
 
 
-def marker_medians(session, keys, labels, markers, k):
+def marker_medians(session, keys, labels, markers, k, *, progress=None):
     """Pooled, signed, linear medians at the assigned rows, independent of the fit transform."""
     integer(k, 2, 64, "K")
     if (not len(keys) or len(labels) != len(keys) or labels.min() < 0 or labels.max() >= k
             or not markers or len(set(markers)) != len(markers)):
         raise AnalysisError("Invalid phenotype data")
+    if progress:
+        progress("medians", 0, len(markers))
     members = [np.flatnonzero(labels == j) for j in range(k)]
     medians = [[] for _ in members]
     # Bound temporary storage even for large panels. Match Statistics precision,
@@ -135,6 +166,8 @@ def marker_medians(session, keys, labels, markers, k):
         for row, indices in zip(medians, members):
             if len(indices):
                 row.extend(np.median(raw[indices], axis=0, overwrite_input=True).tolist())
+        if progress:
+            progress("medians", min(start + 4, len(markers)), len(markers))
     return medians
 
 
@@ -166,7 +199,7 @@ def saved_medians(session, opts, *, include_heat=False):
     return result
 
 
-def cluster(session, opts):
+def cluster(session, opts, *, progress=None):
     features = opts["features"]
     method = opts.get("algorithm", "kmeans")
     som = method == "flowsom"
@@ -182,10 +215,14 @@ def cluster(session, opts):
     if (type(standardize) is not bool or len(set(profile)) != len(profile)
             or not set(features) <= set(profile) <= set(session.panel.detectors)):
         raise AnalysisError("分析通道无效")
+    if progress:
+        progress("sample")
     keys, n = select_rows(session, dict(opts,limit=0,perTube=0,tubeLimits=None))
     if not n:
         raise AnalysisError("父门内没有事件")
-    x = gather(session, keys, features, transform=transform)
+    x = gather(session, keys, features, transform=transform, progress=progress)
+    if progress:
+        progress("scale")
     source = opts.get("prototype")
     if source is None:
         if opts.get("sourceID"):
@@ -217,17 +254,27 @@ def cluster(session, opts):
     x /= scale
     if not np.isfinite(x).all():
         raise AnalysisError("Nonfinite scaled data")
-    data = ClusterInput(keys,x,train,tuple(features),k,epochs,seed,side)
+    runs = 3 if opts.get("stability") and source is None else 1
+    def training_progress(run):
+        return partial(progress, run=run, runs=runs) if progress and runs > 1 else progress
+
+    data = ClusterInput(keys,x,train,tuple(features),k,epochs,seed,side,training_progress(1))
     part = _meta(data,codes) if source is not None else METHODS[method](data)
     labels = part.labels
     if (labels.shape != (n,) or labels.dtype.kind not in "iu" or labels.min()<0 or labels.max()>=k
             or not np.isfinite(part.codes).all()):
         raise AnalysisError("Invalid cluster assignments")
     extra = dict(training=training, backend="cytorhytm-online-som-average-v1" if som else "scipy-kmeans2-v1")
-    if opts.get("stability") and source is None:
-        from dataclasses import replace
-        extra["agreement"] = [_ari(labels,METHODS[method](replace(data,seed=seed+i)).labels,k)
-                              for i in (1,2)]
+    if runs > 1:
+        extra["agreement"] = []
+        for i in range(1, runs):
+            repeat = replace(data, seed=seed+i, progress=training_progress(i+1))
+            other = METHODS[method](repeat).labels
+            if progress:
+                repeat.progress("agreement")
+            extra["agreement"].append(_ari(labels, other, k))
+    if progress:
+        progress("profiles")
     if som:
         extra.update(model=dict(features=features,side=side,training=training,transform=transform,
                                 standardize=standardize,codes=part.codes.tolist(),
@@ -245,7 +292,9 @@ def cluster(session, opts):
             profiles.append([0.]*len(features))
             continue
         profiles.append(x[member].mean(0,dtype=float).tolist())
-    extra["markerMedians"] = marker_medians(session, keys, labels, profile, k)
+    extra["markerMedians"] = marker_medians(session, keys, labels, profile, k, progress=progress)
+    if progress:
+        progress("write")
     rows = []
     for i in opts["indices"]:
         start,end = keys[:,0].searchsorted([i,i+1])

@@ -15,22 +15,42 @@ private struct Request: Encodable {
     var workspacePath, sampleFolder: String?
     var prototype: SOMModel?
     var wspProgress: Bool?
+    var analysisProgress: Bool?
+    var pointTokens: [String]?
 }
 struct WSPProgress: Decodable {
     enum Stage: String, Decodable { case read, prepare, gates }
     let stage: Stage
     let current, total: Int
 }
+struct AnalysisProgress: Decodable {
+    let stage: String
+    var current, total, run, runs: Int?
+
+    var fraction: Double? {
+        guard let current, let total, total > 0, (0...total).contains(current) else { return nil }
+        return Double(current) / Double(total)
+    }
+}
 private struct Response: Decodable {
     let `protocol`, serial: Int
     let error: String?
     let counts: [Int]?
-    let progress: WSPProgress?
+    let progress: AnalysisProgress?
+}
+struct LinkedRows {
+    let points: Data
+    let colorScale: MapColorScale?
 }
 
 // I/O is serialized. Cancellation can interrupt a blocked pipe read.
 final class Bridge {
-    let queue = DispatchQueue(label: "org.cytorhytm.analysis", qos: .userInitiated)
+    let queue: DispatchQueue
+    init(background: Bool = false) {
+        queue = DispatchQueue(label: background ? "org.cytorhytm.training" : "org.cytorhytm.analysis",
+                              qos: background ? .utility : .userInitiated)
+    }
+    private var planes: [(token:String, data:Data)] = []
     private let lock = NSLock()
     private var child: Process?
     private var input: FileHandle?
@@ -58,7 +78,7 @@ final class Bridge {
     }
     private func cleanup() {
         try? input?.close(); try? output?.close()
-        input = nil; output = nil
+        input = nil; output = nil; planes.removeAll()
         if let scratch { try? fm.removeItem(at: scratch) }
         scratch = nil
     }
@@ -89,7 +109,7 @@ final class Bridge {
     private func send(_ command: String, _ doc: Project, _ token: Int, _ draft: Gate? = nil,
                       options: FitOptions? = nil, color: String? = nil, analysis: AnalysisOptions? = nil, adjustment: Adjustment? = nil,
                       sheets: [String]? = nil, separate: Bool? = nil, workspacePath:String? = nil, sampleFolder:String? = nil,
-                      progress: ((WSPProgress) -> Void)? = nil) throws -> Data {
+                      progress: ((AnalysisProgress) -> Void)? = nil) throws -> Data {
         try connect(token)
         serial += 1
         var inputDoc = doc
@@ -108,7 +128,10 @@ final class Bridge {
         var payload = try JSONEncoder().encode(Request(serial:serial,command:command,project:inputDoc,
                                                        draft:draft,options:options,color:color,analysis:analysis,adjustment:adjustment,
                                                        sheets:sheets,separate:separate,workspacePath:workspacePath,sampleFolder:sampleFolder,
-                                                       prototype:prototype, wspProgress:progress == nil ? nil : true))
+                                                       prototype:prototype,
+                                                       wspProgress:command == "wsp" && progress != nil ? true : nil,
+                                                       analysisProgress:command != "wsp" && progress != nil ? true : nil,
+                                                       pointTokens:command == "render" ? planes.map { $0.token } : nil))
         payload.append(10)
         try input!.write(contentsOf: payload)
         var data = Data()
@@ -131,7 +154,14 @@ final class Bridge {
         }
     }
     func readWorkspace(_ file:URL, folder:URL?, token:Int, progress: ((WSPProgress) -> Void)? = nil) throws -> WSPImport {
-        let data = try send("wsp",Project(),token,workspacePath:file.path,sampleFolder:folder?.path,progress:progress)
+        let handler: ((AnalysisProgress) -> Void)? = progress.map { notify in
+            { update in
+                guard let stage = WSPProgress.Stage(rawValue:update.stage),
+                      let current = update.current, let total = update.total else { return }
+                notify(WSPProgress(stage:stage, current:current, total:total))
+            }
+        }
+        let data = try send("wsp",Project(),token,workspacePath:file.path,sampleFolder:folder?.path,progress:handler)
         return try JSONDecoder().decode(WSPImport.self,from:data)
     }
     func append(_ doc: Project, _ token: Int) throws -> Sample {
@@ -166,11 +196,22 @@ final class Bridge {
         var frame = try JSONDecoder().decode(Frame.self, from: send("render", doc, token))
         let url = scratch!.appendingPathComponent("points.f32")
         defer { try? fm.removeItem(at: url) }
-        frame.points = try Data(contentsOf: url, options: .mappedIfSafe)
+        if let key = frame.pointToken, let i = planes.firstIndex(where: { $0.token == key }) {
+            frame.points = planes.remove(at:i).data
+        } else {
+            // The path is unlinked below. Existing mappings stay immutable.
+            frame.points = try Data(contentsOf:url, options:frame.pointCount > 0 ? .alwaysMapped : [])
+        }
         guard frame.samples.count == doc.paths.count, frame.axes.count == 2,
               frame.histogram.count == 256, frame.histogram.reduce(0,+) <= frame.count,
               frame.pointCount <= frame.count, frame.points.count == 8 * frame.pointCount
         else { throw Failure("坐标或事件数不匹配") }
+        if let key = frame.pointToken {
+            planes.append((key,frame.points))
+            while planes.count > 6 || planes.reduce(0, { $0 + $1.data.count }) > 96 * 1024 * 1024 {
+                planes.removeFirst()
+            }
+        }
         return frame
     }
     func preview(_ doc: Project, _ gate: Gate, _ token: Int) throws -> [Int] {
@@ -184,8 +225,10 @@ final class Bridge {
         defer { try? fm.removeItem(at:url) }
         return try Data(contentsOf:url)
     }
-    func fit(_ doc: Project, _ opts: FitOptions, _ token: Int) throws -> Embedding {
-        let reply = try send("umap",doc,token,options:opts)
+    func fit(_ doc: Project, _ opts: FitOptions, _ token: Int,
+             progress: ((AnalysisProgress) -> Void)? = nil) throws -> Embedding {
+        let reply = try send("umap",doc,token,options:opts,progress:progress)
+        progress?(AnalysisProgress(stage:"finish"))
         let details = try JSONDecoder().decode(FitDetails.self,from:reply)
         let run = try Embedding(id:UUID(),options:opts,details:details,
             fingerprints:opts.indices.map{doc.fingerprints[$0]},gates:doc.gates,
@@ -193,18 +236,24 @@ final class Bridge {
         try run.validate(doc)
         return run
     }
-    func link(_ doc: Project, _ run: Embedding, _ color: String, _ token: Int) throws -> Data {
-        try linkRows(doc,run.keys,color,token)
-    }
     func linkRows(_ doc:Project,_ keys:Data,_ color:String,_ token:Int) throws -> Data {
+        try link(doc,keys,color,token).points
+    }
+    func link(_ doc: Project, _ keys: Data, _ color: String, _ token: Int) throws -> LinkedRows {
+        struct Reply: Decodable { let colorScale: MapColorScale? }
         try connect(token)
         let url = scratch!.appendingPathComponent("keys.u32")
         defer { try? fm.removeItem(at:url) }
         try keys.write(to:url,options:.atomic)
-        _ = try send("link",doc,token,color:color)
+        let reply = try send("link",doc,token,color:color)
+        let scale = try JSONDecoder().decode(Reply.self,from:reply).colorScale
+        if let scale {
+            guard scale.channel == color, [1,5].contains(scale.values.count), (0...0.5).contains(scale.inset)
+            else { throw Failure("Invalid channel color scale") }
+        }
         let data = try take("linked.f32")
         guard data.count == 2*keys.count else { throw Failure("Invalid linked rows") }
-        return data
+        return LinkedRows(points:data,colorScale:scale)
     }
     func markerSummary(_ doc:Project, run:ClusterRun, token:Int) throws -> (medians:[[Double]],percentiles:[[Double]]) {
         struct Reply:Decodable {let markerMedians:[[Double]], heat:[[Double]]?}
@@ -227,8 +276,10 @@ final class Bridge {
               }) else {throw Failure("Invalid event percentiles")}
         return (medians,heat)
     }
-    func analyze(_ doc: Project, _ settings: AnalysisOptions, _ token: Int) throws -> Report {
-        let data = try send("report",doc,token,analysis:settings)
+    func analyze(_ doc: Project, _ settings: AnalysisOptions, _ token: Int,
+                 progress: ((AnalysisProgress) -> Void)? = nil) throws -> Report {
+        let data = try send("report",doc,token,analysis:settings,progress:progress)
+        progress?(AnalysisProgress(stage:"finish"))
         var result = try JSONDecoder().decode(AnalysisResult.self,from:data)
         if settings.kind == .clusters { result.assignments = try take("clusters.u32") }
         if settings.isSOM {

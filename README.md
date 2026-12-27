@@ -6,6 +6,10 @@
 
 **Free and open source, forever.** Every feature in the official app is free for everyone. We’ll publish the source for every release under [GNU GPLv3](#license). No subscriptions or paid editions.
 
+[Download CytoRhytm 0.3.2 for Mac](https://downloads.labrhytm.com/cytorhytm/8/CytoRhytm-0.3.2-8-arm64.zip) · [Release and source](https://github.com/chenzhh16-cyber/CytoRhytm/releases/tag/v0.3.2)
+
+The official build requires an Apple silicon Mac running macOS 27 or later. Unzip the archive, move CytoRhytm to Applications, and use **CytoRhytm → Check for Updates…** to check for signed updates.
+
 ## Why we built CytoRhytm
 
 **Is that same population in the next tube?** To find out, you switch samples, adjust a gate and check another pair of markers. In the cytometry software we’ve used on the Mac, these everyday interactions often felt sluggish. A brief pause while a plot redraws is easy to overlook. Repeat it dozens of times and it breaks your train of thought.
@@ -38,7 +42,7 @@ After acquisition, open the FCS files in **CytoRhytm**. Keep the plate layout be
 
 ## Build for macOS
 
-CytoRhytm v0.3.1 is a research preview distributed as source. Use an Apple silicon Mac, arm64 Python 3.11 and the Xcode command line tools. The MLX binaries tested here target macOS 27.0. Compatibility with earlier systems is unverified.
+To build CytoRhytm v0.3.2 from source, use an Apple silicon Mac, arm64 Python 3.11 and the Xcode command line tools. The MLX binaries tested here target macOS 27.0. Compatibility with earlier systems is unverified.
 
 Run these commands from the repository root. Installing the dependencies requires internet access. The resulting app bundles its Python worker and can analyze files offline.
 
@@ -180,7 +184,11 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 上机后，在 **CytoRhytm** 中打开仪器导出的 FCS 文件。对照 LabRhytm 里的孔板布局，找到每管样本对应的对照，逐管核对圈门。
 
-### v0.3.1 原生工作台
+### v0.3.2 原生工作台
+
+[下载 Mac 正式版](https://downloads.labrhytm.com/cytorhytm/8/CytoRhytm-0.3.2-8-arm64.zip) · [发布说明与对应源码](https://github.com/chenzhh16-cyber/CytoRhytm/releases/tag/v0.3.2)
+
+正式版适用于配备 Apple 芯片、运行 macOS 27 或更高版本的 Mac。解压后把 CytoRhytm 移到「应用程序」，通过「CytoRhytm → 检查更新…」获取签名更新。
 
 按[构建步骤](#build-for-macos)在仓库根目录运行命令，即可打开两管合成样本。需要 Apple 芯片 Mac、arm64 Python 3.11 和 Xcode 命令行工具。当前 MLX 二进制文件面向 macOS 27.0，旧系统尚未验证。首次启动按本机偏好选择简体中文或英文，在空白页或右上角 **⋯** 切换后，本机会记住选择。
 

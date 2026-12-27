@@ -11,7 +11,7 @@ struct ScaleControl: View {
                 Text(m.scaleName(m.project.scales[name] ?? "linear"))
                 Image(systemName:"chevron.down").font(.system(size:9,weight:.medium))
             }.font(.system(size:11.5,weight:.medium))
-                .foregroundStyle(m.project.ranges?[name] == nil ? Theme.muted : Theme.green)
+                .foregroundStyle(m.project.fitGate == true || m.project.ranges?[name] != nil ? Theme.green : Theme.muted)
                 .padding(.horizontal,7).frame(height:30).contentShape(Rectangle())
         }.buttonStyle(.plain).fixedSize().help(m.tr("Scale and limits","标度与范围"))
             .popover(isPresented:$visible) {
@@ -55,7 +55,7 @@ private struct AxisDraft {
     init(_ name:String, _ axis:Domain, _ doc:Project) {
         self.name = name
         scale = doc.scales[name] ?? "linear"
-        automatic = doc.ranges?[name] == nil
+        automatic = doc.fitGate == true || doc.ranges?[name] == nil
         lo = String(format:"%.10g",axis.minimum); hi = String(format:"%.10g",axis.maximum)
         rail = axis.rail ?? [axis.minimum,axis.maximum]
     }
@@ -154,6 +154,7 @@ private struct AxisSettings: View {
             HStack {
                 Button(m.tr("Initial range","初始范围")) { visible = false; m.setFullRange(false) }
                 Button(m.tr("Full range","完整范围")) { visible = false; m.setFullRange(true) }
+                Button(m.tr("Fit current gate","适配当前门")) { visible = false; m.setGateFit(true) }
                 Spacer()
                 Button(m.tr("Cancel","取消")) { visible = false }.keyboardShortcut(.cancelAction)
                 Button(m.tr("Apply","应用")) {
@@ -161,7 +162,7 @@ private struct AxisSettings: View {
                     m.configureAxes(edits.map(\.name),edits.map(\.scale),edits.map(\.limits))
                 }.keyboardShortcut(.defaultAction).disabled(!edits.allSatisfy(\.valid))
             }
-        }.padding(17).frame(width:480).tint(Theme.green)
+        }.padding(17).frame(width:540).tint(Theme.green)
         .onAppear {
             let names = m.project.isHistogram ? [m.project.x] : [m.project.x,m.project.y]
             edits = names.enumerated().map { i,name in AxisDraft(name,frame.axes[i],m.project) }

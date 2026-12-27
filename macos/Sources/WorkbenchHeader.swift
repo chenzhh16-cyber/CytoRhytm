@@ -110,10 +110,10 @@ struct WorkbenchHeader: View {
                     Divider()
                 }
                 if m.panel == .statistics {
-                    Button(m.tr("Excel workbooks…","导出 Excel…")) { m.showingExcel = true }
+                    Button(m.excelExportTitle) { m.showingExcel = true }
                         .disabled(m.project.tables?.contains(where:{$0.result != nil}) != true)
-                }
-                if m.panel != .layout {
+                    Button(m.tr("Export current table to CSV…","导出当前表 CSV…")) { m.export() }.disabled(!m.readyToExport)
+                } else if m.panel != .layout {
                     Button(m.panel == .compensation ? m.tr("Export applied matrix CSV","导出已应用矩阵 CSV") : m.tr("Export CSV","导出 CSV")) { m.export() }.disabled(!m.readyToExport)
                 }
                 if m.panel == .clusters {

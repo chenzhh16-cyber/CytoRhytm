@@ -1,5 +1,11 @@
 """Local desktop worker. One project per process, one request per JSON line."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from uuid import uuid4
+import os
+import weakref
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -9,6 +15,7 @@ from time import monotonic
 import numpy as np
 from flowutils import transforms
 
+from .cache import ColumnCache, config_key as _config_key, ram
 from .analysis import prepare, _compensate, adjust
 from .fcs import AnalysisError, align, read_sample
 from .gates import gate_column, populations, statistics
@@ -176,13 +183,20 @@ def axis_info(values, scale, limits=None, *, fit=False):
     return dict(low=float(low), high=float(high), minimum=float(raw_limits[0]), maximum=float(raw_limits[1]), ticks=ticks)
 
 
-def plot_axis(col, valid, scale, *, root=None, limits=None):
-    """Fit the tube's retained events once, independently of the displayed gate."""
+def plot_axis(col, valid, scale, *, root=None, limits=None, gate_fit=False):
+    """Fit a display range without changing the event mask or the slider extent."""
     all_values = col if valid is None else col[valid]
     values = all_values
     if root is not None and not root.all():
         values = col[root if valid is None else (root & valid)]
-    info = axis_info(values, scale, limits, fit=root is not None)
+    if gate_fit:
+        # Use actual order statistics in display space. Interpolating between
+        # an extreme and its neighbour can still flatten a small population.
+        trim = len(values) // 100
+        if trim:
+            last = len(values) - 1 - trim
+            values = np.partition(values, (trim, last))[[trim, last]]
+    info = axis_info(values, scale, limits, fit=root is not None and not gate_fit)
     # Keep the slider over the entire tube, including any manual extent.
     lower, upper = info["low"], info["high"]
     if len(all_values):
@@ -197,18 +211,6 @@ def plot_axis(col, valid, scale, *, root=None, limits=None):
 def source_key(path):
     st = path.stat()
     return path, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, st.st_dev
-
-
-def _config_key(value):
-    """Snapshot JSON settings by value. Swift encodes integral doubles as integers."""
-    if isinstance(value, dict):
-        return frozenset((k, _config_key(v)) for k, v in value.items())
-    if isinstance(value, list):
-        return tuple(map(_config_key, value))
-    # A boolean is never a valid substitute for a numeric coefficient.
-    if isinstance(value, bool):
-        return (bool, value)
-    return value
 
 
 @dataclass
@@ -226,15 +228,19 @@ class Session:
     extrema: tuple = ()
     columns: object = None
     initial_axis: object = None
+    views: OrderedDict = field(default_factory=OrderedDict)
+    rule_keys: tuple = ()
 
     def cache_columns(self):
         # Bounded per-session cache. Skip transforms on unused channels, especially
         # on first load of an unmixed panel with many fluorescence parameters.
-        session = self
+        session = weakref.proxy(self)
+        self.views.clear()
 
-        @lru_cache(maxsize=32)
         def lookup(index, name, scale):
             return gate_column(session.prepared[index], name, scale_rule(scale))
+
+        lookup = ColumnCache(lookup)
 
         # Gate edits leave the initial viewport intact. Cleaning changes All,
         # so include its settings in the key without retaining old event masks.
@@ -246,7 +252,7 @@ class Session:
         self.columns = lookup
         self.initial_axis = initial_axis
 
-    def compute(self, index, gates, exclusion=None):
+    def compute(self, index, gates, exclusion=None, *, packed=False, previous=None):
         def get(name, rule):
             if rule is None:
                 return self.columns(index, name, "linear")
@@ -254,7 +260,8 @@ class Session:
                 return self.columns(index,name,rule["key"])
             scale = next(key for key, value in SCALES.items() if value == rule)
             return self.columns(index, name, scale)
-        return populations(self.prepared[index], gates, column=get, exclusion=exclusion)
+        return populations(self.prepared[index], gates, column=get, exclusion=exclusion,
+                           packed=packed, previous=previous)
 
 
     def loaded_samples(self):
@@ -313,23 +320,45 @@ class Session:
         rules = tuple(plan.get("sample_gates", {}).get(s.id, plan["gates"]) for s in samples)
         # Editing an isolated tube should not invalidate every other population.
         filters = tuple(plan.get("exclusions", {}).get(s.id) for s in samples)
-        def sample_masks(i, rule):
-            if i < len(self.masks) and self.rules[i] == rule and self.exclusions[i] == filters[i]:
-                return self.masks[i]
-            if progress:
-                progress("gates", i + 1, len(samples))
-            return self.compute(i, rule, filters[i])
-        masks = tuple(sample_masks(i, rule) for i, rule in enumerate(rules))
-        self.summaries = tuple(self.summaries[i] if i < len(self.masks) and self.masks[i] is mask
-                               else list(statistics(mask, rules[i])) for i, mask in enumerate(masks))
-        # Cache numbers, never old event masks. Discard only the tubes whose
-        # memberships changed. The channel extrema also survive gate edits.
-        self.stat_cache = tuple(self.stat_cache[i] if i < len(self.masks) and self.masks[i] is mask
-                                else {} for i, mask in enumerate(masks))
-        self.extrema = tuple(self.extrema[i] if i < len(self.masks) and self.exclusions[i] == filters[i]
-                             else {} for i in range(len(masks)))
-        self.exclusions = filters
-        self.masks, self.rules = masks, rules
+        selected = project["selected"]
+        self.columns.active = selected
+        shared = _config_key(plan["gates"])
+        keys = tuple((shared if rule is plan["gates"] else _config_key(rule), _config_key(filters[i]))
+                     for i, rule in enumerate(rules))
+        order = [selected] + [i for i in range(len(samples)) if i != selected]
+        pending = [i for i in order if i >= len(self.masks) or self.rule_keys[i] != keys[i]]
+        results = list(self.masks) + [None] * (len(samples)-len(self.masks))
+
+        def compute_tube(i):
+            old = self.masks[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1] else None
+            return self.compute(i, rules[i], filters[i], packed=True, previous=old)
+
+        # Only independent tubes run concurrently. Never publish a partially
+        # updated panel or change source row order if a worker fails.
+        if pending:
+            largest = max(len(samples[i].raw) for i in pending)
+            workers = min(len(pending), 4, max(1,(os.cpu_count() or 2)//2),
+                          max(1, ram() // max(1, largest * 1024)))
+            if workers > 1 and largest >= 20000:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tube") as pool:
+                    for done, (i, result) in enumerate(zip(pending, pool.map(compute_tube, pending)),1):
+                        results[i] = result
+                        if progress:
+                            progress("gates", done, len(pending))
+            else:
+                for done, i in enumerate(pending,1):
+                    if progress:
+                        progress("gates", done, len(pending))
+                    results[i] = compute_tube(i)
+            masks = tuple(results)
+            self.summaries = tuple(self.summaries[i] if i < len(self.masks) and self.masks[i] is mask
+                                   else list(statistics(mask, rules[i])) for i, mask in enumerate(masks))
+            self.stat_cache = tuple(self.stat_cache[i] if i < len(self.masks) else OrderedDict()
+                                    for i in range(len(masks)))
+            self.extrema = tuple(self.extrema[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1]
+                                 else {} for i in range(len(masks)))
+            self.exclusions = deepcopy(filters)
+            self.masks, self.rules, self.rule_keys = masks, deepcopy(rules), keys
         if project["focus"] not in self.masks[project["selected"]]:
             raise AnalysisError("项目选中的门不存在")
         return plan
@@ -368,7 +397,7 @@ class Session:
         points.tofile(self.directory / "matrix.f32")
         return dict(axes=axes,count=len(indices),total=total)
 
-    def execute(self, command, project, draft=None):
+    def execute(self, command, project, draft=None, *, point_tokens=None):
         plan = self.evaluate(project)
         selected = project["selected"]
         focused = project["focus"]
@@ -399,17 +428,31 @@ class Session:
             return dict(counts=counts)
         if command != "render":
             raise AnalysisError("未知请求")
+        # A gate edit below the displayed parent often changes only counts.
+        # Reuse pixels only if the exact membership, axes and viewport match
+        # and Swift still owns the original, immutable mapping.
+        view = (self.masks[selected].records[focused].token,
+                _config_key([project[k] for k in ("x","y","scales")]),
+                _config_key([project.get(k) for k in ("ranges","fitGate","fullRange")]))
+        if point_tokens is not None and view in self.views:
+            prior = self.views[view]
+            if prior["pointToken"] in point_tokens:
+                self.views.move_to_end(view)
+                return dict(prior, samples=[self.summary(i) for i in range(len(self.prepared))])
         mask = self.masks[selected][focused]
         axes = []
         columns = []
         visible = mask.copy()
         ranges = project.get("ranges", {})
-        fit = not project.get("fullRange", False)
+        gate_fit = project.get("fitGate") is True
+        fit = gate_fit or not project.get("fullRange", False)
         exclusions = _config_key(self.exclusions[selected])
         for name in (project["x"], project["y"]):
             scale = project["scales"].get(name, "linear")
             col, valid = self.columns(selected, name, scale)
-            if fit and ranges.get(name) is None:
+            if gate_fit and (mask if valid is None else mask & valid).any():
+                info = plot_axis(col, valid, scale, root=mask, gate_fit=True)
+            elif fit and (gate_fit or ranges.get(name) is None):
                 info = self.initial_axis(selected, name, scale, exclusions)
             else:
                 info = plot_axis(col, valid, scale, limits=ranges.get(name))
@@ -426,12 +469,20 @@ class Session:
         for i, (col, info) in enumerate(zip(columns, axes)):
             points[:, i] = (col[visible] - info["low"]) / (info["high"] - info["low"])
         points.tofile(self.directory / "points.f32")
-        return dict(axes=axes, histogram=histogram, count=int(mask.sum()), pointCount=len(points),
+        result = dict(axes=axes, histogram=histogram, count=int(mask.sum()), pointCount=len(points),
                     x=project["x"], y=project["y"], scales=project["scales"],
                     samples=[self.summary(i) for i in range(len(self.prepared))],
                     channels=[dict(name=c.detector, marker=c.marker, role=c.role,
                                    unit=("s" if self.panel.samples[selected].timestep or self.prepared[selected].time_axis else c.unit or "ticks") if c.role == "time" else c.unit)
                               for c in self.panel.samples[0].channels])
+
+        if point_tokens is not None:
+            result["pointToken"] = str(uuid4())
+            self.views[view] = {k:v for k,v in result.items() if k != "samples"}
+            self.views.move_to_end(view)
+            while len(self.views) > 6:
+                self.views.popitem(last=False)
+        return result
 
     def dispatch(self, message, *, progress=None):
         if message["protocol"] != PROTOCOL:
@@ -454,30 +505,43 @@ class Session:
             self.evaluate(project)
             return saved_medians(self, message["analysis"], include_heat=message["command"] == "markerHeatmap")
         if message["command"] == "report":
+            if progress and message["analysis"]["kind"] == "clusters":
+                progress("prepare")
             from .explore import analyze
             self.evaluate(project)
             if "prototype" in message:
                 message["analysis"]["prototype"] = message["prototype"]
-            return analyze(self, message["analysis"], project["scales"])
+            return analyze(self, message["analysis"], project["scales"], progress=progress)
         if message["command"] in ("umap", "link"):
+            if progress and message["command"] == "umap":
+                progress("prepare")
             from . import reduction
             self.evaluate(project)
             if message["command"] == "umap":
-                return reduction.fit(self, message["options"])
+                return reduction.fit(self, message["options"], progress=progress)
             return reduction.link(self, project, message)
-        return self.execute(message["command"], project, message.get("draft"))
+        return self.execute(message["command"], project, message.get("draft"), point_tokens=message.get("pointTokens"))
 
 
 def progress_reporter(serial):
+    # MLX diagnostics are redirected during fitting. Keep the original protocol pipe.
+    stream = sys.stdout
     last = 0.
-    def report(stage, current, total):
-        nonlocal last
+    previous = None
+
+    def report(stage, current=None, total=None, *, run=None, runs=None):
+        nonlocal last, previous
         now = monotonic()
-        if current not in (1, total) and now - last < .1:
+        key = (stage, run)
+        if key == previous and current != total and now - last < .1:
             return
-        last = now
-        print(json.dumps(dict(protocol=PROTOCOL, serial=serial,
-                              progress=dict(stage=stage, current=current, total=total))), flush=True)
+        last, previous = now, key
+        update = dict(stage=stage)
+        if total is not None:
+            update.update(current=current, total=total)
+        if run is not None:
+            update.update(run=run, runs=runs)
+        print(json.dumps(dict(protocol=PROTOCOL, serial=serial, progress=update)), file=stream, flush=True)
     return report
 
 
@@ -488,7 +552,9 @@ def main():
         try:
             req = json.loads(line, object_pairs_hook=_unique_keys)
             # Older callers expect exactly one response line per request.
-            progress = progress_reporter(req["serial"]) if req.get("wspProgress") is True else None
+            requested = ((req.get("wspProgress") is True and req.get("command") == "wsp") or
+                         (req.get("analysisProgress") is True and req.get("command") in ("umap", "report")))
+            progress = progress_reporter(req["serial"]) if requested else None
             result = session.dispatch(req, progress=progress)
             response = dict(protocol=PROTOCOL, serial=req["serial"], **result)
             text = json.dumps(response, ensure_ascii=False, allow_nan=False)
