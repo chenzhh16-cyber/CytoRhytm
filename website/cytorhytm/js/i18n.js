@@ -31,7 +31,7 @@ const locales = {
     openTitle:"源于开放科学，与尊重开放科学的人共享。", openBody:"从读取 FCS 到联合 UMAP，我们会按 GNU GPLv3 公开每个版本的源码。欢迎复核分析结果，或和我们一起改进工作台。",
     readLicense:"阅读 GPLv3", brandTitle:"品牌使用规则",
     brandBody:"论文、教程和评测可以引用 CytoRhytm，也可以展示界面截图。发布修改版时，请使用独立的名称和图标，注明发布者。可用“基于 CytoRhytm 开发”说明来源。",
-    brandTerms:"GPLv3 允许第三方收费分发软件，但不授予商标权。未经许可，请勿将 CytoRhytm 的名称、标志或应用图标用作自己的品牌，也不得暗示官方发布或背书。",
+    brandTerms:"CytoRhytm 官方永久免费，谨防第三方倒卖。GPLv3 不授予商标权。未经许可，请勿将 CytoRhytm 的名称、标志或应用图标用作自己的品牌，也不得暗示官方发布或背书。",
     source:"在 GitHub 查看源码",load:"读取 FCS、补偿和标度变换",compute:"数值计算和聚类",gpu:"GPU 加速联合降维",preview:"研究预览版",top:"回到顶部"
   },
   "zh-Hant": {
@@ -66,7 +66,7 @@ const locales = {
     openTitle:"源於開放科學，與尊重開放科學的人共享。", openBody:"從讀取 FCS 到聯合 UMAP，我們會依 GNU GPLv3 公開每個版本的原始碼。歡迎複核分析結果，或和我們一起改進工作台。",
     readLicense:"閱讀 GPLv3", brandTitle:"品牌使用規範",
     brandBody:"論文、教學和評測可以引用 CytoRhytm，也可以展示介面截圖。發布修改版時，請使用獨立的名稱和圖示，註明發布者。可用「以 CytoRhytm 為基礎開發」說明來源。",
-    brandTerms:"GPLv3 允許第三方收費散布軟體，但不授予商標權。未經許可，請勿將 CytoRhytm 的名稱、標誌或應用程式圖示用作自己的品牌，也不得暗示官方發布或背書。",
+    brandTerms:"CytoRhytm 官方永久免費，慎防第三方轉售。GPLv3 不授予商標權。未經許可，請勿將 CytoRhytm 的名稱、標誌或應用程式圖示用作自己的品牌，也不得暗示官方發布或背書。",
     source:"在 GitHub 查看原始碼",load:"讀取 FCS、補償和尺度轉換",compute:"數值計算和分群",gpu:"GPU 加速聯合降維",preview:"研究預覽版",top:"回到頂端"
   },
   en: {
@@ -100,7 +100,7 @@ const locales = {
     openTitle:"Built on open science. Shared with those who respect it.", openBody:"We’ll publish the code for each release under GNU GPLv3, from reading FCS files to fitting a joint UMAP. Check the results on your Mac or help us improve the app.",
     readLicense:"Read GPLv3", brandTitle:"Brand policy",
     brandBody:"You may cite CytoRhytm and show screenshots in papers, tutorials and reviews. Give your fork a distinct name and icon, identify the publisher and use “Based on CytoRhytm” to credit the project.",
-    brandTerms:"GPLv3 allows third parties to sell copies and grants no trademark rights. Please get permission before using the CytoRhytm name, logo or app icon as your own branding. Do not imply official distribution or endorsement.",
+    brandTerms:"The official CytoRhytm app will always be free. Beware of third-party resellers. GPLv3 grants no trademark rights. Please get permission before using the CytoRhytm name, logo or app icon as your own branding. Do not imply official distribution or endorsement.",
     source:"View source on GitHub",load:"FCS parsing, compensation and transforms",compute:"Numerical methods and clustering",gpu:"GPU-accelerated joint UMAP",preview:"Research preview",top:"Back to top"
   },
   es: {
@@ -135,7 +135,7 @@ const locales = {
     openTitle:"Nace de la ciencia abierta. Se comparte con quienes la respetan.", openBody:"Publicaremos el código de cada versión bajo la licencia GNU GPLv3, desde la lectura de archivos FCS hasta el cálculo del UMAP conjunto. Comprueba los resultados en tu Mac o ayúdanos a mejorar la aplicación.",
     readLicense:"Leer la GPLv3", brandTitle:"Uso de la marca",
     brandBody:"Puedes citar CytoRhytm y mostrar capturas en artículos, tutoriales y reseñas. Si publicas una versión modificada, elige un nombre y un icono propios e identifica al responsable de la publicación. Puedes indicar «Basado en CytoRhytm».",
-    brandTerms:"La GPLv3 permite vender copias y no concede derechos de marca. No uses el nombre, el logotipo ni el icono de CytoRhytm como marca propia sin permiso. Evita sugerir que el proyecto publica o respalda tu versión.",
+    brandTerms:"La aplicación oficial de CytoRhytm siempre será gratuita. Ten cuidado con la reventa por parte de terceros. La GPLv3 no concede derechos de marca. No uses el nombre, el logotipo ni el icono de CytoRhytm como marca propia sin permiso. Evita sugerir que el proyecto publica o respalda tu versión.",
     source:"Ver código en GitHub",load:"Lectura de FCS, compensación y transformaciones",compute:"Cálculo numérico y agrupamiento",gpu:"UMAP conjunto acelerado por GPU",preview:"Versión preliminar para investigación",top:"Volver arriba"
   }
 };

@@ -268,8 +268,12 @@ Copyright © 2026 CytoRhytm contributors · [GPL-3.0-only](LICENSE) · [Notice](
 
 CytoRhytm’s original code and documentation use the GNU General Public License, version 3 only. Contributors retain their copyrights and submit their work under the same license. Third-party components keep their own licenses.
 
-Our commitment to free access applies to official releases. The GPL allows third parties to charge for copies. When distributing binaries, provide the corresponding source under the GPL, preserve notices and identify modifications and their dates. The software license grants no trademark rights. Please distinguish unofficial builds from official releases.
+**The official CytoRhytm app will always be free. Beware of third-party resellers.**
+
+When distributing binaries, provide the corresponding source under the GPL, preserve notices and identify modifications and their dates. The software license grants no trademark rights. Please distinguish unofficial builds from official releases.
 
 CytoRhytm 自有代码和文档采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版）。贡献者保留著作权，提交的贡献适用同一许可。第三方组件沿用各自的许可证。
 
-永久免费是我们对官方版本的承诺。GPL 允许第三方收费分发。分发二进制版本时，请按 GPL 提供对应源码、保留相关声明，并标明修改及日期。软件许可不授予商标权。发布非官方版本时，请按[品牌使用规则](TRADEMARKS.md#cytorhytm-品牌使用规则)明确区分来源。
+**CytoRhytm 官方永久免费，谨防第三方倒卖。**
+
+分发二进制版本时，请按 GPL 提供对应源码、保留相关声明，并标明修改及日期。软件许可不授予商标权。发布非官方版本时，请按[品牌使用规则](TRADEMARKS.md#cytorhytm-品牌使用规则)明确区分来源。
