@@ -7,6 +7,17 @@
 - 新增 [性能相关回归](../tests/test_performance.py)。运行 `bash macos/build-som.sh` 后执行 `.venv-engine/bin/python -m unittest discover -s tests`，可核对压缩位图、增量失效、参照门、预处理映射和原生训练。C 内核关闭浮点收缩，候选距离无法可靠区分时按原 SciPy 路径重算该批次。
 - [原生窗口测试](../macos/Tests/Window.swift) 的 `CYTO_CONCURRENCY=1` 覆盖后台分析期间切换样本、编辑门、拒绝过期结果、取消和重新开始。使用与 `CYTO_PROGRESS=1` 相同的合成双管项目。
 
+### 修改末级门的耗时
+
+在 Apple M1 Pro、16 GB、macOS 27.0、Python 3.11.6、NumPy 2.2.6 上运行 [门控计时脚本](../examples/benchmark_gating.py)。每管 25 万个合成事件，共 4 管，每管 40 个参数、20 个矩形门，其中 12 个信号通道参与 Logicle 圈门。预热后每项计时 5 次，取中位数。
+
+| 操作 | 优化前内核 | 0.3.2 |
+| --- | ---: | ---: |
+| 原样重绘 | 7.45 ms | 7.36 ms |
+| 修改四管共享的末级门 | 1,084.04 ms | 10.16 ms |
+| 只修改第一管的末级门 | 21.92 ms | 8.15 ms |
+
+在仓库根目录执行 `python -m examples.benchmark_gating`。计时从内核收到请求到写完当前图的坐标，排除首次导入、进程通信和屏幕绘制。每项计时后核对所有管的逐事件门归属、门统计和当前图的坐标，三个结果摘要均与优化前相同。共享门的收益受通道缓存容量和受影响的子门数量影响。这里没有测量 FlowJo。
 
 ## 群体探索
 
