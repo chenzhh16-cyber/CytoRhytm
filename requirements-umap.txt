@@ -1,0 +1,4 @@
+-r requirements-engine.txt
+mlx==0.32.5
+mlx-metal==0.32.5
+mlx-vis==0.7.0

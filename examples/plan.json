@@ -1,0 +1,14 @@
+{
+  "compensation": {"state": "uncompensated", "source": "embedded"},
+  "transforms": {
+    "FITC-A": {"kind": "asinh", "cofactor": 5},
+    "PE-A": {"kind": "asinh", "cofactor": 5}
+  },
+  "gates": [
+    {"id": "Cells", "kind": "rectangle", "x": "FSC-A", "y": "SSC-A", "bounds": [20, 60, 20, 30]},
+    {"id": "Subset", "parent": "Cells", "kind": "polygon", "x": "FSC-A", "y": "SSC-A",
+     "vertices": [[10, 10], [55, 10], [55, 35], [10, 35]]},
+    {"id": "Q2", "parent": "Subset", "kind": "quadrant", "x": "FITC-A", "y": "PE-A",
+     "cuts": [0, 0], "region": "Q2"}
+  ]
+}

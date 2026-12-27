@@ -1,0 +1,501 @@
+"""Local desktop worker. One project per process, one request per JSON line."""
+from dataclasses import dataclass
+from functools import lru_cache
+import json
+from pathlib import Path
+import sys
+from time import monotonic
+
+import numpy as np
+from flowutils import transforms
+
+from .analysis import prepare, _compensate, adjust
+from .fcs import AnalysisError, align, read_sample
+from .gates import gate_column, populations, statistics
+from .run import run, _unique_keys
+
+PROTOCOL = 2
+COMPENSATION = {
+    "unmixed": {"state": "compensated"},
+    "already": {"state": "compensated"},
+    "embedded": {"state": "uncompensated", "source": "embedded"},
+    "raw": {"state": "uncompensated", "source": "none"},
+}
+LOGICLE = dict(t=262144.0, m=4.5, w=0.5, a=0.0)
+COFACTOR = 150.0
+HISTOGRAM_BINS = 256
+
+
+SCALES = {
+    "linear": dict(kind="identity"),
+    "log10": dict(kind="log10"),
+    "logicle": dict(kind="logicle", **LOGICLE),
+    "wide": dict(kind="logicle", **dict(LOGICLE, w=1.25)),
+    "asinh": dict(kind="asinh", cofactor=COFACTOR),
+}
+
+
+def scale_rule(scale):
+    if scale in SCALES:
+        return SCALES[scale]
+    if isinstance(scale,str) and scale.startswith("wsp:"):
+        from .wsp_scales import parameters
+        parameters(scale)
+        return dict(kind="wsp",key=scale)
+    raise AnalysisError(f"未知坐标变换 {scale}")
+
+
+def gate_rule(gate, scales):
+    rule = dict(gate)
+    rule.pop("quadrantGroup", None)
+    # The embedding controls the viewer only. A sampled UMAP must never
+    # redefine membership of a full-data population.
+    rule.pop("embeddingID", None)
+    transforms = {}
+    for key in ("x", "y"):
+        name = rule[key]
+        scale = rule.pop(key + "Scale", None) or scales.get(name, "linear")
+        if (key, rule["kind"]) not in (("x", "rangeY"), ("y", "rangeX")):
+            transforms[name] = scale_rule(scale)
+    rule["axis_transforms"] = transforms
+    return rule
+
+
+def plan_for(project, detectors):
+    if project["mode"] not in COMPENSATION:
+        raise AnalysisError("请选择数据的补偿状态")
+    scales = project["scales"]
+    if not isinstance(scales, dict) or not scales.keys() <= set(detectors):
+        raise AnalysisError("项目中的通道设置与 FCS 不一致")
+    for scale in scales.values():
+        scale_rule(scale)
+    # Each gate carries the transforms used when drawn. Display changes must never
+    # recalculate an existing gate under a different coordinate system.
+    base = COMPENSATION[project["mode"]].copy()
+    if "residual" in project:
+        base["residual"] = project["residual"]
+    plan = dict(compensation=base, transforms={},
+                gates=[gate_rule(g, scales) for g in project["gates"]])
+    exclusions = project.get("exclusions", {})
+    if exclusions:
+        if not isinstance(exclusions,dict) or not exclusions.keys() <= set(project["fingerprints"]):
+            raise AnalysisError("清洗规则与样本不一致")
+        plan["exclusions"] = {"s_"+sha[:20]:spec for sha,spec in exclusions.items()}
+    clocks = project.get("wspTime", {})
+    if clocks:
+        if not isinstance(clocks,dict) or not clocks.keys() <= set(project["fingerprints"]):
+            raise AnalysisError("WSP time axis mismatch")
+        plan["time_axes"] = {"s_"+sha[:20]:clock for sha,clock in clocks.items()}
+    matrices = project.get("wspMatrices", {})
+    if matrices:
+        if not matrices.keys() <= set(project["fingerprints"]):
+            raise AnalysisError("WSP sample matrix mismatch")
+        plan["per_sample"] = {"s_"+sha[:20]:dict(config,state="uncompensated",source="explicit",
+                               **({"residual":base["residual"]} if "residual" in base else {}))
+                              for sha,config in matrices.items()}
+    overrides = project.get("tubeGates", {})
+    if not isinstance(overrides, dict) or not overrides.keys() <= set(project["fingerprints"]):
+        raise AnalysisError("项目中的独立门与样本不匹配")
+    if overrides:
+        plan["sample_gates"] = {"s_"+sha[:20]: [gate_rule(g, scales) for g in strategy["gates"]]
+                                for sha, strategy in overrides.items()}
+    return plan
+
+
+def transform_axis(raw, scale, inverse=False):
+    if scale.startswith("wsp:"):
+        from .wsp_scales import transform
+        return transform(raw,scale,inverse)
+    if scale in ("logicle", "wide"):
+        fn = transforms.logicle_inverse if inverse else transforms.logicle
+        return fn(raw, None, **dict(LOGICLE, w=SCALES[scale]["w"]))
+    if scale == "asinh":
+        return np.sinh(raw)*COFACTOR if inverse else np.arcsinh(raw/COFACTOR)
+    if scale == "log10":
+        return 10.0**raw if inverse else np.log10(raw)
+    return raw
+
+
+def initial_scale(sample, index):
+    channel = sample.channels[index]
+    if channel.role != "signal":
+        return "linear"
+    if channel.value_range > LOGICLE["t"] and len(sample.acquired) >= 200:
+        # Choose one fixed transform per channel for the entire panel. Estimate on
+        # a small stride so opening a tube does not transform every signal column.
+        x = sample.acquired[::max(1, len(sample.acquired)//2048), index]
+        lo, mid, hi = transform_axis(np.quantile(x, [.01, .5, .99]), "logicle")
+        if mid > lo + .65*(hi-lo) and mid > .4:
+            return "wide"
+    return "logicle"
+
+
+def axis_info(values, scale, limits=None, *, fit=False):
+    """Tick labels and manual ranges are in channel units, gate geometry in transformed units."""
+    if limits is None:
+        low, high = (float(np.min(values)), float(np.max(values))) if len(values) else (0., 1.)
+        if fit and len(values) >= 200:
+            tail = .001 if scale == "linear" else .01
+            left, right = np.quantile(values, (tail, 1-tail))
+            if right > left:
+                low, high = float(left), float(right)
+        pad = (high-low)*(.075 if fit and len(values) >= 200 else .035) if high > low else max(1., abs(low)*.05)
+        low, high = low-pad, high+pad
+        raw_limits = transform_axis(np.array([low, high]), scale, inverse=True)
+    else:
+        raw_limits = np.asarray(limits, dtype=float)
+        if (raw_limits.shape != (2,) or not np.isfinite(raw_limits).all() or raw_limits[1] <= raw_limits[0]
+                or (scale == "log10" and raw_limits[0] <= 0)):
+            raise AnalysisError("坐标范围无效")
+        low, high = transform_axis(raw_limits, scale)
+    if not np.isfinite([low, high, high-low]).all() or high <= low:
+        raise AnalysisError("坐标范围无效")
+    if scale == "linear":
+        step = (high - low) / 6
+        unit = 10.0 ** np.floor(np.log10(step))
+        step = min((1, 2, 2.5, 5, 10), key=lambda k: abs(k * unit - step)) * unit
+        raw = np.arange(np.ceil(low / step), np.floor(high / step) + 1) * step
+        pos = raw
+    else:
+        positive = 10.0 ** np.arange(-12, 39)
+        if scale == "log10":
+            raw = positive if high-low > 3 else np.sort(np.concatenate([positive,2*positive,5*positive]))
+        else:
+            raw = np.concatenate((-positive[::-1], [0], positive))
+        pos = transform_axis(raw, scale)
+        if np.count_nonzero((pos >= low) & (pos <= high)) < 2:
+            pos = np.linspace(low,high,6)
+            raw = transform_axis(pos, scale, inverse=True)
+    ticks = []
+    for i in sorted(range(len(raw)), key=lambda j: abs(raw[j])):
+        u = (pos[i] - low) / (high - low)
+        if 0 <= u <= 1 and all(abs(t["position"]-u) > .085 for t in ticks):
+            n = float(raw[i])
+            label = f"{n/1e6:g}M" if abs(n) >= 1e6 else f"{n/1e3:g}k" if abs(n) >= 1e3 else f"{n:g}"
+            ticks.append(dict(position=float(u), label=label if n else "0"))
+    return dict(low=float(low), high=float(high), minimum=float(raw_limits[0]), maximum=float(raw_limits[1]), ticks=ticks)
+
+
+def plot_axis(col, valid, scale, *, root=None, limits=None):
+    """Fit the tube's retained events once, independently of the displayed gate."""
+    all_values = col if valid is None else col[valid]
+    values = all_values
+    if root is not None and not root.all():
+        values = col[root if valid is None else (root & valid)]
+    info = axis_info(values, scale, limits, fit=root is not None)
+    # Keep the slider over the entire tube, including any manual extent.
+    lower, upper = info["low"], info["high"]
+    if len(all_values):
+        lower = min(lower, float(all_values.min()))
+        upper = max(upper, float(all_values.max()))
+    rail = transform_axis(np.linspace(lower, upper, 129), scale, inverse=True)
+    if np.isfinite(rail).all():
+        info["rail"] = rail.tolist()
+    return info
+
+
+def source_key(path):
+    st = path.stat()
+    return path, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, st.st_dev
+
+
+def _config_key(value):
+    """Snapshot JSON settings by value. Swift encodes integral doubles as integers."""
+    if isinstance(value, dict):
+        return frozenset((k, _config_key(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return tuple(map(_config_key, value))
+    # A boolean is never a valid substitute for a numeric coefficient.
+    if isinstance(value, bool):
+        return (bool, value)
+    return value
+
+
+@dataclass
+class Session:
+    directory: Path
+    key: tuple | None = None
+    panel: object = None
+    prepared: tuple = ()
+    base: tuple = ()
+    rules: tuple = ()
+    exclusions: tuple = ()
+    masks: tuple = ()
+    summaries: tuple = ()
+    stat_cache: tuple = ()
+    extrema: tuple = ()
+    columns: object = None
+    initial_axis: object = None
+
+    def cache_columns(self):
+        # Bounded per-session cache. Skip transforms on unused channels, especially
+        # on first load of an unmixed panel with many fluorescence parameters.
+        session = self
+
+        @lru_cache(maxsize=32)
+        def lookup(index, name, scale):
+            return gate_column(session.prepared[index], name, scale_rule(scale))
+
+        # Gate edits leave the initial viewport intact. Cleaning changes All,
+        # so include its settings in the key without retaining old event masks.
+        @lru_cache(maxsize=128)
+        def initial_axis(index, name, scale, _exclusions):
+            col, valid = lookup(index, name, scale)
+            return plot_axis(col, valid, scale, root=session.masks[index]["All"])
+
+        self.columns = lookup
+        self.initial_axis = initial_axis
+
+    def compute(self, index, gates, exclusion=None):
+        def get(name, rule):
+            if rule is None:
+                return self.columns(index, name, "linear")
+            if rule.get("kind") == "wsp":
+                return self.columns(index,name,rule["key"])
+            scale = next(key for key, value in SCALES.items() if value == rule)
+            return self.columns(index, name, scale)
+        return populations(self.prepared[index], gates, column=get, exclusion=exclusion)
+
+
+    def loaded_samples(self):
+        return dict(zip(self.key, self.panel.samples)) if self.key else {}
+
+    def evaluate(self, project, *, loaded=None, progress=None):
+        if project.get("schema") not in (2, 3):
+            raise AnalysisError("不支持此项目版本")
+        paths = [Path(p) for p in project["paths"]]
+        if not paths or not all(p.is_file() and p.suffix.lower() == ".fcs" for p in paths):
+            raise AnalysisError("找不到原始 FCS，请恢复到保存项目时的位置后重试")
+        key = tuple(map(source_key, paths))
+        if loaded is not None and tuple(loaded) != key:
+            raise AnalysisError("导入期间原始 FCS 已改变，请重新导入")
+        if key != self.key:
+            # Keep already verified files in memory when appending a batch. Never
+            # reuse prepared columns across a reorder or a changed file.
+            previous = self.loaded_samples() if loaded is None else loaded
+            panel = align(previous.get(k) or read_sample(k[0]) for k in key)
+            del previous
+            if not self.key or key[:len(self.key)] != self.key:
+                self.prepared, self.masks, self.columns = (), (), None
+            self.panel, self.key = panel, key
+        samples = self.panel.samples
+        known = project["fingerprints"]
+        if len(known) > len(samples) or any(k != s.fingerprint for k, s in zip(known, samples)):
+            raise AnalysisError("原始文件指纹已变化，已阻止复用旧门")
+        if not 0 <= project["selected"] < len(samples):
+            raise AnalysisError("找不到项目选中的样本")
+        if not project["x"] and not project["y"] and not known and not project["gates"]:
+            names = self.panel.detectors
+            project["x"] = "FSC-A" if "FSC-A" in names else names[0]
+            available = [name for name in names if name != project["x"]]
+            if not available:
+                raise AnalysisError("至少需要两个通道")
+            project["y"] = "SSC-A" if "SSC-A" in available else available[0]
+            for j, channel in enumerate(samples[0].channels):
+                project["scales"].setdefault(channel.detector, initial_scale(samples[0], j))
+        if project["x"] == project["y"] or any(project[k] not in self.panel.detectors for k in ("x", "y")):
+            raise AnalysisError("请指定面板中的两个不同通道")
+        plan = plan_for(project, self.panel.detectors)
+        base = _config_key([plan["compensation"], plan.get("per_sample"), plan["transforms"],
+                            plan.get("time_axes")])
+        if not self.prepared or self.base != base or len(self.prepared) != len(samples):
+            changing = not self.prepared or self.base != base
+            kept = () if changing else self.prepared
+            def prepare_sample(i, s):
+                if progress:
+                    progress("prepare", i + 1, len(samples))
+                return prepare(s, plan.get("per_sample",{}).get(s.id,plan["compensation"]), plan["transforms"],
+                               time_axis=plan.get("time_axes",{}).get(s.id))
+            self.prepared = kept + tuple(prepare_sample(i, samples[i]) for i in range(len(kept), len(samples)))
+            if changing:
+                self.base, self.masks = base, ()
+                self.cache_columns()
+        rules = tuple(plan.get("sample_gates", {}).get(s.id, plan["gates"]) for s in samples)
+        # Editing an isolated tube should not invalidate every other population.
+        filters = tuple(plan.get("exclusions", {}).get(s.id) for s in samples)
+        def sample_masks(i, rule):
+            if i < len(self.masks) and self.rules[i] == rule and self.exclusions[i] == filters[i]:
+                return self.masks[i]
+            if progress:
+                progress("gates", i + 1, len(samples))
+            return self.compute(i, rule, filters[i])
+        masks = tuple(sample_masks(i, rule) for i, rule in enumerate(rules))
+        self.summaries = tuple(self.summaries[i] if i < len(self.masks) and self.masks[i] is mask
+                               else list(statistics(mask, rules[i])) for i, mask in enumerate(masks))
+        # Cache numbers, never old event masks. Discard only the tubes whose
+        # memberships changed. The channel extrema also survive gate edits.
+        self.stat_cache = tuple(self.stat_cache[i] if i < len(self.masks) and self.masks[i] is mask
+                                else {} for i, mask in enumerate(masks))
+        self.extrema = tuple(self.extrema[i] if i < len(self.masks) and self.exclusions[i] == filters[i]
+                             else {} for i in range(len(masks)))
+        self.exclusions = filters
+        self.masks, self.rules = masks, rules
+        if project["focus"] not in self.masks[project["selected"]]:
+            raise AnalysisError("项目选中的门不存在")
+        return plan
+
+    def summary(self, i):
+        s = self.panel.samples[i]
+        return dict(file=s.name, sha=s.fingerprint, version=s.version,
+                    stats=self.summaries[i], acquired=len(s.raw))
+
+    def matrix_preview(self, project, residual):
+        """Freeze row membership at the committed gate while editing a copy."""
+        plan = self.evaluate(project)
+        i = project["selected"]
+        sample = self.panel.samples[i]
+        indices = np.flatnonzero(self.masks[i][project["focus"]])
+        total = len(indices)
+        if total > 4096:
+            indices = np.random.default_rng(42).choice(indices, 4096, replace=False)
+        base, _ = _compensate(sample, plan.get("per_sample",{}).get(sample.id,plan["compensation"]), indices)
+        corrected = adjust(sample, base, residual)
+        names = residual["detectors"]
+        # Fixed axes for the entire gesture, even if the edited events leave the view.
+        axes = []
+        points = np.empty((2, len(names), len(indices)), dtype="<f4")
+        for j, name in enumerate(names):
+            col = sample.detectors.index(name)
+            x = transform_axis(base[:, col], "asinh")
+            y = transform_axis(corrected[:, col], "asinh")
+            lo, hi = np.quantile(x, [.005,.995]) if total else (-1.,1.)
+            pad = max(.5, (hi-lo)*.15)
+            bounds = transform_axis(np.array([min(lo,0)-pad,max(hi,0)+pad]),"asinh",inverse=True)
+            axis = axis_info(x,"asinh",bounds)
+            axes.append(axis)
+            for k, values in enumerate((x,y)):
+                points[k,j] = (values-axis["low"])/(axis["high"]-axis["low"])
+        points.tofile(self.directory / "matrix.f32")
+        return dict(axes=axes,count=len(indices),total=total)
+
+    def execute(self, command, project, draft=None):
+        plan = self.evaluate(project)
+        selected = project["selected"]
+        focused = project["focus"]
+        if command == "append":
+            return self.summary(len(self.prepared)-1)
+        if command == "export":
+            # No UI-supplied destination in this process. The app publishes complete exports only.
+            target = self.directory / "export"
+            run(project["paths"], output=target, plan=plan)
+            report = json.loads((target / "manifest.json").read_text())
+            for m, s, masks, rules in zip(report["samples"], self.panel.samples, self.masks, self.rules):
+                if s.fingerprint != m["sha256"] or m["statistics"] != list(statistics(masks, rules)):
+                    raise AnalysisError("源数据已改变，取消导出")
+            (target / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2))
+            return {}
+        if command == "preview":
+            if not draft or draft.get("parent") != focused:
+                raise AnalysisError("已切换父门，请重新绘制")
+            # The same inclusion rules are used for previews, save and CLI export.
+            regions = ["Q1", "Q2", "Q3", "Q4"] if draft["kind"] == "quadrant" else ["selection"]
+            counts = []
+            for region in regions:
+                rule = dict(draft, id="Preview", parent="All")
+                if region != "selection":
+                    rule["region"] = region
+                preview = self.compute(selected, [gate_rule(rule, project["scales"])])["Preview"]
+                counts.append(int((preview & self.masks[selected][focused]).sum()))
+            return dict(counts=counts)
+        if command != "render":
+            raise AnalysisError("未知请求")
+        mask = self.masks[selected][focused]
+        axes = []
+        columns = []
+        visible = mask.copy()
+        ranges = project.get("ranges", {})
+        fit = not project.get("fullRange", False)
+        exclusions = _config_key(self.exclusions[selected])
+        for name in (project["x"], project["y"]):
+            scale = project["scales"].get(name, "linear")
+            col, valid = self.columns(selected, name, scale)
+            if fit and ranges.get(name) is None:
+                info = self.initial_axis(selected, name, scale, exclusions)
+            else:
+                info = plot_axis(col, valid, scale, limits=ranges.get(name))
+            axes.append(info)
+            columns.append(col)
+            if valid is not None:
+                visible &= valid
+            if fit or name in ranges:
+                visible &= (col >= info["low"]) & (col <= info["high"])
+            if name == project["x"]:
+                histogram = np.histogram(col[visible], bins=HISTOGRAM_BINS,
+                                         range=(info["low"], info["high"]))[0].tolist()
+        points = np.empty((int(visible.sum()), 2), dtype="<f4")
+        for i, (col, info) in enumerate(zip(columns, axes)):
+            points[:, i] = (col[visible] - info["low"]) / (info["high"] - info["low"])
+        points.tofile(self.directory / "points.f32")
+        return dict(axes=axes, histogram=histogram, count=int(mask.sum()), pointCount=len(points),
+                    x=project["x"], y=project["y"], scales=project["scales"],
+                    samples=[self.summary(i) for i in range(len(self.prepared))],
+                    channels=[dict(name=c.detector, marker=c.marker, role=c.role,
+                                   unit=("s" if self.panel.samples[selected].timestep or self.prepared[selected].time_axis else c.unit or "ticks") if c.role == "time" else c.unit)
+                              for c in self.panel.samples[0].channels])
+
+    def dispatch(self, message, *, progress=None):
+        if message["protocol"] != PROTOCOL:
+            raise AnalysisError("请更新应用和分析内核")
+        project = message["project"]
+        if message["command"] == "wsp":
+            from .wsp import import_workspace
+            return import_workspace(self, Path(message["workspacePath"]), message.get("sampleFolder"), progress=progress)
+        if message["command"] == "excel":
+            from .workbooks import export
+            return export(self.directory, message["sheets"], message["separate"])
+        if message["command"] == "acquisition":
+            from .cleaning import profile
+            self.evaluate(project)
+            return profile(self,project,message["color"])
+        if message["command"] == "matrix":
+            return self.matrix_preview(project, message["adjustment"])
+        if message["command"] in ("markerMedians", "markerHeatmap"):
+            from .clustering import saved_medians
+            self.evaluate(project)
+            return saved_medians(self, message["analysis"], include_heat=message["command"] == "markerHeatmap")
+        if message["command"] == "report":
+            from .explore import analyze
+            self.evaluate(project)
+            if "prototype" in message:
+                message["analysis"]["prototype"] = message["prototype"]
+            return analyze(self, message["analysis"], project["scales"])
+        if message["command"] in ("umap", "link"):
+            from . import reduction
+            self.evaluate(project)
+            if message["command"] == "umap":
+                return reduction.fit(self, message["options"])
+            return reduction.link(self, project, message)
+        return self.execute(message["command"], project, message.get("draft"))
+
+
+def progress_reporter(serial):
+    last = 0.
+    def report(stage, current, total):
+        nonlocal last
+        now = monotonic()
+        if current not in (1, total) and now - last < .1:
+            return
+        last = now
+        print(json.dumps(dict(protocol=PROTOCOL, serial=serial,
+                              progress=dict(stage=stage, current=current, total=total))), flush=True)
+    return report
+
+
+def main():
+    session = Session(Path(sys.argv[1]))
+    for line in sys.stdin.buffer:
+        req = {}
+        try:
+            req = json.loads(line, object_pairs_hook=_unique_keys)
+            # Older callers expect exactly one response line per request.
+            progress = progress_reporter(req["serial"]) if req.get("wspProgress") is True else None
+            result = session.dispatch(req, progress=progress)
+            response = dict(protocol=PROTOCOL, serial=req["serial"], **result)
+            text = json.dumps(response, ensure_ascii=False, allow_nan=False)
+        except Exception as exc:
+            text = json.dumps(dict(protocol=PROTOCOL, serial=req.get("serial", -1), error=str(exc)))
+        print(text, flush=True)
+
+
+if __name__ == "__main__":
+    main()

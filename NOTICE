@@ -1,0 +1,17 @@
+CytoRhytm — Flow cytometry for macOS
+Copyright (c) 2026 CytoRhytm contributors
+SPDX-License-Identifier: GPL-3.0-only
+
+CytoRhytm is free software. You can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free
+Software Foundation, version 3 only.
+
+CytoRhytm is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY, without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+in LICENSE for details, or visit https://www.gnu.org/licenses/gpl-3.0.html.
+
+This notice covers original CytoRhytm source code and documentation unless
+otherwise indicated. Third-party material retains its own license notices.
+The CytoRhytm name, logo and app icon are subject to the separate trademark
+policy in TRADEMARKS.md. No trademark rights are granted by the code license.

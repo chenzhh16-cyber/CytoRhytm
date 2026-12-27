@@ -1,0 +1,4 @@
+FlowIO==1.4.0
+FlowUtils==1.2.2
+numpy==2.2.6
+scipy==1.17.1

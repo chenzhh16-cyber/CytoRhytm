@@ -1,0 +1,1564 @@
+import AppKit
+
+// Exercise a real window without posting events to other applications.
+@MainActor
+extension DesktopDelegate {
+    private func capture(_ name: String, in dir: URL, sheet: NSWindow? = nil) throws {
+        let v = (sheet ?? window).contentView!
+        v.layoutSubtreeIfNeeded()
+        v.displayIfNeeded()
+        let rect = v.bounds
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: rect) else { throw Failure("capture") }
+        v.cacheDisplay(in:rect,to:rep)
+        guard let data = rep.representation(using:.png,properties:[:]) else { throw Failure("png") }
+        try data.write(to:dir.appendingPathComponent(name + ".png"))
+        print("Captured", name, rect, workspace.frame?.count ?? -1, workspace.backend)
+        fflush(stdout)
+    }
+    private func waitUntilReady() async throws {
+        try await Task.sleep(nanoseconds:180_000_000)
+        for _ in 0..<1800 {
+            try await Task.sleep(nanoseconds:100_000_000)
+            if let message = workspace.failure { throw Failure(message) }
+            if workspace.busy == nil {
+                try await Task.sleep(nanoseconds:180_000_000)
+                if workspace.busy == nil { return }
+            }
+        }
+        throw Failure("Timed out")
+    }
+    private func press(_ key: String, _ code: UInt16) async throws {
+        guard let e = NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[],
+            timestamp:ProcessInfo.processInfo.systemUptime, windowNumber:window.windowNumber,
+            context:nil, characters:key, charactersIgnoringModifiers:key, isARepeat:false, keyCode:code)
+        else { throw Failure("keypress") }
+        window.sendEvent(e)
+        try await waitUntilReady()
+    }
+    @discardableResult
+    private func nameGate(_ name: String? = nil, escape: Bool = false, captureIn dir: URL? = nil) async throws -> Int {
+        let m = workspace
+        guard let request = m.gateNaming, m.draft == nil,
+              m.project.activeGates.suffix(request.added.count).elementsEqual(request.added),
+              let sheet = window.attachedSheet, let field = sheet.firstResponder as? NSTextView else {
+            throw Failure("Gate must be saved and name focused before confirmation")
+        }
+        let initial = request.suggested(request.initialRegion)
+        let before = m.history.count
+        guard field.string == initial else {throw Failure("Incorrect gate suggestion: \(field.string) / \(initial)")}
+        if let dir {
+            let title = request.quadrants ? "quadrant-name" : "gate-name"
+            try capture(title + (m.language == .english ? "-en" : "-zh"),in:dir,sheet:sheet)
+        }
+        if let name {
+            guard field.selectedRange() == NSRange(location:0,length:(initial as NSString).length) else {
+                throw Failure("Suggested name is not selected: \(field.selectedRange())")
+            }
+            field.insertText(name,replacementRange:field.selectedRange())
+            try await Task.sleep(nanoseconds:100_000_000)
+        }
+        let key = escape ? "\u{1b}" : "\r"
+        let event = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:sheet.windowNumber,
+            context:nil,characters:key,charactersIgnoringModifiers:key,isARepeat:false,keyCode:escape ? 53 : 36)!
+        if !sheet.performKeyEquivalent(with:event) { sheet.sendEvent(event) }
+        try await waitUntilReady()
+        let expected = request.gates(escape ? initial : name ?? initial,region:request.initialRegion)
+        guard m.gateNaming == nil, window.attachedSheet == nil, m.history.count == before,
+              m.project.activeGates.suffix(expected.count).elementsEqual(expected) else {
+            throw Failure("Naming or Undo grouping failed: \(m.project.activeGates.map(\.id)), sheet \(window.attachedSheet != nil)")
+        }
+        return request.count(request.initialRegion)
+    }
+    private func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat, clicks: Int = 1, overlap: Bool = false,
+                       modifiers:NSEvent.ModifierFlags = []) {
+        let v = window.contentView!
+        let pt = NSPoint(x:x,y:v.bounds.height-y)
+        let ev = NSEvent.mouseEvent(with:type,location:pt,modifierFlags:overlap ? [.option] : modifiers,timestamp:ProcessInfo.processInfo.systemUptime,
+                                   windowNumber:window.windowNumber,context:nil,eventNumber:1, clickCount:clicks,pressure:1)!
+        window.sendEvent(ev)
+    }
+    private func click(_ x: CGFloat, _ y: CGFloat, modifiers:NSEvent.ModifierFlags = []) async throws {
+        mouse(.leftMouseDown,x,y,modifiers:modifiers)
+        try await Task.sleep(nanoseconds:50_000_000)
+        mouse(.leftMouseUp,x,y,modifiers:modifiers)
+        try await waitUntilReady()
+    }
+    private func plotRect() throws -> CGRect {
+        let root = window.contentView!
+        func surface(_ v: NSView) -> NSView? {
+            if v.identifier?.rawValue == "plot.pointer" { return v }
+            for view in v.subviews {
+                if let match = surface(view) { return match }
+            }
+            return nil
+        }
+        guard let view = surface(root) else { throw Failure("No pointer surface") }
+        let bounds = view.convert(view.bounds,to:nil)
+        print("Plot surface",bounds)
+        guard bounds.width > 300, abs(bounds.width-bounds.height) < 0.01,
+              workspace.project.isHistogram || (workspace.image != nil && workspace.image?.width == workspace.image?.height) else { throw Failure("Plot aspect ratio") }
+        return CGRect(x:bounds.minX,y:root.bounds.height-bounds.maxY,width:bounds.width,height:bounds.height)
+    }
+    func runUITest() {
+        Task { @MainActor in
+            do {
+                guard let path = ProcessInfo.processInfo.environment["CYTO_TEST_OUTPUT"], !path.isEmpty else {
+                    throw Failure("Set CYTO_TEST_OUTPUT to a test directory.")
+                }
+                let dir = URL(fileURLWithPath:path, isDirectory:true)
+                try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
+                if ProcessInfo.processInfo.environment["CYTO_HEATMAP"] != nil {
+                    try await verifyHeatmap(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_ACQUISITION"] != nil {
+                    try await verifyAcquisition(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_FIGURES"] != nil {
+                    try await verifyFigures(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_UI_STYLE"] != nil {
+                    try await inspectWorkbench(dir)
+                } else if let file = ProcessInfo.processInfo.environment["CYTO_WSP"] {
+                    try await verifyWorkspace(dir,file:file)
+                } else if let source = ProcessInfo.processInfo.environment["CYTO_BATCH"] {
+                    try await verifyBatch(dir,source:source)
+                } else if ProcessInfo.processInfo.environment["CYTO_POPULATION"] != nil {
+                    try await verifyPopulations(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_EXPLORE"] != nil {
+                    try await verifyExplore(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_UMAP"] != nil {
+                    try await verifyMaps(dir)
+                } else {
+                    try await verifyWindow(dir)
+                }
+                print("Window smoke done")
+                workspace.bridge.shutdown()
+                exit(0)
+            } catch {
+                print("Window test failed", error.localizedDescription)
+                workspace.bridge.shutdown()
+                exit(3)
+            }
+        }
+    }
+    private func inspectWorkbench(_ dir: URL) async throws {
+        let m = workspace
+        try await Task.sleep(nanoseconds:700_000_000)
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1400,height:900))
+        try await waitUntilReady()
+        if m.frame == nil {
+            guard !CommandLine.arguments.contains("--project") else {throw Failure("Could not open demo")}
+            try capture("start",in:dir)
+            return
+        }
+        m.switchLanguage(.chinese)
+        m.savedURL = dir.appendingPathComponent("PBMC Panel.cytorhytm")
+        let source = m.project
+        let area = try plotRect()
+        try await click(Theme.rail+38,area.midY - 42)
+        guard m.tool == .polygon else { throw Failure("Vertical toolbar") }
+        try capture("gating-cn",in:dir)
+        try await click(252,38)
+        let expanded = try plotRect()
+        guard expanded.midX < area.midX-75 else {throw Failure("Sidebar collapse")}
+        try capture("focus",in:dir)
+        try await click(252,38)
+        guard abs(try plotRect().midX - area.midX)<1 else {throw Failure("Sidebar restore")}
+        if !m.project.activeGates.isEmpty {
+            try await click(1361,90)
+            try capture("no-path",in:dir)
+            try await click(1361,90)
+        }
+        try await click(216,84)
+        guard let field = window.firstResponder as? NSTextView else {throw Failure("Search focus")}
+        field.insertText("Tube",replacementRange:NSRange(location:0,length:0))
+        try await waitUntilReady()
+        try capture("search",in:dir)
+        try await click(216,84)
+        guard source == m.project else { throw Failure("View controls mutated data") }
+        for p in Panel.allCases {
+            m.navigate(p)
+            try await waitUntilReady()
+            guard m.panel == p else {throw Failure("Navigation")}
+            try capture("zh-"+p.rawValue,in:dir)
+        }
+        m.switchLanguage(.english)
+        m.savedURL = dir.appendingPathComponent("Multiple long project names and many tubes 2026 A.cytorhytm")
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        guard let menu = NSApp.mainMenu?.items.compactMap({ $0.submenu }).first(where: {
+            $0.items.contains { $0.action == #selector(switchPanel(_:)) }
+        }) else { throw Failure("Missing View menu") }
+        for (index, panel) in Panel.allCases.enumerated() {
+            guard let item = menu.items.first(where:{$0.keyEquivalent == String(index+1) && $0.keyEquivalentModifierMask == [.command,.option]})
+                else { throw Failure("Missing panel shortcut") }
+            guard let action = item.action, NSApp.sendAction(action,to:item.target,from:item) else {throw Failure("Panel menu action")}
+            try await waitUntilReady()
+            guard m.panel == panel else {throw Failure("Shortcut navigation")}
+            try capture("compact-"+panel.rawValue,in:dir)
+        }
+        print("Toolbar, sample search, sidebar, shortcut navigation and both languages OK")
+    }
+
+    private func verifyWorkspace(_ dir: URL, file: String) async throws {
+        let m = workspace
+        let source = URL(fileURLWithPath:file)
+        let folder = source.deletingLastPathComponent().appendingPathComponent("flowkit-example")
+        let before = try Data(contentsOf:source)
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.switchLanguage(.chinese)
+        var result: WSPImport?
+        m.job("WSP") {token in
+            var updates = [WSPProgress]()
+            let imported = try m.bridge.readWorkspace(source,folder:folder,token:token) { updates.append($0) }
+            guard updates.first?.stage == .read, updates.first?.total == 3,
+                  updates.contains(where: { $0.stage == .prepare && $0.total == 2 }),
+                  updates.last?.stage == .gates, updates.last?.current == 2,
+                  updates.last?.total == 2 else { throw Failure("WSP progress") }
+            return imported
+        } apply: { result = $0 }
+        try await waitUntilReady()
+        guard let result, let doc = result.document, result.checked == 28, result.missing.count == 1,
+              result.warnings.isEmpty, doc.paths.count == 2, doc.wspMatrices?.count == 2,
+              doc.wspGroups?["DEN"]?.count == 2, doc.wspTime?.count == 2,
+              doc.gates[1].wspGrid?.resolution == 256, result.differences.count == 1,
+              result.differences[0].contains("CD4+ · WSP 81990 / CytoRhytm 81992") else {throw Failure("WSP fixture")}
+        m.adoptWorkspace(doc,source:source,review:result.differences)
+        try await waitUntilReady()
+        guard m.savedURL == nil, m.dirty, m.frame?.samples[0].stats.count == 15 else {throw Failure("WSP import")}
+        m.choose(focus:"CD3+"); try await waitUntilReady()
+        guard m.project.lineage.count > 6, m.project.scales[m.project.x]?.hasPrefix("wsp:") == true else {throw Failure("WSP plane")}
+        try await Task.sleep(nanoseconds:1_000_000_000)
+        try capture("wsp",in:dir)
+        let file = dir.appendingPathComponent("Converted.cytorhytm")
+        try m.project.save(file)
+        let reopened = try Project.open(file)
+        guard reopened == m.project, try Data(contentsOf:source) == before else {throw Failure("WSP read only")}
+        let original = m.frame!.count
+        m.load(reopened); try await waitUntilReady()
+        guard original == 132388, original == m.frame?.count,
+              m.frame?.samples[1].stats.first(where: {$0.id == "Singlets"})?.count == 239691
+              else {throw Failure("WSP reopen")}
+        m.navigate(.statistics); try await waitUntilReady()
+        m.navigate(.layout); try await waitUntilReady()
+        try capture("wsp-layout",in:dir)
+        print("WSP sample matrices, groups, linked gates and save-as OK",result.checked,result.differences.count)
+    }
+    private func verifyBatch(_ dir: URL, source: String) async throws {
+        let m = workspace
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.switchLanguage(.chinese)
+        let folder = URL(fileURLWithPath:source,isDirectory:true)
+        let files = try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+            .filter{$0.pathExtension == "fcs"}.sorted{$0.path < $1.path}
+        guard !files.isEmpty else { throw Failure("Test FCS missing") }
+        try await Task.sleep(nanoseconds:2_300_000_000)
+        let start = DispatchTime.now().uptimeNanoseconds
+        m.add(files)
+        for _ in 0..<1800 where m.frame == nil && m.importing {
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        print("First frame ms",m.firstTubeMS,"importing",m.importing)
+        guard m.frame != nil, m.project.mode == "unmixed" else {throw Failure(m.failure ?? "First tube")}
+        if files.count > 2 {
+            guard m.importing else { throw Failure("Expected streaming") }
+            m.completeGate(Gate(id:"Preview",parent:"All",kind:"rangeX",x:m.project.x,y:m.project.y,bounds:[10000,55000]))
+            try await waitUntilReady()
+            try await nameGate("Cells")
+        }
+        for _ in 0..<1800 where m.importing { try await Task.sleep(nanoseconds:25_000_000) }
+        print("All tubes ms",Double(DispatchTime.now().uptimeNanoseconds-start)/1e6)
+        try await waitUntilReady()
+        guard let f = m.frame, f.samples.count == files.count else { throw Failure("Count mismatch") }
+        if files.count == 1 {
+            let signals = f.channels.filter{$0.role == "signal"}
+            guard signals.count > 1 else { throw Failure("Signals") }
+            for c in signals.prefix(4) {
+                m.setAxis(true,c.name); try await waitUntilReady()
+                print("Scale",m.project.scales[c.name] ?? "",m.frame!.pointCount, m.frame!.count)
+            }
+            m.setFullRange(true); try await waitUntilReady()
+            guard m.frame!.count == m.frame!.pointCount else {throw Failure("Full range")}
+            return
+        }
+        if files.count > 2 {
+            guard f.samples.allSatisfy({$0.stats.last?.id == "Cells"}) else { throw Failure("Gates during import") }
+        }
+        m.choose(sample:1,focus:"All"); try await waitUntilReady()
+        m.toggleStrategy(); try await waitUntilReady()
+        guard m.project.independent else { throw Failure("Did not isolate") }
+        m.pickTool(.quadrant)
+        let gate = Gate(id:"Preview",parent:"All",kind:"quadrant",x:m.project.x,y:m.project.y,
+                        region:"Q1",cuts:[50000,50000])
+        m.completeGate(gate); try await waitUntilReady()
+        try await nameGate("")
+        let shared = m.project.gates
+        guard m.project.activeGates.count == shared.count+4 else { throw Failure("Quadrants") }
+        var moved = m.project.activeGates.last!
+        moved.cuts = [59000,41000]; m.moveGate(moved); try await waitUntilReady()
+        guard m.project.gates == shared, m.project.activeGates.suffix(4).allSatisfy({$0.cuts == moved.cuts}),
+              m.frame!.samples[0].stats.count+4 == m.frame!.samples[1].stats.count else { throw Failure("Strategy leak") }
+        try capture("independent",in:dir)
+        let members = m.frame!.samples.map(\.stats)
+        m.configureAxes([m.project.x,m.project.y],["linear","linear"],[[8000,60000],[15000,80000]])
+        try await waitUntilReady()
+        guard m.frame!.axes[0].minimum == 8000, m.frame!.axes[1].maximum == 80000,
+              m.frame!.samples.map(\.stats) == members, m.frame!.pointCount < m.frame!.count else {throw Failure("Two axis limits")}
+        m.setFullRange(false); try await waitUntilReady()
+        m.choose(focus:"Q2"); try await waitUntilReady()
+        m.choose(sample:0); try await waitUntilReady()
+        guard m.project.focus == "All", !m.project.independent else {throw Failure("Missing gate")}
+        m.navigate(.compensation)
+        try await waitUntilReady()
+        // Matrix previews run independently of the main workspace busy flag.
+        // Wait for the interactive graph rather than dragging the loading spinner.
+        let matrixPoint = NSPoint(x:1010,y:window.contentView!.bounds.height-322)
+        func graphReady() -> Bool {
+            window.contentView!.hitTest(matrixPoint)?.identifier?.rawValue == "matrix.pointer"
+        }
+        for _ in 0..<300 {
+            if graphReady() {break}
+            try await Task.sleep(nanoseconds:50_000_000)
+        }
+        try capture("matrix",in:dir)
+        guard graphReady() else { throw Failure("Matrix graph did not become interactive") }
+        mouse(.leftMouseDown,1010,322)
+        try await Task.sleep(nanoseconds:60_000_000)
+        for y in stride(from:330,through:422,by:8) {
+            mouse(.leftMouseDragged,1010,CGFloat(y)); try await Task.sleep(nanoseconds:20_000_000)
+        }
+        mouse(.leftMouseUp,1010,422)
+        try await waitUntilReady()
+        try capture("drag",in:dir)
+        guard let adjustment = m.matrixDraft, adjustment.matrix[0][1] > 0 else { throw Failure("No drag") }
+        mouse(.leftMouseDown,1010,322)
+        for x in stride(from:1000,through:910,by:-10) {
+            mouse(.leftMouseDragged,CGFloat(x),323); try await Task.sleep(nanoseconds:25_000_000)
+        }
+        mouse(.leftMouseUp,910,323)
+        try await waitUntilReady()
+        guard let both = m.matrixDraft, both.matrix[0][1] == adjustment.matrix[0][1],
+              both.matrix[1][0] > 0 else {throw Failure("Independent horizontal coefficient")}
+        try capture("arrows",in:dir)
+        m.applyMatrix(adjustment); try await waitUntilReady()
+        guard m.project.residual == adjustment else {throw Failure("Commit matrix")}
+        m.undo(); try await waitUntilReady()
+        guard m.project.residual == nil else { throw Failure("Undo matrix") }
+        m.applyMatrix(adjustment); try await waitUntilReady()
+        m.switchLanguage(.english)
+        window.setContentSize(NSSize(width:1040,height:645)); try await waitUntilReady()
+        try capture("matrix-small",in:dir)
+        m.switchLanguage(.chinese)
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.navigate(.statistics)
+        try await waitUntilReady()
+        let signals = f.channels.filter{$0.role == "signal"}.map(\.name)
+        m.analyze(AnalysisOptions(kind:.statistics,indices:Array(files.indices),features:signals,parent:"All",percentile:95,allGates:true,
+                                  methods:["count","intersection","pctReference","pctTarget","median","mean","percentile"],
+                                  reference:files.count > 2 ? "Cells" : "Q2"))
+        try await waitUntilReady()
+        guard let report = m.report, report.result.rows.contains(where:{$0.missing == true}) else {throw Failure("Missing population")}
+        m.navigate(.gating); try await waitUntilReady(); m.navigate(.statistics); try await waitUntilReady()
+        m.renameTable("强度 / A")
+        let first = m.project.currentTable!.id
+        let freq = AnalysisOptions(kind:.statistics,indices:Array(files.indices),features:[],parent:"Q2",
+            populations:["Q2"],methods:["count","intersection","pctReference","pctTarget"],reference:files.count > 2 ? "Cells" : "All")
+        m.newTable(freq); m.renameTable("门占比"); m.analyze(freq); try await waitUntilReady()
+        guard let tables = m.project.tables, tables.count == 2, tables[1].result?.rows.count == files.count else {throw Failure("Two tables")}
+        m.writeExcel(tables,separate:false,url:dir.appendingPathComponent("Combined.xlsx")); try await waitUntilReady()
+        m.writeExcel(tables,separate:true,url:dir.appendingPathComponent("Split")); try await waitUntilReady()
+        m.selectTable(first); try await waitUntilReady()
+        try capture("statistics",in:dir)
+        let export = DataExport(doc:m.project,frame:m.frame!,linked:nil)
+        for tab in [Panel.compensation, .statistics] {
+            try export.csv(tab).write(to:dir.appendingPathComponent(tab.rawValue+".csv"))
+        }
+        m.navigate(.gating); m.choose(sample:1,focus:"All"); try await waitUntilReady()
+        let plot = try plotRect()
+        let hit = NSPoint(x:plot.midX,y:window.contentView!.bounds.height-plot.midY)
+        let right = NSEvent.mouseEvent(with:.rightMouseDown,location:hit,modifierFlags:[],
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,
+            eventNumber:0,clickCount:1,pressure:1)!
+        guard let menu = window.contentView!.hitTest(hit)?.menu(for:right),
+              menu.items.first?.title == "加入排图" else {throw Failure("Plot context menu")}
+        menu.performActionForItem(at:0)
+        guard m.project.currentLayout.figures.count == 1 else {throw Failure("Add via plot context menu")}
+        m.pin(0)
+        m.choose(focus:"Q2"); try await waitUntilReady(); m.pin(1)
+        m.showHistogram(); try await waitUntilReady(); m.pin(1)
+        m.navigate(.layout); try await waitUntilReady()
+        guard m.project.currentLayout.figures.count == 4, m.readyToExport else {throw Failure("Layout incomplete")}
+        let firstPage = m.project.currentLayout
+        m.newLayout()
+        m.renameLayout("Gate panel")
+        m.layoutColumns(3)
+        guard m.project.pages.count == 2, m.project.currentLayout.figures.isEmpty else {throw Failure("New page")}
+        let gallery = m.project.gallery(1)
+        guard let q3 = gallery.first(where:{$0.gate == "Q3"}), !m.project.gallery(0).contains(where:{$0.gate == "Q3"}) else {throw Failure("Independent gallery")}
+        m.pinFigure(q3); try await waitUntilReady()
+        guard m.project.currentLayout.figures.count == 1 else {throw Failure("Pin gallery plot")}
+        m.cyclePage(-1); try await waitUntilReady()
+        guard m.project.currentLayout == firstPage, m.project.columns == 2 else {throw Failure("Switch layout")}
+        try capture("layout",in:dir)
+        try m.png(.layout).write(to:dir.appendingPathComponent("Layout-export.png"))
+        m.openFigure(m.project.currentLayout.figures[0]); try await waitUntilReady()
+        guard m.panel == .gating, m.project.focus == "All", m.project.selected == 1 else {throw Failure("Source")}
+        let demo = dir.appendingPathComponent("Batch.cytorhytm")
+        try m.project.save(demo)
+        guard try Project.open(demo) == m.project else {throw Failure("Save batch")}
+        m.navigate(.gating); m.choose(sample:1); try await waitUntilReady()
+        m.shareTree(); try await waitUntilReady()
+        guard m.project.tubeGates == nil, m.frame!.samples.allSatisfy({$0.stats.contains(where:{$0.id == "Q2"})}),
+              m.project.tables?[1].result?.rows.allSatisfy({$0.missing != true}) == true else {throw Failure("Share all tree")}
+        m.undo(); try await waitUntilReady()
+        guard m.project.independent, m.project.tables == tables else {throw Failure("Undo share")}
+        m.selectedOutline = "Q2"
+        try await press("\u{7f}",51)
+        func deleteButton(_ v:NSView) -> NSButton? {
+            if let b = v as? NSButton, b.title == "删除" {return b}
+            for child in v.subviews { if let b = deleteButton(child) {return b} }
+            return nil
+        }
+        guard let modal = window.attachedSheet, let root = modal.contentView, let confirm = deleteButton(root)
+            else {throw Failure("Delete confirmation")}
+        confirm.performClick(nil); try await waitUntilReady()
+        guard m.project.tables?[1].waiting == true, m.project.currentLayout.figures.count == 4 else {throw Failure("Remove gate")}
+        m.undo(); try await waitUntilReady()
+        m.toggleStrategy(); try await waitUntilReady()
+        guard !m.project.independent, m.project.activeGates == shared, m.project.tables?[1].waiting == true,
+              m.project.tables?[1].result == nil, m.project.reportFor(.statistics) != report
+            else {throw Failure("Rejoin or invalidate")}
+        if files.count > 2 && m.project.reportFor(.statistics)?.result.rows.count != files.count * 2 {throw Failure("Recompute tables")}
+        m.navigate(.layout); try await waitUntilReady()
+        guard m.layouts.count == 2, !m.readyToExport else {throw Failure("Missing layout gate")}
+        m.navigate(.gating); m.undo(); try await waitUntilReady()
+        guard m.project.independent, m.project.reportFor(.statistics) == report, m.project.tables == tables else {throw Failure("Undo local strategy")}
+        m.navigate(.layout); try await waitUntilReady()
+        guard m.project.currentLayout.figures.count == 4, m.readyToExport else {throw Failure("Restore layout")}
+        m.openFigure(m.project.currentLayout.figures[0]); try await waitUntilReady()
+        moved.cuts = [29000,27000]; m.moveGate(moved); try await waitUntilReady()
+        guard m.project.tables?[1].result != tables[1].result else {throw Failure("Stale tables")}
+        m.navigate(.layout); try await waitUntilReady()
+        guard m.layouts[m.project.currentLayout.figures[2].id]?.count == m.project.tables?[1].result?.rows[1].count else {throw Failure("Stale plot")}
+        m.openFigure(m.project.currentLayout.figures.last!); try await waitUntilReady()
+        guard m.project.focus == "Q2", m.project.isHistogram else {throw Failure("Histogram source")}
+        let beforeChange = m.project.tables
+        m.applyMatrix(Adjustment(signals)); try await waitUntilReady()
+        guard m.project.tables?[0].result != beforeChange?[0].result else {throw Failure("Matrix did not refresh")}
+        m.undo(); try await waitUntilReady()
+        guard m.project.tables == beforeChange else {throw Failure("Undo matrix linked statistics")}
+        print("Linked layout, tables, Excel, missing gates, undo OK")
+    }
+
+    private func captureSheet(_ name:String,in dir:URL,close:Bool = true) async throws {
+        try await Task.sleep(nanoseconds:620_000_000)
+        guard let sheet = window.attachedSheet, let v = sheet.contentView,
+              let rep = v.bitmapImageRepForCachingDisplay(in:v.bounds) else {throw Failure("No sheet · "+name)}
+        v.layoutSubtreeIfNeeded()
+        v.cacheDisplay(in:v.bounds,to:rep)
+        try rep.representation(using:.png,properties:[:])!.write(to:dir.appendingPathComponent(name+".png"))
+        if !close {return}
+        let escape = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                                     windowNumber:sheet.windowNumber,context:nil,characters:"\u{1b}",charactersIgnoringModifiers:"\u{1b}",
+                                     isARepeat:false,keyCode:53)!
+        sheet.sendEvent(escape)
+        try await waitUntilReady()
+        guard window.attachedSheet == nil else {throw Failure("Escape · "+name)}
+    }
+
+    private func verifyAcquisition(_ dir:URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.switchLanguage(.chinese)
+        guard let frame = m.frame,frame.samples.count == 2,frame.channels.last?.name == "Time",
+              frame.channels.last?.unit == "s" else {throw Failure("Use make_workbench.py --with-time")}
+        let sha = frame.samples[0].sha
+        m.setAxis(false,"Time"); try await waitUntilReady()
+        guard m.frame?.y == "Time", m.frame?.axes[1].high ?? 0 > 50 else {throw Failure("Time Y")}
+        m.setAxis(true,"Time");try await waitUntilReady()
+        guard m.frame?.x == "Time",m.frame?.y == "FSC-A" else {throw Failure("Time X")}
+        try capture("time-x",in:dir)
+        m.cleaning = true
+        try await waitUntilReady()
+        try await Task.sleep(nanoseconds:480_000_000)
+        if let sheet = window.attachedSheet, let root = sheet.contentView {
+            sheet.makeKeyAndOrderFront(nil)
+            try await Task.sleep(nanoseconds:180_000_000)
+            func surface(_ v:NSView)->NSView? {
+                if v.identifier?.rawValue == "acquisition.pointer" {return v}
+                return v.subviews.lazy.compactMap{surface($0)}.first
+            }
+            guard let view = surface(root) else {throw Failure("Missing acquisition surface")}
+            let plot = view.convert(view.bounds,to:nil)
+            print("Acquisition",root.bounds,plot)
+            func event(_ type:NSEvent.EventType,_ x:Double,_ y:Double? = nil) {
+                let point = NSPoint(x:x,y:y.map{ root.bounds.height-$0 } ?? plot.midY)
+                let ev = NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                    windowNumber:sheet.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+                sheet.sendEvent(ev)
+            }
+            event(.leftMouseDown,244)
+            try await Task.sleep(nanoseconds:60_000_000)
+            event(.leftMouseDragged,280)
+            try await Task.sleep(nanoseconds:60_000_000)
+            event(.leftMouseDragged,368)
+            try await Task.sleep(nanoseconds:60_000_000)
+            event(.leftMouseUp,368)
+            try await captureSheet("selection",in:dir,close:false)
+            event(.leftMouseDown,310,390)
+            try await Task.sleep(nanoseconds:60_000_000)
+            event(.leftMouseUp,310,390)
+            try await captureSheet("cleaning",in:dir,close:false)
+            event(.leftMouseDown,682,479)
+            try await Task.sleep(nanoseconds:60_000_000)
+            event(.leftMouseUp,682,479)
+            try await waitUntilReady()
+            guard let filtered = m.frame?.count,filtered < 49000,filtered > 46000,window.attachedSheet == nil
+                else {throw Failure("Cleaning selection and apply")}
+            print("Acquisition drag retained",filtered)
+            m.undo();try await waitUntilReady()
+        } else {throw Failure("Missing acquisition sheet")}
+        let profile = try await m.acquisition(m.project,channel:"FSC-A")
+        guard profile.hits([19,29]) > 3000,profile.count == 52000 else {throw Failure("Profile")}
+        m.analyze(AnalysisOptions(kind:.statistics,indices:[0,1],features:[],parent:"All",
+                                  populations:["All","Region A"],methods:["count","pctTotal"]))
+        try await waitUntilReady()
+        m.applyCleaning(sha,filter:AcquisitionFilter(channel:"Time",intervals:[[19,29]]))
+        try await waitUntilReady()
+        let expected = 52000 - profile.hits([19,29])
+        guard m.frame?.count == expected,m.project.currentTable?.result?.rows[0].count == expected,
+              m.frame?.samples[1].stats == frame.samples[1].stats else {throw Failure("Time filter")}
+        try capture("filtered",in:dir)
+        m.undo(); try await waitUntilReady()
+        guard m.frame?.count == 52000,m.project.exclusions == nil else {throw Failure("Undo cleaning")}
+        m.setAxis(true,"FSC-A");try await waitUntilReady()
+        m.setAxis(false,"SSC-A");try await waitUntilReady()
+        let names = ["Blue-A","Violet-A","Green-A"]
+        m.fitMap(FitOptions(indices:[0,1],features:names,limit:1500,parent:"All",neighbors:10,epochs:35,seed:42))
+        try await waitUntilReady()
+        m.filterMap{$0.gate = "Region A"};try await waitUntilReady()
+        m.pinCurrentMap()
+        m.fitMap(FitOptions(indices:[0,1],features:names,limit:1600,parent:"Region A",perTube:800,neighbors:10,epochs:35,seed:42))
+        try await waitUntilReady()
+        m.pinCurrentMap()
+        m.navigate(.gating)
+        var d = m.project
+        d.focus = "Region A"; d.x = "Blue-A";d.y = "Red-A"; d.isHistogram = true;d.histogramMode = .modal
+        var overlay = Figure(d,0)
+        overlay.overlay = OverlayStyle(layers:frame.samples.enumerated().map{i,s in PlotLayer(sha:s.sha,gate:"Region A",color:LinkedMap.tubes[i])})
+        m.pinFigure(overlay)
+        m.pin(0)
+        m.navigate(.layout);try await waitUntilReady()
+        let figures = m.project.currentLayout.figures
+        let initial = m.project.embeddings!
+        let oldHighlight = m.layouts[figures[0].id]!.mapCounts!.selected!
+        let oldLayer = m.layouts[figures[2].id]!.count
+        try m.png(.layout).write(to:dir.appendingPathComponent("Before.png"))
+        m.navigate(.gating)
+        var gate = m.project.activeGates.first{$0.id == "Region A"}!
+        gate.bounds = [20000,33000,30000,50000]
+        m.moveGate(gate);try await waitUntilReady()
+        m.navigate(.layout);try await waitUntilReady()
+        let fits = m.project.embeddings!
+        guard m.readyToExport, fits[0] == initial[0],fits[1].id == initial[1].id,fits[1].keys != initial[1].keys,
+              fits[1].details.available < initial[1].details.available,
+              m.layouts[figures[0].id]!.mapCounts!.selected! < oldHighlight,
+              m.layouts[figures[2].id]!.count < oldLayer,
+              m.layouts[figures[2].id]!.count == m.project.currentTable?.result?.rows[1].count
+        else {throw Failure("Live gate linkage")}
+        try m.png(.layout).write(to:dir.appendingPathComponent("After.png"))
+        print("Gate edited · highlighted",oldHighlight,m.layouts[figures[0].id]!.mapCounts!.selected!,
+              "UMAP parent",initial[1].details.available,fits[1].details.available,
+              "overlay",oldLayer,m.layouts[figures[2].id]!.count)
+        m.navigate(.gating)
+        m.applyCleaning(sha,filter:AcquisitionFilter(channel:"Time",intervals:[[19,29]]))
+        try await waitUntilReady()
+        m.navigate(.layout);try await waitUntilReady()
+        guard m.readyToExport,m.project.embeddings![0].details.available == expected+64000 else {throw Failure("Cleaned refit")}
+        let url = dir.appendingPathComponent("Live.cytorhytm")
+        try m.project.save(url)
+        guard try Project.open(url) == m.project else {throw Failure("Round trip")}
+        m.navigate(.gating)
+        gate.bounds = [1,2,1,2];m.moveGate(gate)
+        try await waitUntilReady()
+        m.navigate(.layout);try await waitUntilReady()
+        guard !m.readyToExport,m.layouts[figures[1].id] == nil,m.layoutIssues[figures[1].id] != nil,
+              m.layouts[figures[0].id]?.mapCounts?.selected == 0 else {throw Failure("Stale UMAP")}
+        m.navigate(.gating);m.undo();try await waitUntilReady()
+        m.navigate(.layout);try await waitUntilReady()
+        guard m.readyToExport else {throw Failure("Undo invalid fit")}
+        m.navigate(.umap);try await waitUntilReady()
+        m.displayMap(0);try await waitUntilReady()
+        m.selectMap(CGRect(x:0,y:0,width:0.8,height:1));try await waitUntilReady()
+        guard let map = m.linked,map.selectedTubes == [0,1] else {throw Failure("Map selection")}
+        try capture("umap-selection",in:dir)
+        m.saveMapSelection("UMAP region");try await waitUntilReady()
+        let active = m.project.selected
+        guard m.panel == .gating, m.gateProjection?.tile.count == map.counts[active],
+              m.frame?.count == map.counts[active] else {throw Failure("Selection mapping")}
+        let savedMap = m.project.gateMapID
+        m.choose(sample:1-active);try await waitUntilReady()
+        guard m.gateProjection?.tile.count == map.counts[1-active] else {throw Failure("Selection on second tube")}
+        m.navigate(.umap);try await waitUntilReady()
+        m.displayMap(1);try await waitUntilReady()
+        m.navigate(.gating)
+        m.choose(focus:"All");try await waitUntilReady()
+        m.choose(focus:"UMAP region");try await waitUntilReady()
+        guard savedMap == m.project.embeddings?.first?.id,m.gateProjection?.figure.map?.run == savedMap,
+              m.project.selectedEmbedding != savedMap else {throw Failure("UMAP gate followed wrong run")}
+        try capture("umap-selection-gate",in:dir)
+        print("Time X/Y, cleaning, undo, UMAP refit, missing source protection, linked tables and two-run UMAP selection OK")
+    }
+
+    private func verifyHeatmap(_ dir:URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        let originalLanguage = m.language
+        defer {m.switchLanguage(originalLanguage)}
+        guard InterfaceLanguage.preferred(["de-DE","zh-Hans-CN","en"],saved:nil) == .chinese,
+              InterfaceLanguage.preferred(["zh-Hans"],saved:"en") == .english,
+              InterfaceLanguage.preferred(["en-US"],saved:"zh-Hans") == .chinese,
+              InterfaceLanguage.preferred(["fr"],saved:"bad") == .english else {throw Failure("Language fallback")}
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.switchLanguage(.chinese)
+        guard InterfaceLanguage.launch == .chinese, NSApp.mainMenu?.items[1].submenu?.title == "文件",
+              let run = m.project.cluster, let view = m.gateProjection, let map = view.figure.map,
+              let item = m.project.gallery(1).first(where:{$0.gate == "Only B"}),
+              item.map == map, m.project.lineagePlot("Only B").map == map,
+              !m.project.gallery(0).contains(where:{$0.gate == "Only B"}),
+              !m.project.gallery(0).contains(where:{$0.map?.filter.tube == 1})
+        else { throw Failure("Open the two-tube UMAP child project") }
+        let tile = try await m.loadThumbnail(item,token:m.bridge.ticket())
+        guard tile.count == view.points.count, tile.mapCounts?.clusters == view.tile.mapCounts?.clusters,
+              let rendered = tile.image?.dataProvider?.data, let source = view.tile.image?.dataProvider?.data,
+              CFEqual(rendered,source) else {throw Failure("Thumbnail mismatch")}
+        m.navigate(.layout);try await waitUntilReady()
+        try await Task.sleep(nanoseconds:450_000_000)
+        try capture("umap-gallery",in:dir)
+        m.openFigure(item);try await waitUntilReady()
+        guard m.panel == .gating,m.gateProjection?.figure.map == map else {throw Failure("Open gallery UMAP")}
+        m.navigate(.clusters);try await waitUntilReady()
+        guard let link = m.population,link.heatmap.medians.count == run.options.k else {throw Failure("No medians")}
+        if let saved = run.result.markerMedians, saved != link.heatmap.medians {throw Failure("Saved median mismatch")}
+        let keys = ["A","B","C"]
+        let example = PhenotypeHeatmap(medians:[[-4,0.002,1000],[0,0.004,2000],[-1,0,100],[]],percentiles:[])
+        let relative = example.colors(HeatmapSettings(),markers:keys)
+        let floors = HeatmapSettings(scale:.background,thresholds:["A":-2,"B":0.002,"C":2000])
+        let corrected = example.colors(floors,markers:keys)
+        guard relative.map({$0.first ?? 0}) == [0,0,0,0],
+              relative[1] == [0,1,1], relative[3].isEmpty,
+              abs(relative[0][1] - 0.5) < 1e-9,
+              abs(relative[0][2] - asinh(1000/150.0)/asinh(2000/150.0)) < 1e-12,
+              corrected == [[0,0,0],[1,1,0],[asinh(1/150.0)/asinh(2/150.0),0,0],[]]
+        else {throw Failure("Signed marker scaling")}
+        let markers = run.options.markers ?? run.options.features
+        let labels = markers.map(m.label)
+        guard run.heatmap.scale == .relative,
+              !HeatmapSettings(thresholds:[markers[0]:.nan]).valid(for:run.options),
+              !HeatmapSettings(thresholds:["unknown channel":1]).valid(for:run.options)
+        else {throw Failure("Default or invalid thresholds")}
+        let csv = link.heatmap.table(.colors,run:run,headers:labels,groups:[3,2],csv:true)
+        let tsv = link.heatmap.table(.linear,run:run,headers:labels,groups:[3,2],csv:false)
+        guard csv.components(separatedBy:"\n")[1].hasPrefix("M4,"),
+              tsv.contains("\nM3\t"), !tsv.contains("\nM1\t") else {throw Failure("Ordered export")}
+        let board = m.heatmapPasteboard
+        defer {board.releaseGlobally()}
+        m.copyHeatmap(tsv)
+        guard board.string(forType:.string) == tsv else {throw Failure("Pasteboard")}
+        try csv.write(to:dir.appendingPathComponent("relative.csv"),atomically:true,encoding:.utf8)
+        try tsv.write(to:dir.appendingPathComponent("medians.tsv"),atomically:true,encoding:.utf8)
+        var f = link.filter
+        f.select(1,order:[2,0,3,1],shift:false)
+        f.select(0,order:[2,0,3,1],shift:true)
+        guard f.groups == [0,3,1] else {throw Failure("Sorted range")}
+        f.select(3,order:[2,0,3,1],shift:true)
+        guard f.groups == [3,1] else {throw Failure("Shrink range")}
+        m.note = ""
+        window.makeKeyAndOrderFront(nil)
+        try await waitUntilReady()
+        try capture("heatmap",in:dir)
+        let y:CGFloat = m.project.clusterReference == nil ? 573 : 598
+        try await click(226,506)
+        guard m.population?.filter.groups.count == run.options.k else {throw Failure("Select all button")}
+        try await click(262,506)
+        guard m.population?.filter.groups.isEmpty == true else {throw Failure("Clear button")}
+        try await click(51,y)
+        guard m.population?.filter.groups == [0] else {throw Failure("Row click \(String(describing:m.population?.filter.groups))")}
+        try await click(51,y+58,modifiers:.shift)
+        guard m.population?.filter.groups == [0,1,2] else {throw Failure("Shift click \(String(describing:m.population?.filter.groups))")}
+        try capture("heatmap-selected",in:dir)
+        try await click(m.project.clusterReference == nil ? 425 : 720,y+29,modifiers:.shift)
+        guard m.population?.filter.groups == [0,1], m.population?.filter.marker == run.options.features[1]
+        else {throw Failure("Shift heatmap click \(String(describing:m.population?.filter))")}
+        window.makeFirstResponder(nil)
+        let copy = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,
+            characters:"c",charactersIgnoringModifiers:"c",isARepeat:false,keyCode:8)!
+        guard window.performKeyEquivalent(with:copy) else {throw Failure("Copy command")}
+        try await waitUntilReady()
+        guard board.string(forType:.string) == link.heatmap.table(.linear,run:run,headers:labels,groups:[0,1],csv:false)
+        else {throw Failure("Copy selected cells")}
+        let event = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,
+            characters:"a",charactersIgnoringModifiers:"a",isARepeat:false,keyCode:0)!
+        window.sendEvent(event);try await waitUntilReady()
+        guard m.population?.filter.groups == Set(0..<run.options.k) else {throw Failure("Command-A")}
+        try await click(156,750)
+        guard let pooled = m.project.cluster, pooled.heatmap.scale == .percentile,
+              link.heatmap.colors(pooled.heatmap,markers:markers) == link.heatmap.percentiles
+        else {throw Failure("P1–P99 scale picker")}
+        try capture("percentiles",in:dir)
+        try link.heatmap.table(.colors,run:pooled,headers:labels,groups:[3,2],csv:true)
+            .write(to:dir.appendingPathComponent("percentiles.csv"),atomically:true,encoding:.utf8)
+        try await click(260,750)
+        try await captureSheet("thresholds-empty",in:dir)
+        guard m.project.cluster == pooled else {throw Failure("Cancel thresholds")}
+        try await click(415,750)
+        try await Task.sleep(nanoseconds:300_000_000)
+        guard let sheet = window.attachedSheet, let field = sheet.firstResponder as? NSTextView else {
+            throw Failure("Threshold focus")
+        }
+        field.insertText("100",replacementRange:field.selectedRange())
+        try await captureSheet("thresholds",in:dir,close:false)
+        let apply = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:sheet.windowNumber,
+            context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
+        if !sheet.performKeyEquivalent(with:apply) {sheet.sendEvent(apply)}
+        try await waitUntilReady()
+        let expected = HeatmapSettings(scale:.background,thresholds:[markers[0]:100])
+        guard window.attachedSheet == nil, let background = m.project.cluster, background.heatmap == expected,
+              background.result == run.result,
+              link.heatmap.table(.linear,run:background,headers:labels,groups:[3,2],csv:false) == tsv
+        else {throw Failure("Apply thresholds \(String(describing:m.project.cluster?.heatmap))")}
+        try capture("background",in:dir)
+        let table = link.heatmap.table(.colors,run:background,headers:labels,groups:[3,2],csv:true)
+        guard table.contains("[threshold=100.0]") else {throw Failure("Missing thresholds in export")}
+        try table.write(to:dir.appendingPathComponent("background.csv"),atomically:true,encoding:.utf8)
+        let url = dir.appendingPathComponent("Thresholds.cytorhytm")
+        try m.project.save(url)
+        let reopened = try Project.open(url)
+        guard reopened.cluster == background, reopened.clusterRuns?.filter({$0.id != run.id}).allSatisfy({$0.heatmapSettings == nil}) == true
+        else {throw Failure("Threshold persistence")}
+        try await click(60,750)
+        guard let restored = m.project.cluster,restored.heatmap.scale == .relative,
+              restored.heatmap.thresholds == expected.thresholds,
+              link.heatmap.table(.colors,run:restored,headers:labels,groups:[3,2],csv:true) == csv
+        else {throw Failure("Asinh scale restoration")}
+        m.switchLanguage(.english)
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        guard InterfaceLanguage.launch == .english else {throw Failure("Save language")}
+        try capture("heatmap-small",in:dir)
+        print("Gallery, three heatmap scales, threshold editing and persistence, range selection, keyboard, TSV/CSV and languages OK")
+    }
+    private func verifyFigures(_ dir:URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.switchLanguage(.chinese)
+        guard let run = m.project.clusterRuns?.first,let frame = m.frame,
+              frame.samples.count == 2, m.project.embeddings != nil else {throw Failure("Open the CYTO_POPULATION output")}
+        m.navigate(.clusters); try await waitUntilReady()
+        m.refreshPopulation(run:run.id){$0.tube = 1; $0.groups = [0,1]}
+        try await waitUntilReady()
+        try capture("groups",in:dir)
+        try await click(1200,506)
+        try await captureSheet("gate-dialog",in:dir)
+        let selected = m.population!.counts.prefix(2).reduce(0,+)
+        let mapped = m.population!.highlighted
+        let sourceMap = m.project.embeddings![m.project.embeddingIndex!]
+        m.savePopulation("Only B",recluster:false,only:1)
+        try await waitUntilReady()
+        guard m.project.focus == "Only B",m.panel == .gating,
+              m.frame!.samples[0].stats.allSatisfy({$0.id != "Only B"}),
+              m.frame!.samples[1].stats.last?.count == selected else {throw Failure("Single-tube gate")}
+        guard let projection = m.gateProjection,let coords = projection.figure.map,
+              coords.run == sourceMap.id,projection.points.count == mapped,mapped > 0,mapped < selected,
+              m.project.embeddings![m.project.embeddingIndex!] == sourceMap else {
+            throw Failure("Gate UMAP geometry: \(m.projectionError ?? "no view")")
+        }
+        let coordinates = try LinkedMap.normalize(sourceMap,zoomed:false)
+        var expected = [UInt32:SIMD2<Float>]()
+        let colors = LinkedMap.match(sourceMap,run.result.assignments)
+        sourceMap.keys.withUnsafeBytes { raw in
+            let rows = raw.bindMemory(to:UInt32.self)
+            for i in coordinates.indices where rows[i*2] == 1 && [1,2].contains(colors[i]) {
+                expected[rows[i*2+1]] = coordinates[i]
+            }
+        }
+        guard projection.points.allSatisfy({expected[$0.row] == $0.position}),expected.count == mapped,
+              projection.tile.mapCounts?.clusters == [1,2] else {throw Failure("Changed UMAP positions")}
+        try capture("gate-umap",in:dir)
+        try m.png(.gating).write(to:dir.appendingPathComponent("Gate-export.png"))
+        m.pin(1)
+        let pinned = m.project.currentLayout.figures.last!
+        m.navigate(.layout);try await waitUntilReady()
+        guard pinned.map == coords,m.layouts[pinned.id]?.count == mapped else {throw Failure("Wrong gate map in layout")}
+        m.openFigure(pinned);try await waitUntilReady()
+        guard m.gateProjection?.tile.count == mapped,m.panel == .gating else {throw Failure("Reopen gate map")}
+        let urlGate = dir.appendingPathComponent("UMAP child.cytorhytm")
+        var legacy = m.project
+        let legacyGate = legacy.activeGates.firstIndex{$0.id == "Only B"}!
+        legacy.activeGates[legacyGate].embeddingID = nil
+        legacy.gateAxes = nil
+        guard legacy.gateMapID == sourceMap.id else {throw Failure("Legacy projection fallback")}
+        var another = sourceMap
+        another.id = UUID()
+        legacy.embeddings?.append(another)
+        guard legacy.gateMapID == nil else {throw Failure("Ambiguous projection chosen")}
+        legacy.gateAxes = GateAxes(gate:"Only B",embedding:sourceMap.id)
+        guard legacy.gateMapID == sourceMap.id else {throw Failure("Legacy manual projection")}
+        try m.project.save(urlGate)
+        m.unpin(pinned.id)
+        m.showGateAxes(nil);try await waitUntilReady()
+        guard m.gateProjection == nil,m.frame?.count == selected else {throw Failure("Original channels")}
+        m.choose(sample:0);try await waitUntilReady()
+        guard m.gateProjection == nil,m.project.focus == "All" else {throw Failure("Wrong sample projection")}
+        m.choose(sample:1);try await waitUntilReady()
+        m.choose(focus:"Only B");try await waitUntilReady()
+        guard m.gateProjection?.tile.count == mapped else {throw Failure("Reselect UMAP gate")}
+        var again = try Project.open(urlGate)
+        again.currentLayout.figures.removeLast()
+        m.load(again);try await waitUntilReady()
+        guard m.gateProjection?.tile.count == mapped,m.project.gateMapID == sourceMap.id else {throw Failure("Reload UMAP gate")}
+        m.brushProjection(CGRect(x:0,y:0,width:1,height:1));try await waitUntilReady()
+        guard let request = m.gateNaming,m.frame?.count == mapped,m.gateProjection?.points.count == mapped else {throw Failure("Gate over UMAP")}
+        m.finishNaming(request,name:"Mapped",region:0);try await waitUntilReady()
+        guard m.project.focus == "Mapped",m.gateProjection?.tile.count == mapped else {throw Failure("Renamed UMAP gate")}
+        m.undo();try await waitUntilReady()
+        guard m.project.focus == "Only B",m.frame?.count == selected else {throw Failure("Undo UMAP gate")}
+        print("UMAP gate",mapped,"of",selected,"exact coordinates, colors, saved layout, reopen and brush OK")
+        m.navigate(.statistics)
+        let opts = AnalysisOptions(kind:.statistics,indices:[0,1],features:[],parent:"Region A",
+                                   populations:["Region A"],methods:["count","pctReference"],
+                                   reference:"Joined",additionalReferences:["Only B","All"])
+        m.analyze(opts); try await waitUntilReady()
+        guard let rows = m.report?.result.rows,rows.count == 2,rows[0].comparison(1).refMissing == true,
+              rows[1].comparison(1).refCount == selected,rows[1].pctTotal == rows[1].comparison(2).pctReference
+        else {throw Failure("Named denominator results")}
+        try capture("statistics",in:dir)
+        try await click(114,92)
+        try await captureSheet("statistics-dialog",in:dir)
+        try DataExport(doc:m.project,frame:m.frame!,linked:nil).csv(.statistics).write(to:dir.appendingPathComponent("multiple.csv"))
+        m.writeExcel(m.project.tables!,separate:false,url:dir.appendingPathComponent("multiple.xlsx"))
+        try await waitUntilReady()
+        m.navigate(.umap); try await waitUntilReady()
+        m.filterMap{$0.color = MapFilter.byCluster; $0.tube = 1; $0.zoomed = true}
+        try await waitUntilReady()
+        try m.png(.umap,mapOnly:true).write(to:dir.appendingPathComponent("UMAP.png"))
+        m.pinCurrentMap()
+        m.navigate(.gating)
+        m.choose(focus:"All"); try await waitUntilReady()
+        m.setDensity(false); try await waitUntilReady()
+        var d = m.project
+        let layers = frame.samples.enumerated().map { i,s in
+            PlotLayer(sha:s.sha,gate:"All",color:LinkedMap.tubes[i],opacity:0.72)
+        }
+        var scatter = Figure(d,0)
+        scatter.overlay = OverlayStyle(layers:layers)
+        m.pinFigure(scatter)
+        d.x = "Blue-A"; d.isHistogram = true; d.histogramMode = .modal
+        var hist = Figure(d,0)
+        hist.overlay = scatter.overlay
+        m.pinFigure(hist)
+        m.pin(0)
+        m.layoutColumns(2);m.layoutGap(38,horizontal:true);m.layoutGap(17,horizontal:false)
+        m.navigate(.layout); try await waitUntilReady()
+        guard m.readyToExport, m.project.currentLayout.figures.count == 4 else {throw Failure("Render layout")}
+        let plots = m.project.currentLayout.figures
+        for plot in [plots[1],plots[2]] {
+            let t = m.layouts[plot.id]!, second = t.additional[0]
+            guard t.axes[0].low == second.axes[0].low,t.axes[0].high == second.axes[0].high,
+                  plot.histogram || t.axes[1].high == second.axes[1].high else {throw Failure("Independent overlay axes")}
+            if let bins = second.bins {
+                let modal = HistogramMode.modal.values(bins,total:second.count)
+                let percent = HistogramMode.percent.values(bins,total:second.count)
+                guard abs(modal.max()!-100)<0.0001,abs(percent.reduce(0,+)-100*Double(second.visible)/Double(second.count))<0.0001
+                else {throw Failure("Histogram normalization")}
+            }
+        }
+        try capture("grid",in:dir)
+        m.overlayDraft = plots[2]
+        try await captureSheet("overlay-dialog",in:dir)
+        try m.png(.layout).write(to:dir.appendingPathComponent("Grid-export.png"))
+        m.layoutFree(true)
+        try await waitUntilReady()
+        let original = m.project.currentLayout.locations[plots[0].id.uuidString]!
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(nanoseconds:160_000_000)
+        mouse(.leftMouseDown,430,220)
+        try await Task.sleep(nanoseconds:60_000_000)
+        mouse(.leftMouseDragged,448,230)
+        try await Task.sleep(nanoseconds:60_000_000)
+        mouse(.leftMouseDragged,476,241)
+        try await Task.sleep(nanoseconds:80_000_000)
+        mouse(.leftMouseUp,476,241)
+        try await waitUntilReady()
+        let dragged = m.project.currentLayout.locations[plots[0].id.uuidString]!
+        guard dragged.x > original.x,dragged.y > original.y else {throw Failure("Canvas drag")}
+        let cornerX = 300+(dragged.x+Figure.panelWidth)*0.74-12
+        let cornerY = 133+(dragged.y+plots[0].panelHeight)*0.74-12
+        mouse(.leftMouseDown,cornerX,cornerY)
+        try await Task.sleep(nanoseconds:60_000_000)
+        mouse(.leftMouseDragged,cornerX+12,cornerY+8)
+        try await Task.sleep(nanoseconds:60_000_000)
+        mouse(.leftMouseDragged,cornerX+24,cornerY+16)
+        try await Task.sleep(nanoseconds:60_000_000)
+        mouse(.leftMouseUp,cornerX+24,cornerY+16)
+        try await waitUntilReady()
+        guard m.project.currentLayout.locations[plots[0].id.uuidString]!.scale > dragged.scale else {throw Failure("Canvas resize")}
+        m.layoutPosition(plots[1].id,FigurePosition(x:560,y:20,scale:0.8))
+        m.layoutPosition(plots[2].id,FigurePosition(x:560,y:450,scale:0.8))
+        m.layoutPosition(plots[3].id,FigurePosition(x:70,y:580,scale:0.85))
+        try await waitUntilReady()
+        try capture("canvas",in:dir)
+        try m.png(.layout).write(to:dir.appendingPathComponent("Canvas-export.png"))
+        let page = m.project.currentLayout
+        m.layoutFree(false); m.layoutFree(true)
+        guard page == m.project.currentLayout else {throw Failure("Canvas positions")}
+        let url = dir.appendingPathComponent("Figures.cytorhytm")
+        try m.project.save(url)
+        let restored = try Project.open(url)
+        guard restored == m.project, restored.schema == 6 else {throw Failure("Save advanced layout")}
+        m.load(restored); try await waitUntilReady()
+        guard m.readyToExport else {throw Failure("Re-render saved figures")}
+        m.switchLanguage(.english)
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        try capture("canvas-small",in:dir)
+        m.newLayout()
+        m.pinMap(0); try await waitUntilReady()
+        guard m.readyToExport,m.project.currentLayout.figures.first?.map != nil else {throw Failure("UMAP from gallery")}
+        print("Named denominators, scoped child gate, linked UMAP, common overlay axes, free drag, PNG and reopen OK")
+    }
+
+    private func verifyPopulations(_ dir: URL) async throws {
+        let m = workspace
+        window.setContentSize(NSSize(width:1280,height:800))
+        try await waitUntilReady()
+        m.switchLanguage(.chinese)
+        guard let frame = m.frame, frame.samples.count == 2 else {throw Failure("Use make_workbench.py")}
+        let channels = frame.channels.filter{$0.role == "signal" && $0.name != "DNA-A"}.map(\.name)
+        let counts = [0:120,1:400,2:700]
+        guard SamplingPlan(mode:1,n:"601").quotas(counts) == [0:120,1:240,2:241],
+              SamplingPlan(mode:3,n:"",custom:[1:"0",2:"515"]).limits(counts) == [120,0,515],
+              SamplingPlan(mode:2,n:"210").quotas(counts) == [0:120,1:210,2:210] else {throw Failure("Quotas")}
+        m.navigate(.clusters)
+        try await waitUntilReady()
+        try capture("setup",in:dir)
+        if ProcessInfo.processInfo.environment["CYTO_CLICK_SETUP"] != nil {
+            try await verifySetupInput(dir)
+            return
+        }
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        try capture("setup-small",in:dir)
+        window.setContentSize(NSSize(width:1280,height:800))
+        let o = AnalysisOptions(kind:.clusters,indices:[0,1],features:channels,parent:"All",k:4,
+                                algorithm:"flowsom",side:10,epochs:10,limit:0,perTube:20000,seed:42,
+                                transform:"logicle",standardize:true,markers:channels+["DNA-A"])
+        let fit = FitOptions(indices:[0,1],features:channels,limit:20000,parent:"All",neighbors:22,
+                             epochs:110,seed:46,minDist:0.21,transform:"asinh",standardize:true,
+                             tubeLimits:[9000,11000],spread:1.2,learningRate:0.8,negativeSampleRate:4)
+        m.runExplore(o,fit)
+        try await waitUntilReady()
+        guard let run = m.project.cluster, let map = m.project.embeddings?.first,
+              run.result.markerMedians?.count == 4,run.result.markerMedians == m.population?.heatmap.medians,
+              run.current(m.project), run.result.training == 40000, m.population?.counts.reduce(0,+) == 116000,
+              m.population?.mapped == 20000, map.details.neighbors == 22, map.details.seed == 46,
+              map.details.epochs == 110, map.details.minDist == 0.21 else {throw Failure("Joint result")}
+        try capture("population",in:dir)
+        let exporter = DataExport(doc:m.project,frame:frame,linked:nil)
+        try exporter.csv(.clusters,events:true).write(to:dir.appendingPathComponent("som.csv"))
+        try exporter.csv(.clusters).write(to:dir.appendingPathComponent("summary.csv"))
+        m.refreshPopulation{$0.groups = [0,1]}
+        try await waitUntilReady()
+        m.refreshPopulation(pin:true)
+        try await waitUntilReady()
+        let reference = m.population!.counts.prefix(2).reduce(0,+)
+        guard m.population?.totalReference == reference else {throw Failure("Reference")}
+        m.recut(7)
+        try await waitUntilReady()
+        guard m.project.clusterRuns?.count == 2, m.project.cluster?.result.nodes == run.result.nodes,
+              m.population?.hits.reduce(0,+) == reference else {throw Failure("Recut")}
+        m.refreshPopulation{$0.groups = [0,1]}
+        try await waitUntilReady()
+        try capture("recut",in:dir)
+        m.refreshPopulation{$0.tube = 1}
+        try await waitUntilReady()
+        guard m.population?.mapped == 11000, m.population?.counts == m.project.cluster?.result.rows[1].sizes else {throw Failure("Tube")}
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        try capture("recut-small",in:dir)
+        m.navigate(.umap)
+        try await waitUntilReady()
+        m.copyExploration = true
+        m.editingExploration = true
+        try await waitUntilReady()
+        try capture("custom-tubes",in:dir)
+        try await click(835,85)
+        try capture("reset-defaults",in:dir)
+        m.editingExploration = false
+        try await waitUntilReady()
+        m.selectClustering(run.id)
+        try await waitUntilReady()
+        guard Set(m.linked!.clusterIDs) == Set(1...4) else {throw Failure("Map linkage")}
+        m.selectMap(CGRect(x:0,y:0,width:0.5,height:1))
+        try await waitUntilReady()
+        guard let brush = m.linked, brush.groupCounts.values.reduce(0,+) == brush.counts.values.reduce(0,+),
+              brush.groupTotals.values.reduce(0,+) == 20000 else {throw Failure("Selection by group")}
+        m.navigate(.clusters)
+        try await waitUntilReady()
+        m.refreshPopulation{$0.groups = [0,1]}
+        try await waitUntilReady()
+        m.savePopulation("Joined",recluster:true)
+        try await waitUntilReady()
+        guard m.project.focus == "Joined", m.editingExploration,
+              m.frame?.samples.flatMap(\.stats).filter({$0.id == "Joined"}).map(\.count).reduce(0,+) == reference
+        else {throw Failure("Membership")}
+        try capture("recluster",in:dir)
+        m.runExplore(AnalysisOptions(kind:.clusters,indices:[0,1],features:channels,parent:"Joined",k:3),nil)
+        try await waitUntilReady()
+        guard m.population?.counts.reduce(0,+) == reference, m.population?.totalReference == reference else {throw Failure("Subset")}
+        m.refreshPopulation(run:run.id) {$0.gate = "Joined"}
+        try await waitUntilReady()
+        guard m.population?.hits.reduce(0,+) == reference else {throw Failure("Gate overlap")}
+        let url = dir.appendingPathComponent("Analysis.cytorhytm")
+        m.savedURL = url
+        guard m.save(), try Project.open(url) == m.project else {throw Failure("Run persistence")}
+        print("FlowSOM, custom UMAP, recut, overlap, membership, K-means and reopen OK")
+    }
+    private func verifySetupInput(_ dir: URL) async throws {
+        let m = workspace
+        func replace(_ y:CGFloat,_ text:String) async throws {
+            try await click(1224,y)
+            if !(window.firstResponder is NSTextView) { try await click(1224,y) }
+            guard let field = window.firstResponder as? NSTextView else {throw Failure("Field \(y)")}
+            field.selectAll(nil)
+            field.insertText(text,replacementRange:field.selectedRange())
+        }
+        try await click(757,357) // Exclude Blue-A from clustering, retain in UMAP.
+        try await click(861,615) // Add DNA only to the heatmap.
+        try await replace(174,"2400")
+        try await replace(240,"5")
+        try await replace(397,"7000")
+        try await replace(430,"23")
+        try await replace(463,"0.24")
+        try await replace(496,"125")
+        try await waitUntilReady()
+        try capture("setup-edited",in:dir)
+        try await click(1212,86)
+        guard let run = m.project.cluster, let map = m.project.embeddings?.first,
+              run.options.features.count == 5, !run.options.features.contains("Blue-A"),
+              map.options.features.count == 6, run.options.markers?.contains("DNA-A") == true,
+              run.options.k == 5, run.result.training == 2400, map.details.count == 7000,
+              map.details.neighbors == 23, map.details.minDist == 0.24, map.details.epochs == 125
+        else { throw Failure("Custom channels or training N") }
+        try capture("custom",in:dir)
+        print("Channel checkbox, training field and Run verified")
+    }
+    private func verifyExplore(_ dir: URL) async throws {
+        let m = workspace
+        window.setContentSize(NSSize(width:1280,height:800))
+        try await Task.sleep(nanoseconds:650_000_000)
+        try await waitUntilReady()
+        guard let frame = m.frame, frame.samples.count == 2 else {throw Failure("Use make_workbench.py")}
+        let demo = dir.appendingPathComponent("Demo.cytorhytm")
+        m.savedURL = demo
+        func dump(_ panel: Panel) throws {
+            try capture(panel.rawValue,in:dir)
+            try m.png(panel).write(to:dir.appendingPathComponent(panel.rawValue+"-export.png"))
+            if panel != .gating {
+                let export = DataExport(doc:m.project,frame:frame,linked:m.linked)
+                try export.csv(panel).write(to:dir.appendingPathComponent(panel.rawValue+".csv"))
+                if panel == .clusters {
+                    try export.csv(panel,events:true).write(to:dir.appendingPathComponent("labels.csv"))
+                }
+            }
+        }
+        try dump(.gating)
+        m.navigate(.board)
+        try await waitUntilReady()
+        m.removeTile(1)
+        guard m.project.board == [0], m.project.paths.count == 2,
+              m.boardDrop([URL(fileURLWithPath:m.project.paths[1])]) else { throw Failure("Drop") }
+        try await waitUntilReady()
+        guard m.tiles.count == 2 else {throw Failure("Board")}
+        try dump(.board)
+        m.popBoard()
+        try await waitUntilReady()
+        guard m.boardWindow?.isVisible == true, m.panel == .gating else { throw Failure("Floating board") }
+        m.boardWindow?.close()
+        let channels = frame.channels.filter{$0.role == "signal" && $0.name != "DNA-A"}.map(\.name)
+        for panel in [Panel.statistics,.clusters,.cycle] {
+            m.navigate(panel)
+            try await waitUntilReady()
+            m.analyze(AnalysisOptions(kind:panel,indices:[0,1],features:panel == .cycle ? ["DNA-A"] : channels,
+                                      parent:"All",k:4,confirmed:panel == .cycle))
+            try await waitUntilReady()
+            guard let report = m.report else {throw Failure("Report")}
+            if panel == .cycle && report.result.cycles.contains(where:{!$0.valid}) {throw Failure("DNA fit")}
+            m.navigate(.gating)
+            try await waitUntilReady()
+            m.navigate(panel)
+            try await waitUntilReady()
+            try dump(panel)
+        }
+        m.switchLanguage(.chinese)
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        try capture("small-report",in:dir)
+        m.switchLanguage(.english)
+        window.setContentSize(NSSize(width:1280,height:800))
+        m.navigate(.umap)
+        try await waitUntilReady()
+        m.fitMap(FitOptions(indices:[0,1],features:channels,limit:100000,parent:"All"))
+        try await waitUntilReady()
+        guard let map = m.linked, map.totals == [0:50000,1:50000] else { throw Failure("Wrong mixture") }
+        try dump(.umap)
+        m.filterMap { $0.color = MapFilter.byCluster }
+        try await waitUntilReady()
+        guard let colored = m.linked, Set(colored.clusterIDs) == Set(1...4) else {throw Failure("Cluster link")}
+        try capture("color-clusters",in:dir)
+        try m.png(.umap).write(to:dir.appendingPathComponent("cluster-map.png"))
+        m.filterMap { $0.tube = 1 }
+        try await waitUntilReady()
+        guard m.linked?.normalized == map.normalized else {throw Failure("Changed joint coordinates")}
+        try capture("tube-b",in:dir)
+        try DataExport(doc:m.project,frame:frame,linked:m.linked).csv(.umap).write(to:dir.appendingPathComponent("b.csv"))
+        guard m.save(), try Project.open(demo) == m.project else {throw Failure("Report persistence")}
+        print("Workspace, reports, PNG, CSV, joint and single tube verified")
+    }
+    private func verifyMaps(_ dir: URL) async throws {
+        let m = workspace
+        window.setContentSize(NSSize(width:1280,height:800))
+        try await Task.sleep(nanoseconds:750_000_000)
+        try await waitUntilReady()
+        guard let f = m.frame, let gate = m.project.gates.first else { throw Failure("Use a gated project") }
+        let multi = f.samples.count > 1
+        if multi {
+            m.choose(focus:"All")
+            try await waitUntilReady()
+            let axes = [m.project.x,m.project.y]
+            let before = m.sample!.stats
+            try await press("\u{f703}",124)
+            guard m.project.selected == 1, m.sample?.stats != before,
+                  axes == [m.project.x,m.project.y] else { throw Failure("Next Tube") }
+            print("Next Tube ms",m.lastJobMS)
+            try capture("next-tube",in:dir)
+            try await press("\u{f702}",123)
+            guard m.project.selected == 0,m.sample?.stats == before else {throw Failure("Previous tube")}
+        }
+        m.openMap()
+        try await waitUntilReady()
+        try capture("setup",in:dir)
+        let features = f.channels.filter{$0.role == "signal"}.map(\.name)
+        let fit = FitOptions(indices:Array(f.samples.indices),features:features,limit:multi ? 100000 : 0,parent:m.project.focus)
+        m.fitMap(fit)
+        try await waitUntilReady()
+        guard let run = m.project.embeddings?.first, let map = m.linked,
+              run.details.count == (multi ? 100000 : f.count),
+              map.totals.values.reduce(0,+) == run.details.count else {throw Failure("Fit")}
+        print("Fit seconds",run.details.seconds,"job ms",m.lastJobMS,"events",run.details.count)
+        try capture("umap",in:dir)
+        m.filterMap { $0.zoomed = true }
+        try await waitUntilReady()
+        guard m.linked?.filter.zoomed == true, m.linked?.totals == map.totals,
+              m.project.embeddings?.first == run else {throw Failure("Zoom affected membership")}
+        print("Offscreen",m.linked!.outside)
+        try capture("zoom",in:dir)
+        // Stay inside the left plot in the full-width Explore workspace.
+        try await drag(136,275,to:320,640)
+        guard let firstCount = m.project.embeddings?.first?.selection?.reduce(0,{ $0+Int($1) }),
+              firstCount > 0,firstCount < run.details.count,
+              m.linked?.counts.values.reduce(0,+) == firstCount else {
+            throw Failure("Brush left, selected \(String(describing:m.project.embeddings?.first?.selection?.count)), counts \(String(describing:m.linked?.counts))")
+        }
+        try capture("selection",in:dir)
+        let first = m.project.embeddings![0]
+        m.filterMap { $0.zoomed = false }
+        try await waitUntilReady()
+        guard m.linked?.outside == 0, m.project.embeddings?.first == first else { throw Failure("Zoom reset") }
+        let demo = dir.appendingPathComponent("UMAP.cytorhytm")
+        m.savedURL = demo
+        guard m.save() else { throw Failure("Save map") }
+        m.filterMap { $0.color = features[1]; $0.tube = 0 }
+        try await waitUntilReady()
+        print("Color ms",m.lastJobMS)
+        guard m.project.embeddings?.first == first,m.linked?.filter.tube == 0 else {throw Failure("Refit on color")}
+        try capture("color",in:dir)
+        m.filterMap { $0.gate = gate.id; $0.tube = nil }
+        try await waitUntilReady()
+        guard let linked = m.linked, linked.counts.values.reduce(0,+) > 0,
+              m.project.embeddings?.first == first else {throw Failure("Reverse gate")}
+        try capture("reverse",in:dir)
+        try await drag(903,295,to:1140,520)
+        guard let second = m.project.embeddings?.first, second.selection != first.selection,
+              m.linked?.filter.gate == nil, m.linked!.counts.values.reduce(0,+) > 0 else {throw Failure("Brush right")}
+        m.switchLanguage(.chinese)
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        try capture("zh-small",in:dir)
+        m.switchLanguage(.english)
+        let secondFit = FitOptions(indices:[0],features:features,limit:10000,parent:gate.id)
+        m.fitMap(secondFit)
+        try await waitUntilReady()
+        guard m.project.embeddings?.count == 2, m.linked?.index == 1,
+              m.project.embeddings?.first == second else { throw Failure("Refit overwrote selection") }
+        let url = dir.appendingPathComponent("two-runs.cytorhytm")
+        m.savedURL = url
+        guard m.save() else { throw Failure("Save two runs") }
+        let doc = m.project
+        m.newProject()
+        m.open(url)
+        try await waitUntilReady()
+        guard doc == m.project else { throw Failure("Restore fitted coordinates and selection") }
+        m.openMap()
+        try await waitUntilReady()
+        m.displayMap(0)
+        try await waitUntilReady()
+        guard m.linked?.index == 0, m.project.embeddings?.first == second, m.linked!.highlighting else {
+            throw Failure("Retrieve previous selection")
+        }
+        // Opening the first run changes the persisted active run, but no other project field.
+        var beforeFit = doc
+        beforeFit.selectedEmbedding = second.id
+        guard m.project == beforeFit else {throw Failure("Switching UMAP runs changed project content")}
+        m.fitMap(fit)
+        try await Task.sleep(nanoseconds:180_000_000)
+        m.cancel()
+        try await waitUntilReady()
+        guard m.project == beforeFit, m.linked?.index == 0 else { throw Failure("Cancel lost fit") }
+        m.filterMap { $0.color = features[0] }
+        try await waitUntilReady()
+        guard m.linked?.filter.color == features[0] else {throw Failure("Restart failed")}
+        print("Two-way brush, recolor, second fit, restore and cancel OK",firstCount)
+    }
+    private func verifyGateSuggestions(_ frame: Frame) throws {
+        let channels = [
+            Channel(name:"FSC-A",marker:"",role:"fsc"),Channel(name:"FSC-H",marker:"",role:"fsc"),
+            Channel(name:"SSC-A",marker:"",role:"ssc"),Channel(name:"R",marker:"CD4",role:"signal"),
+            Channel(name:"B",marker:"CD8",role:"signal")
+        ]
+        var gate = Gate(id:"Preview",parent:"All",kind:"rectangle",x:"FSC-A",y:"SSC-A")
+        func name() -> String {
+            GateName.suggestion(gate,channels:channels,axes:frame.axes,language:.english)
+        }
+        guard name() == "Cells" else {throw Failure("Scatter name")}
+        gate.y = "FSC-H"
+        guard name() == "Singlets" else {throw Failure("Singlets name")}
+        gate.kind = "rangeY"; gate.x = "R"; gate.y = "B"
+        gate.bounds = [frame.axes[1].value(0.08),frame.axes[1].value(0.3)]
+        guard name() == "CD8 low" else {throw Failure("Y marker name")}
+        gate.kind = "rangeX"
+        gate.bounds = [frame.axes[0].value(0.7),frame.axes[0].value(0.95)]
+        guard name() == "CD4 high" else {throw Failure("X marker name")}
+        gate.x = "FSC-A"; gate.y = "SSC-A"; gate.kind = "rectangle"; gate.bounds = nil
+        var source = Project()
+        var first = gate; first.id = "CELLS"
+        source.gates = [first]
+        let request = GateNaming(gate,counts:[1],region:0,frame:frame,project:source,language:.english)
+        guard request.suggested(0) == "Cells-2" else {throw Failure("Numbered gate name")}
+    }
+    private func verifyWindow(_ dir: URL) async throws {
+        let m = workspace
+        let w = min(1280, window.contentView!.bounds.width)
+        let h = min(800, window.contentView!.bounds.height)
+        window.setContentSize(NSSize(width:w,height:h))
+        try await Task.sleep(nanoseconds:950_000_000)
+        try await waitUntilReady()
+        let title = m.savedURL?.deletingPathExtension().lastPathComponent ?? "Sample"
+        guard let initial = m.frame, m.project.gates.isEmpty else { throw Failure("Expected ungated input") }
+        guard m.language == InterfaceLanguage.launch, NSApp.mainMenu?.items[1].submenu?.title == m.tr("File","文件") else {
+            throw Failure("Expected preferred language at launch")
+        }
+        m.switchLanguage(.english)
+        for tool in Tool.allCases {
+            guard NSImage(systemSymbolName:tool.symbol, accessibilityDescription:nil) != nil else {
+                throw Failure("Missing symbol \(tool.symbol)")
+            }
+        }
+        print("Open ms",m.lastJobMS)
+        try verifyGateSuggestions(initial)
+        let lower = initial.axes[0].value(-100)
+        m.completeGate(Gate(id:"Preview",parent:"All",kind:"rangeX",x:initial.x,y:initial.y,bounds:[lower-1,lower]))
+        try await waitUntilReady()
+        guard m.draft != nil, m.gateNaming == nil, m.project.gates.isEmpty, m.history.isEmpty else {throw Failure("Empty gate")}
+        try await press("\u{1b}",53)
+        try capture("initial",in: dir)
+        let plot = try plotRect()
+        guard m.parentPreview == nil else { throw Failure("Root has no parent") }
+        let x0 = plot.minX + plot.width*0.1, y0 = plot.minY + plot.height*0.27
+        let dx0 = plot.width*0.42, dy0 = plot.height*0.62
+        mouse(.leftMouseDown,x0,y0)
+        try await Task.sleep(nanoseconds:50_000_000)
+        mouse(.leftMouseDragged,x0+dx0,y0+dy0)
+        try await Task.sleep(nanoseconds:50_000_000)
+        mouse(.leftMouseUp,x0+dx0,y0+dy0)
+        try await waitUntilReady()
+        guard let created = m.gateNaming, m.project.gates.count == 1,
+              m.project.focus == created.suggested(0), m.dirty, m.history.count == 1,
+              !created.available("all",region:0), !created.available("@test",region:0),
+              !created.available("SAMPLE_ID",region:0), !created.available(String(repeating:"a",count:49),region:0)
+            else {throw Failure("Automatic rectangle save or name validation")}
+        let n = try await nameGate("Test gate",captureIn:dir)
+        guard n > 0, n < initial.count else { throw Failure("Rectangle count") }
+        guard m.frame?.count == n else { throw Failure("Selected count") }
+        guard let gated = m.frame, gated.axes.map(\.low) == initial.axes.map(\.low),
+              gated.axes.map(\.high) == initial.axes.map(\.high) else { throw Failure("Gate changed plot range") }
+        guard let parent = m.parentPreview, parent.count == initial.count, parent.source.focus == "All",
+              parent.image != nil, parent.gate == m.project.gates.last else { throw Failure("Wrong parent") }
+        var adjusted = m.project
+        adjusted.ranges = [initial.x: [1000, 50000], initial.y: [1000, 60000]]
+        let restored = adjusted.plane(for:"All",definedBy:parent.gate)
+        guard restored.ranges == adjusted.ranges else { throw Failure("Returning to parent reset manual limits") }
+        adjusted.scales[initial.x] = parent.gate.xScale == "log10" ? "linear" : "log10"
+        let changed = adjusted.plane(for:"All",definedBy:parent.gate)
+        guard changed.ranges?[initial.x] == nil, changed.ranges?[initial.y] == adjusted.ranges?[initial.y]
+              else { throw Failure("Manual limits carried across scales") }
+        print("Commit ms",m.lastJobMS)
+        try capture("parent",in:dir)
+        let childPlot = try plotRect()
+        guard childPlot.width <= plot.width else { throw Failure("Unexpected plot growth") }
+        m.setDensity(false)
+        try await waitUntilReady()
+        try capture("scatter",in: dir)
+        guard let before = m.frame, before.count == n, !m.project.density else { throw Failure("Scatter") }
+        let url = dir.appendingPathComponent("window-test.cytorhytm")
+        m.savedURL = url
+        guard m.save() else { throw Failure("Save") }
+        let saved = m.project
+        m.newProject()
+        m.open(url)
+        try await waitUntilReady()
+        guard m.project == saved, m.frame?.points == before.points,
+              m.sample?.stats == before.samples[saved.selected].stats else { throw Failure("Reopen") }
+        try await press("p",35)
+        guard m.tool == .polygon else { throw Failure("Polygon shortcut") }
+        let corner = CGPoint(x:childPlot.minX+childPlot.width*0.1, y:childPlot.minY+childPlot.height*0.27)
+        let far = CGPoint(x:childPlot.minX+childPlot.width*0.52,y:childPlot.minY+childPlot.height*0.89)
+        try await click(corner.x,corner.y)
+        try await click(far.x,far.y)
+        try await click(corner.x,far.y)
+        try await click(corner.x,corner.y)
+        let poly = try await nameGate("Ignored",escape:true)
+        guard poly > 0, poly <= n, m.project.gates.count == 2, m.project.focus != "Ignored" else { throw Failure("Polygon or Esc") }
+        m.showParent(); try await waitUntilReady()
+        try capture("polygon",in:dir)
+        try await drag(corner.x,far.y,to:corner.x+33,far.y-30)
+        guard m.gateNaming == nil, m.sample?.stats.last?.count != poly, m.project.gates.count == 2 else { throw Failure("Vertex drag") }
+        m.undo(); try await waitUntilReady()
+        m.undo(); try await waitUntilReady()
+        guard m.project.gates.count == 1, m.project.focus == "Test gate" else {throw Failure("Undo polygon")}
+        try await click(corner.x,corner.y)
+        try await press("\u{1b}",53)
+        guard m.polygon.isEmpty, m.gateNaming == nil else {throw Failure("Escape unfinished polygon")}
+        try await press("q",12)
+        try await click((corner.x+far.x)/2,(corner.y+far.y)/2)
+        guard let q = m.gateNaming, q.counts.count == 4, q.counts.reduce(0,+) == n, m.project.gates.count == 5,
+              m.project.gates.suffix(4).allSatisfy({ $0.quadrantGroup == q.id }) else { throw Failure("Quadrant sum") }
+        try await nameGate(captureIn:dir)
+        print("Selection",n,"polygon",poly,"quadrants",q.counts)
+        try capture("quadrant",in:dir)
+        m.undo(); try await waitUntilReady()
+        try await press("3",20)
+        guard m.region == 3 else {throw Failure("Region shortcut")}
+        try await click((corner.x+far.x)/2,(corner.y+far.y)/2)
+        if q.counts[2] > 0 {
+            let hits = try await nameGate()
+            guard hits == q.counts[2], m.project.gates.last?.region == "Q3",
+                  m.project.gates.last?.quadrantGroup == nil else {throw Failure("Single quadrant")}
+            m.undo(); try await waitUntilReady()
+        } else {m.clearDraft()}
+        m.choose(focus:"All")
+        try await waitUntilReady()
+        let rootPlot = try plotRect()
+        let x = rootPlot.minX + rootPlot.width*0.1, y = rootPlot.minY + rootPlot.height*0.27
+        let dx = rootPlot.width*0.42, dy = rootPlot.height*0.62
+        let original = m.project.gates.first?.bounds
+        try await drag(x+dx,y+dy,to:x+dx-48,y+dy-35)
+        guard let resized = m.sample?.stats.last?.count, resized < n, m.gateNaming == nil,
+              m.project.gates.first?.bounds?.first == original?.first else { throw Failure("Saved corner resize") }
+        m.undo(); try await waitUntilReady()
+        guard m.sample?.stats.last?.count == n else { throw Failure("Restore corner") }
+        try await press("e",14)
+        try await drag(x,y,to:x+dx,y+dy,overlap:true)
+        let ellipse = try await nameGate()
+        guard ellipse > 0, ellipse < n else { throw Failure("Ellipse") }
+        try capture("ellipse",in:dir)
+        let savedState = m.project
+        m.switchLanguage(.chinese)
+        try await waitUntilReady()
+        try capture("chinese",in:dir)
+        guard m.project == savedState, m.frame?.count == ellipse, NSApp.mainMenu?.items[1].submenu?.title == "文件" else {
+            throw Failure("Language toggle")
+        }
+        m.undo(); try await waitUntilReady()
+        try await press("l",37)
+        mouse(.leftMouseDown,x,y,overlap:true)
+        for pt in [(x+dx,y), (x+dx,y+dy), (x,y+dy)] {
+            try await Task.sleep(nanoseconds:50_000_000)
+            mouse(.leftMouseDragged,pt.0,pt.1)
+        }
+        mouse(.leftMouseUp,x,y+dy)
+        try await waitUntilReady()
+        guard try await nameGate(captureIn:dir) == n else { throw Failure("Freehand outline and rectangle disagree") }
+        m.undo(); try await waitUntilReady()
+        try await press("x",7)
+        try await drag(x,y,to:x+dx,y,overlap:true)
+        let horizontal = try await nameGate()
+        guard horizontal >= n else { throw Failure("X interval") }
+        m.undo(); try await waitUntilReady()
+        try await press("y",16)
+        try await drag(x,y,to:x,y+dy,overlap:true)
+        let vertical = try await nameGate()
+        guard vertical >= n else { throw Failure("Y interval") }
+        print("Ellipse",ellipse,"lasso",n,"X",horizontal,"Y",vertical)
+        m.showParent(); try await waitUntilReady()
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        try capture("small",in: dir)
+        m.switchLanguage(.english)
+        try await waitUntilReady()
+        guard NSApp.mainMenu?.items[1].submenu?.title == "File", m.sample?.stats.last?.count == vertical else { throw Failure("Toggle back") }
+        try capture("small-en",in:dir)
+        let compact = try plotRect()
+        let interval = m.project.gates.last
+        window.setContentSize(NSSize(width:w,height:645))
+        try await waitUntilReady()
+        let wide = try plotRect()
+        guard compact.width == wide.width, m.project.gates.last == interval, m.sample?.stats.last?.count == vertical else {
+            throw Failure("Changing only window width stretched the gate")
+        }
+        m.undo(); try await waitUntilReady()
+        try await verifyParent(dir,title:title,size:NSSize(width:w,height:h),n:n,root:initial)
+    }
+    private func verifyParent(_ dir: URL, title: String, size: CGSize, n: Int, root: Frame) async throws {
+        let m = workspace
+        window.setContentSize(size)
+        m.pickTool(.rectangle)
+        m.choose(focus:"Test gate")
+        try await waitUntilReady()
+        m.setDensity(true)
+        try await waitUntilReady()
+        let signals = root.channels.filter { $0.role == "signal" }
+        guard signals.count >= 2 else { throw Failure("Use a sample with two signal channels") }
+        m.setAxis(true,signals[1].name)
+        try await waitUntilReady()
+        m.setAxis(false,signals[0].name)
+        try await waitUntilReady()
+        guard let preview = m.parentPreview, preview.source.focus == "All",
+              preview.source.x == root.x, preview.source.y == root.y,
+              preview.count == root.count, m.frame?.count == n else { throw Failure("Parent changed with child axes") }
+        m.savedURL = dir.appendingPathComponent(title+" · Demo.cytorhytm")
+        guard m.save() else { throw Failure("Saving child") }
+        try await waitUntilReady()
+        try capture("channels",in:dir)
+        m.switchLanguage(.chinese)
+        try await waitUntilReady()
+        try capture("channels-zh",in:dir)
+        m.switchLanguage(.english)
+        let child = try plotRect()
+        try await drag(child.minX+child.width*0.10,child.minY+child.height*0.18,
+                       to:child.minX+child.width*0.80,child.minY+child.height*0.88)
+        guard m.gateNaming?.available("TEST GATE",region:0) == false else {throw Failure("Duplicate name")}
+        let second = try await nameGate("Nested")
+        guard second > 0 else { throw Failure("Nested selection") }
+        guard m.parentPreview?.source.focus == "Test gate", m.parentPreview?.count == n,
+              m.parentPreview?.source.x == signals[1].name, m.frame?.count == second else {
+            throw Failure("Wrong direct parent")
+        }
+        window.setContentSize(NSSize(width:1040,height:size.height))
+        try await waitUntilReady()
+        let narrow = try plotRect()
+        try capture("nested",in:dir)
+        try await click(narrow.maxX+70,narrow.minY+225)
+        guard m.project.focus == "Test gate", m.frame?.count == n else { throw Failure("Parent thumbnail click") }
+        window.setContentSize(NSSize(width:1040,height:645))
+        try await waitUntilReady()
+        let small = try plotRect()
+        try capture("parent-small",in:dir)
+        try await click(small.maxX+70,small.minY+70)
+        guard m.project.focus == "All", m.parentPreview == nil, m.frame?.points == root.points,
+              m.project.x == root.x, m.project.y == root.y else { throw Failure("Returning to the original plane") }
+        print("Parent axes, two levels, resize and click-through OK")
+        window.setContentSize(size)
+        try await waitUntilReady()
+        let r = try plotRect()
+        let cx = r.minX + r.width*0.31, cy = r.minY + r.height*0.58
+        let original = m.project.gates, stats = m.sample!.stats
+        mouse(.mouseMoved,cx,cy)
+        try await waitUntilReady()
+        try capture("hover",in:dir)
+        try await drag(cx,cy,to:cx+45,cy)
+        print("Saved drag ms",m.lastJobMS,stats.map{$0.count},m.sample!.stats.map{$0.count})
+        guard m.project.gates.first != original.first, m.project.gates.last == original.last,
+              m.sample?.stats.last?.count != stats.last?.count else { throw Failure("Move saved gate and update descendants") }
+        m.undo()
+        try await waitUntilReady()
+        guard m.project.gates == original, m.sample?.stats == stats else {throw Failure("Restore saved gate")}
+        mouse(.leftMouseDown,cx,cy,clicks:2)
+        mouse(.leftMouseUp,cx,cy,clicks:2)
+        try await waitUntilReady()
+        guard m.project.focus == "Test gate", m.frame?.count == n else {throw Failure("Double-click to enter")}
+        m.setAxis(false,signals[0].name)
+        try await waitUntilReady()
+        var times = [Double]()
+        for i in [1,0,1,0,1,0,1] {
+            m.setAxis(true,i == 0 ? root.x : signals[i].name)
+            try await waitUntilReady()
+            times.append(m.lastJobMS)
+        }
+        print("Axis switch ms",times)
+        let axis = m.project.x
+        m.showHistogram()
+        try await waitUntilReady()
+        m.setFullRange(true); try await waitUntilReady()
+        try capture("histogram",in:dir)
+        let hist = try plotRect()
+        guard m.frame!.histogram.reduce(0,+) == n else {throw Failure("Histogram sum")}
+        try await drag(hist.minX+hist.width*0.23,hist.midY,to:hist.minX+hist.width*0.88,hist.midY)
+        let count = try await nameGate("Interval")
+        guard count > 0, m.project.focus == "Interval", m.frame?.count == count,
+              m.project.activeHistograms == ["Interval"] else {throw Failure("Histogram rename")}
+        m.showParent()
+        try await waitUntilReady()
+        let members = m.sample!.stats
+        m.configureAxis(axis,scale:"log10",limits:[1,10000])
+        try await waitUntilReady()
+        guard m.sample?.stats == members,m.frame!.histogram.reduce(0,+) < n else {throw Failure("Log display")}
+        m.resizePlot(zoom:0.8,dots:1.4)
+        try await waitUntilReady()
+        try capture("log",in:dir)
+        guard try plotRect().width < hist.width else {throw Failure("Plot size")}
+        m.savedURL = dir.appendingPathComponent("hist-test.cytorhytm")
+        guard m.save() else {throw Failure("Histogram save")}
+        m.setDensity(true)
+        try await waitUntilReady()
+        let area = try plotRect()
+        for isX in [true,false] {
+            try await click(isX ? area.midX : area.minX-61, isX ? area.maxY+37 : area.midY)
+            guard let popup = NSApp.windows.first(where:{ $0 != window && $0.isVisible && $0.firstResponder is NSTextView }),
+                  let field = popup.firstResponder as? NSTextView else {throw Failure("Channel picker \(isX)")}
+            let name = isX ? root.x : root.y
+            field.insertText(name,replacementRange:NSRange(location:0,length:0))
+            try await Task.sleep(nanoseconds:200_000_000)
+            let enter = NSEvent.keyEvent(with:.keyDown, location:.zero, modifierFlags:[],
+                timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:popup.windowNumber,
+                context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
+            popup.sendEvent(enter)
+            try await waitUntilReady()
+            guard (isX ? m.project.x : m.project.y) == name else {throw Failure("Channel search \(isX)")}
+        }
+        print("Both plot axis labels, search and Return OK")
+        print("Saved drag, undo, double click, histogram, log and resize OK")
+    }
+    private func drag(_ x: CGFloat, _ y: CGFloat, to u: CGFloat, _ v: CGFloat, overlap: Bool = false) async throws {
+        mouse(.leftMouseDown,x,y,overlap:overlap)
+        try await Task.sleep(nanoseconds:50_000_000)
+        mouse(.leftMouseDragged,u,v)
+        try await Task.sleep(nanoseconds:50_000_000)
+        mouse(.leftMouseUp,u,v)
+        try await waitUntilReady()
+    }
+}

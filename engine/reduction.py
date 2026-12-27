@@ -1,0 +1,162 @@
+"""Offline UMAP fits and source-row lookup. MLX is only imported on fit."""
+from contextlib import redirect_stdout
+import sys
+from time import perf_counter
+
+import numpy as np
+
+from .fcs import AnalysisError
+
+SEED = 42
+
+
+def integer(value, lo, hi, name):
+    if type(value) is not int or not lo <= value <= hi:
+        raise AnalysisError(f"{name} must be an integer in {lo}…{hi}")
+    return value
+
+
+def select_rows(session, options):
+    indices, parent, limit = (options[k] for k in ("indices", "parent", "limit"))
+    if (not indices or len(set(indices)) != len(indices) or indices != sorted(indices)
+            or any(type(i) is not int or not 0 <= i < len(session.masks) for i in indices)
+            or any(parent not in session.masks[i] for i in indices) or type(limit) is not int or limit < 0):
+        raise AnalysisError("样本或父门无效")
+    rows = [np.flatnonzero(session.masks[i][parent]) for i in indices]
+    available = sum(map(len, rows))
+    # Balanced preview. Redistribute unused quota from small populations.
+    target = min(available, limit) if limit else available
+    per_tube = integer(options.get("perTube", 0), 0, 2**31-1, "Per-tube N")
+    explicit = options.get("tubeLimits")
+    if explicit is not None:
+        if per_tube or not isinstance(explicit,list) or len(explicit) != len(rows):
+            raise AnalysisError("各管事件数与所选样本不匹配")
+        quotas = [min(len(row),integer(v,0,2**31-1,"Tube N")) for row,v in zip(rows,explicit)]
+        target = sum(quotas)
+    elif per_tube:
+        quotas = [min(len(row),per_tube) for row in rows]
+        target = sum(quotas)
+    else:
+        if target < sum(bool(len(r)) for r in rows):
+            raise AnalysisError("抽样量小于非空样本数")
+        quotas = [0] * len(rows)
+        remaining = target
+        for j, slot in enumerate(sorted(range(len(rows)), key=lambda i: len(rows[i]))):
+            quotas[slot] = min(len(rows[slot]), remaining // (len(rows)-j))
+            remaining -= quotas[slot]
+    keys = np.empty((target, 2), dtype="<u4")
+    rng = np.random.default_rng(integer(options.get("seed", SEED), 0, 2**31-1, "Seed"))
+    start = 0
+    for index, row, count in zip(indices, rows, quotas):
+        if count < len(row):
+            row = np.sort(rng.choice(row, count, replace=False))
+        keys[start:start+count, 0] = index
+        keys[start:start+count, 1] = row
+        start += count
+    return keys, available
+
+
+def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4"):
+    """Aligned columns at immutable (sample index, original row) pairs."""
+    if transform not in ("logicle", "asinh", "wide", "linear"):
+        raise AnalysisError("Invalid signal transform")
+    scales = {c.detector: transform if c.role == "signal" else "linear"
+              for c in session.panel.samples[0].channels}
+    if not set(names) <= scales.keys():
+        raise AnalysisError("UMAP 通道或门无效")
+    values = np.empty((len(keys), len(names) + int(gate is not None)), dtype=dtype)
+    if len(keys) == 0 or keys[-1, 0] >= len(session.masks) or np.any(keys[1:, 0] < keys[:-1, 0]):
+        raise AnalysisError("UMAP 样本索引无效")
+    for i in np.unique(keys[:, 0]):
+        lo, hi = keys[:, 0].searchsorted([int(i), int(i) + 1])
+        rows = keys[lo:hi, 1]
+        if rows[-1] >= len(session.masks[i]["All"]) or np.any(rows[1:] <= rows[:-1]):
+            raise AnalysisError("UMAP 事件索引无效")
+        for j, name in enumerate(names):
+            col, _ = session.columns(int(i), name, scales[name])
+            values[lo:hi, j] = col[rows]
+        if gate is not None:
+            if gate not in session.masks[i]:
+                raise AnalysisError("UMAP 通道或门无效")
+            values[lo:hi, -1] = session.masks[i][gate][rows]
+    if not np.isfinite(values).all():
+        raise AnalysisError("UMAP 通道具有非有限数值")
+    return values
+
+
+def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=1., negative_sample_rate=5):
+    try:
+        import mlx.core as mx
+        from mlx_vis import UMAP
+    except ImportError as exc:
+        raise AnalysisError(f"MLX import failed: {exc} ({exc.__cause__ or exc.__context__})") from exc
+    if not mx.metal.is_available():
+        raise AnalysisError("UMAP 需要 Metal GPU")
+    mx.set_default_device(mx.gpu)
+    mx.set_memory_limit(4500 * 2**20)
+    mx.set_cache_limit(320 * 2**20)
+    model = UMAP(n_components=2, n_neighbors=neighbors, n_epochs=epochs, min_dist=min_dist, random_state=seed,
+                 spread=spread, learning_rate=learning_rate, negative_sample_rate=negative_sample_rate)
+    mx.synchronize()
+    start = perf_counter()
+    try:
+        xy = np.asarray(model.fit_transform(values), dtype="<f4")
+        mx.synchronize()
+        elapsed = perf_counter() - start
+        if xy.shape != (len(values), 2) or not np.isfinite(xy).all() or not np.ptp(xy, axis=0).all():
+            raise AnalysisError("UMAP 坐标无效")
+        return xy, elapsed
+    finally:
+        mx.clear_cache()
+
+
+def fit(session, options):
+    keys, available = select_rows(session, options)
+    if len(keys) < 32:
+        raise AnalysisError("UMAP 至少需要 32 个事件")
+    features = options["features"]
+    if len(set(features)) != len(features) or len(features) < 2:
+        raise AnalysisError("UMAP 至少需要两个不同通道")
+    neighbors = integer(options.get("neighbors",15), 2, min(200,len(keys)-1), "n_neighbors")
+    epochs = integer(options.get("epochs",200), 10, 2000, "UMAP epochs")
+    seed = options.get("seed", SEED)
+    minimum = options.get("minDist",.1)
+    spread = options.get("spread",1.)
+    rate = options.get("learningRate",1.)
+    negatives = integer(options.get("negativeSampleRate",5),1,50,"negative_sample_rate")
+    normalize = options.get("standardize", True)
+    if (any(type(p) not in (float,int) or not np.isfinite(p) for p in (minimum,spread,rate))
+            or not 0 <= minimum <= spread or spread <= 0 or rate <= 0 or type(normalize) is not bool):
+        raise AnalysisError("请检查最小距离、分布范围与学习率")
+    transform = options.get("transform","logicle")
+    values = gather(session, keys, features, transform=transform)
+    mean, std = values.mean(axis=0, dtype=np.float64), values.std(axis=0, dtype=np.float64)
+    if np.count_nonzero(std) < 2:
+        raise AnalysisError("UMAP 至少需要两个有变化的通道")
+    if normalize:
+        values -= mean
+        values /= np.where(std > 0, std, 1)
+    # Keep third-party diagnostics off the JSON line protocol.
+    with redirect_stdout(sys.stderr):
+        xy, seconds = embed(values, neighbors=neighbors, epochs=epochs, min_dist=minimum, seed=seed,
+                            spread=spread, learning_rate=rate, negative_sample_rate=negatives)
+    xy.tofile(session.directory / "umap.f32")
+    keys.tofile(session.directory / "keys.u32")
+    return dict(count=len(keys), available=available, seconds=seconds, seed=seed, neighbors=neighbors,
+                epochs=epochs, minDist=minimum, preprocessing=transform+"-signals-linear-other-"+("zscore" if normalize else "unscaled")+"-v1")
+
+
+def link(session, project, options):
+    keys = np.fromfile(session.directory / "keys.u32", dtype="<u4").reshape(-1, 2)
+    names = [project["x"], project["y"], options.get("color") or project["x"]]
+    data = gather(session, keys, names, project["focus"])
+    # Common limits across tubes. Switching the active tube never changes the view.
+    axes = []
+    for col in data[:, :3].T:
+        low, high = float(col.min()), float(col.max())
+        pad = (high-low)*.035 if high > low else 1.
+        col -= low-pad
+        col /= high-low+2*pad
+        axes.append([low-pad, high+pad])
+    data.tofile(session.directory / "linked.f32")
+    return dict(limits=axes[:2])

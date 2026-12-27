@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CytoRhytm · Apple 芯片加速的 Mac 流式分析工作台</title>
+  <meta name="description" content="在 Mac 上流畅圈门，逐管比较。永久免费，永久开源。本地分析，无需订阅。CytoRhytm 采用 GNU GPLv3，用 Apple 芯片加速多样本联合 UMAP。">
+  <link rel="icon" href="assets/mark.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="js/config.js"></script>
+  <script defer src="js/i18n.js"></script>
+  <script defer src="js/events.js"></script>
+  <script defer src="js/main.js"></script>
+</head>
+<body id="top">
+  <svg class="sprites" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="m5 19 14-14M6 5h13v13"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="git" viewBox="0 0 24 24"><path d="M9 22v-3c-4 1-4.2-2-5.7-2.6M15 22v-3.6c0-1.1-.4-1.8-1-2.2 3.4-.4 6.8-1.6 6.8-7a5.2 5.2 0 0 0-1.4-3.7c.1-.5.6-2-.2-3.5 0 0-1.3-.4-4.1 1.5a14 14 0 0 0-6.2 0C6.1 1.6 4.8 2 4.8 2c-.8 1.5-.3 3-.2 3.5a5.2 5.2 0 0 0-1.4 3.7c0 5.4 3.4 6.6 6.8 7-.6.4-1 1.3-1 2.2"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="assets/mark.svg" alt="" width="27" height="27">CytoRhytm</a>
+      <nav id="sections">
+        <a href="#mac" data-t="mac">Mac 工作台</a>
+        <a href="#silicon" data-t="silicon">Apple 芯片</a>
+        <a href="#local" data-t="local">本地分析</a>
+        <a href="#ecosystem" data-t="ecosystem">开源生态</a>
+      </nav>
+      <div class="controls">
+        <label class="language">
+          <svg class="icon"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+          <select id="lang" aria-label="Language">
+            <option value="zh-Hans">简体中文</option><option value="zh-Hant">繁體中文</option><option value="en">English</option><option value="es">Español</option>
+          </select>
+          <svg class="icon small"><use href="#chevron"/></svg>
+        </label>
+        <button id="theme" data-label="theme" aria-label="切换外观">
+          <svg class="icon moon"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="icon sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg>
+        </button>
+        <a class="pill" data-preview href="#ecosystem">GPLv3</a>
+        <a class="pill" data-repo hidden>GitHub <svg class="icon small"><use href="#external"/></svg></a>
+        <button id="menu" data-label="menu" aria-label="导航" aria-expanded="false" aria-controls="sections"><svg class="icon"><path d="M3 8h18M3 16h18"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div class="dial">
+        <div id="rotor"><canvas id="rim" aria-hidden="true"></canvas></div>
+        <div class="hub">
+          <h1 id="title">CytoRhytm</h1>
+          <p data-t="lead">在 Mac 上流畅圈门，逐管比较。</p>
+          <a class="local-link" href="#local" data-t="promise">永久免费，永久开源。</a>
+          <div class="actions">
+            <a class="pill" href="#silicon"><svg class="icon clouds"><circle cx="6" cy="7" r="3"/><circle cx="16" cy="5" r="2.5"/><circle cx="10" cy="16" r="4"/><circle cx="19" cy="13" r="2"/></svg><span data-t="try">体验 UMAP</span></a>
+            <a class="more" href="#mac"><span data-t="tour">看看功能</span><svg class="icon down"><use href="#arrow"/></svg></a>
+          </div>
+          <span class="platform">macOS <b>·</b> Apple Silicon</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="mac" class="scene">
+      <div class="wrap gallery">
+        <div class="caption">
+          <div class="topic" data-t="native">原生 macOS 工作台</div>
+          <h2 id="feature" aria-live="polite">逐管切换，保留圈门。</h2>
+          <p id="feature-body">拖入 FCS，并排比较样本。双击图开始圈门，用左右方向键切换样本，当前门和坐标轴保持不变。散点图和密度图由 Metal 加速绘制。</p>
+          <div class="pager">
+            <button class="circle" id="back" aria-label="上一张" data-label="back"><svg class="icon left"><use href="#arrow"/></svg></button>
+            <div id="dots"></div>
+            <button class="circle" id="next" aria-label="下一张" data-label="next"><svg class="icon"><use href="#arrow"/></svg></button>
+          </div>
+        </div>
+        <figure>
+          <button id="zoom" data-label="zoom" aria-label="放大截图"><img id="shot" src="assets/board.png" width="1400" height="875" alt="两管合成样本并排显示"><svg class="icon"><path d="M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6"/></svg></button>
+          <figcaption data-t="figure">Mac 应用截图，使用合成样本</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="silicon" class="scene">
+      <div class="wrap analysis">
+        <div class="topic" data-t="acceleration">Apple 芯片加速高维分析</div>
+        <h2 data-t="mapTitle">换一管样本，坐标不变。</h2>
+        <p data-t="mapBody">CytoRhytm 通过 MLX 和 Metal，在 Mac 的 GPU 上为多个样本联合拟合 UMAP。选中一个群体，回到原始通道查看同一批细胞。</p>
+        <div class="experiment">
+          <div class="toolbar">
+            <div id="tubes" class="segment" role="group" data-label="tube" aria-label="样本">
+              <button data-t="both" aria-pressed="true">全部样本</button><button aria-pressed="false">Tube A</button><button aria-pressed="false">Tube B</button>
+            </div>
+            <div id="clusters" role="group" data-label="group" aria-label="群体">
+              <button data-t="all" aria-pressed="true">全部</button>
+              <button aria-pressed="false"><i></i>C1</button><button aria-pressed="false"><i></i>C2</button>
+              <button aria-pressed="false"><i></i>C3</button><button aria-pressed="false"><i></i>C4</button>
+            </div>
+          </div>
+          <div class="plots">
+            <figure><figcaption>UMAP 1 × UMAP 2</figcaption><canvas id="umap" role="img" aria-label="UMAP"></canvas></figure>
+            <figure><figcaption>FSC-A × SSC-A</figcaption><canvas id="scatter" role="img" aria-label="FSC-A × SSC-A"></canvas></figure>
+          </div>
+          <div class="reading"><span data-t="demo">合成样本演示 · 点击散点或群体名称</span><output aria-live="polite" id="count"></output></div>
+        </div>
+        <details id="timings">
+          <summary><span data-t="benchmark">10 万个事件在 M1 Pro 上需要多久？</span><svg class="icon"><use href="#chevron"/></svg></summary>
+          <p data-t="timing">在 M1 Pro、16 GB 内存、macOS 27.0 上，两份公开 FCS 各抽取 5 万个事件，使用 8 个通道。两次 GPU 拟合用时分别为 8.41 秒和 6.33 秒。</p>
+          <p data-t="conditions"></p>
+          <a class="text-link" data-repo="/blob/main/docs/benchmarks.md" hidden><span data-t="methods">查看计算对比与复测方法</span><svg class="icon small"><use href="#external"/></svg></a>
+        </details>
+      </div>
+    </section>
+
+    <section id="local" aria-labelledby="local-title">
+      <div class="wrap local-layout">
+        <div class="caption">
+          <h2 id="local-title" data-t="localTitle">本地分析，无需订阅。</h2>
+          <p data-t="localBody">课题经费有期限，复核数据的需要却可能持续很多年。论文返修时，打开当初的项目和原始 FCS，就能在自己的 Mac 上重新圈门，核对图里的百分比。</p>
+        </div>
+        <div class="questions">
+          <details>
+            <summary><span data-t="freeQ">以后会有付费版吗？</span><svg class="icon"><use href="#chevron"/></svg></summary>
+            <p data-t="freeA">不会。官方版的所有功能对每个人永久免费，无需订阅。每次发布，我们都会按 GNU GPLv3 公开对应版本的源码。</p>
+          </details>
+          <details>
+            <summary><span data-t="offlineQ">哪些分析可以离线完成？</span><svg class="icon"><use href="#chevron"/></svg></summary>
+            <p data-t="offlineA">安装完成后，圈门、统计、聚类和联合 UMAP 都能在本机离线完成，无需订阅，也不用上传 FCS 文件。</p>
+          </details>
+          <details>
+            <summary><span data-t="nativeQ">为什么原生支持 Apple 芯片？</span><svg class="icon"><use href="#chevron"/></svg></summary>
+            <p data-t="nativeA">反复调整圈门、切换样本时，等待图形刷新很容易打断思路。我们用 Metal 绘图，让操作更流畅。界面和分析引擎都原生运行在 Apple 芯片上，无需 Rosetta 转译。</p>
+            <p data-t="compatibility">从 macOS 28 开始，Rosetta 将不再支持仅为 Intel 架构开发的科研软件。</p>
+            <a class="text-link" id="rosetta" href="https://support.apple.com/zh-cn/102527"><span data-t="appleSupport">查看 Apple 的兼容性说明</span><svg class="icon small"><use href="#external"/></svg></a>
+          </details>
+          <details>
+            <summary><span data-t="spectralQ">如何分析全光谱流式数据？</span><svg class="icon"><use href="#chevron"/></svg></summary>
+            <p data-t="spectralA">先完成光谱解混，再导入 FCS。40 个荧光通道两两作图就有 780 种组合。选择感兴趣的标记物，用 GPU 做联合 UMAP，再回到原始通道核对选中的细胞。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="lab" aria-labelledby="lab-title">
+      <div class="wrap lab-layout">
+        <div class="caption">
+          <div class="lab-brand"><svg viewBox="0 0 100 120" aria-hidden="true"><path fill="currentColor" d="M0 22C0-7 44-7 44 22V65L71 48C86 39 100 46 100 60V98C100 127 56 127 56 98V55L29 72C14 81 0 74 0 60Z"/></svg>LabRhytm</div>
+          <h2 id="lab-title" data-t="labTitle">上机前，先排好每一管。</h2>
+          <p data-t="labBody">在 LabRhytm 里搭配抗体和荧光染料，安排样本和 FMO 对照，按孔位计算配液量。上机后，把仪器导出的 FCS 放进 CytoRhytm，逐管比较。</p>
+          <a class="pill" data-lab href="https://labrhytm.com/"><span data-t="labAction">了解 LabRhytm</span><svg class="icon small"><use href="#external"/></svg></a>
+        </div>
+        <a class="lab-shot" data-lab href="https://labrhytm.com/"><img width="1600" height="900" src="assets/labrhytm-zh.png" alt="LabRhytm 中的 96 孔板、对照和染色矩阵" loading="lazy"></a>
+      </div>
+    </section>
+    <section id="ecosystem" class="scene">
+      <div class="wrap ecosystem">
+        <div class="caption">
+          <div class="topic" data-t="ecosystem">开源生态</div>
+          <h2 data-t="openTitle">源于开放科学，与尊重开放科学的人共享。</h2>
+          <p data-t="openBody">从读取 FCS 到联合 UMAP，我们会按 GNU GPLv3 公开每个版本的源码。欢迎复核分析结果，或和我们一起改进工作台。</p>
+          <a class="pill" data-preview href="https://opensource.org/license/gpl-3.0"><span data-t="readLicense">阅读 GPLv3</span><svg class="icon small"><use href="#external"/></svg></a>
+          <a class="pill" data-repo hidden><svg class="icon"><use href="#git"/></svg><span data-t="source">在 GitHub 查看源码</span></a>
+        </div>
+        <div class="libraries">
+          <div><p data-t="load">读取 FCS、补偿和标度变换</p><a href="https://github.com/whitews/FlowIO">FlowIO</a><a href="https://github.com/whitews/FlowUtils">FlowUtils</a></div>
+          <div><p data-t="compute">数值计算和聚类</p><a href="https://github.com/numpy/numpy">NumPy</a><a href="https://github.com/scipy/scipy">SciPy</a></div>
+          <div><p data-t="gpu">GPU 加速联合降维</p><a href="https://github.com/ml-explore/mlx">MLX</a><a href="https://github.com/hanxiao/mlx-vis">mlx-vis</a></div>
+        </div>
+      </div>
+    </section>
+    <section id="brand" class="wrap" aria-labelledby="brand-title">
+      <h3 id="brand-title" data-t="brandTitle">品牌使用规则</h3>
+      <p data-t="brandBody">论文、教程和评测可以引用 CytoRhytm，也可以展示界面截图。发布修改版时，请使用独立的名称和图标，注明发布者。可用“基于 CytoRhytm 开发”说明来源。</p>
+      <p data-t="brandTerms">GPLv3 允许第三方收费分发软件，但不授予商标权。未经许可，请勿将 CytoRhytm 的名称、标志或应用图标用作自己的品牌，也不得暗示官方发布或背书。</p>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>CytoRhytm <b>·</b> <span data-t="preview">研究预览版</span></span>
+    <a href="https://opensource.org/license/gpl-3.0">GPL-3.0-only</a>
+    <a href="#brand" data-t="brandTitle">品牌使用规则</a>
+    <a data-lab href="https://labrhytm.com/">LabRhytm <svg class="icon small"><use href="#external"/></svg></a>
+    <a href="#top" data-label="top" aria-label="回到顶部"><svg class="icon up"><use href="#arrow"/></svg></a>
+  </footer>
+  <dialog id="viewer"><button class="circle" data-label="close" aria-label="关闭"><svg class="icon"><path d="m5 5 14 14M5 19 19 5"/></svg></button><img alt=""></dialog>
+</body>
+</html>
