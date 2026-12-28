@@ -79,7 +79,7 @@ struct PlotBoard: View {
     @State private var hover: CGPoint?
     @State private var editing: (gate: Gate, index: Int)?
     @State private var hot: String?
-    private var visible: [Gate] { doc.activeGates.compactMap(doc.visibleGate) }
+    private var visible: [Gate] { doc.activeGates.compactMap(model.displayedGate) }
     var doc: Project { model.project }
     var a: Domain { frame.axes[0] }
     var b: Domain { frame.axes[1] }
@@ -224,6 +224,7 @@ struct PlotBoard: View {
         }
     }
     private func gateCaption(_ gate:Gate) -> String {
+        if model.moving(gate) { return gate.id }
         guard let stat = model.sample?.stats.first(where:{$0.id == gate.id}), let pct = stat.pct_parent else {return gate.id}
         return gate.id + "   " + percent(pct)
     }
@@ -305,8 +306,15 @@ struct PlotBoard: View {
                 }
                 Canvas { ctx,size in
                     let boxes = labelBoxes(size)
-                    for gate in visible where !(model.draft == nil && gate.id == editing?.gate.id) {
-                        draw(gate,&ctx,size,saved:true,active:gate.id == hot || gate.id == model.selectedOutline,box:boxes[gate.id])
+                    for var gate in visible where !(model.draft == nil && gate.id == editing?.gate.id) {
+                        if let edit = editing, let group = edit.gate.quadrantGroup,
+                           gate.quadrantGroup == group, let last = current {
+                            gate.cuts = adjusted(edit.gate,index:edit.index,end:last).cuts
+                            draw(gate,&ctx,size,saved:true)
+                            continue
+                        }
+                        let active = gate.id == hot || gate.id == model.selectedOutline || gate.id == model.pendingMove?.id
+                        draw(gate,&ctx,size,saved:true,active:active,box:boxes[gate.id])
                     }
                     if let edit = editing, let last = current {
                         draw(adjusted(edit.gate,index:edit.index,end:last),&ctx,size,saved:model.draft == nil,active:true)

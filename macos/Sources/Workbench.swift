@@ -85,13 +85,15 @@ struct Workbench: View {
                     Button(m.tr("Open Layout","打开排图")) { m.navigate(.layout) }
                 }
                 .padding(.trailing,10)
-            GateBar(m:m)
+            GateBar(m:m).disabled(m.busy != nil)
             }
         }.canvasPane()
     }
     private var footer: some View {
         HStack(spacing:10) {
-            if let activity = m.analysisActivity {
+            if m.gateNaming != nil {
+                EmptyView()
+            } else if let activity = m.analysisActivity {
                 AnalysisProgressRow(m:m,activity:activity)
             } else if let task = m.batch {
                 ProgressView(value:Double(task.next),total:Double(task.urls.count)).frame(width:92)
@@ -102,13 +104,7 @@ struct Workbench: View {
                 Text(busy)
                 Button(m.tr("Cancel","取消"),action:m.cancel).buttonStyle(.plain).foregroundStyle(Theme.green).keyboardShortcut(.cancelAction)
             } else {
-                if !m.note.isEmpty && (m.panel != .gating || m.note != m.scopeNote) {
-                    Text(m.note).lineLimit(1).truncationMode(.middle).help(m.note)
-                }
-                if let url = m.exportURL {
-                    Button(m.tr("Show in Finder","在访达中显示")) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                        .buttonStyle(.plain).foregroundColor(Theme.green)
-                }
+                BackgroundStatus(tasks:m.calculations,m:m)
             }
             if m.analysisActivity == nil { Spacer() }
             if m.analysisActivity == nil, let f = m.frame, let s = m.sample {
@@ -127,10 +123,12 @@ struct Workbench: View {
     }
     var body: some View {
         VStack(spacing:0) {
-            WorkbenchHeader(m:m,collapsed:$collapsed).disabled(m.busy != nil)
+            WorkbenchHeader(m:m,collapsed:$collapsed).disabled(!m.canNavigate)
             Group {
                 if m.panel == .board {
                     BoardView(m:m)
+                } else if m.panel != .gating, m.frame?.hasPendingSamples == true {
+                    PendingTubeSummary(tasks:m.calculations,m:m)
                 } else if let f = m.frame, m.panel == .layout {
                     FigureLayout(m:m,frame:f)
                 } else if let f = m.frame, m.panel == .compensation {
@@ -167,8 +165,8 @@ struct Workbench: View {
                         }.buttonStyle(.plain).foregroundStyle(Theme.muted).padding(.top,5)
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 }
-            }.disabled(m.busy != nil)
-            if m.frame != nil || m.busy != nil || m.batch != nil || !m.note.isEmpty {footer}
+            }.disabled(!m.canNavigate || (m.busy != nil && m.panel != .gating))
+            footer
         }.font(.system(size:13)).foregroundStyle(Theme.ink).background(.white)
             .tint(Theme.green).environment(\.sidebarHidden,collapsed)
             .overlay { if targeted { RoundedRectangle(cornerRadius:14).stroke(Theme.green,lineWidth:3).padding(5) } }
@@ -182,8 +180,12 @@ struct Workbench: View {
             .frame(minWidth:1040)
             .ignoresSafeArea(.container,edges:.top)
             .environment(\.locale,Locale(identifier:m.language.rawValue))
-            .sheet(item:$m.gateNaming) { request in
-                GateNamingSheet(m:m,request:request)
+            .overlay(alignment:.top) {
+                if let request = m.gateNaming {
+                    // Stay outside the changing plot viewport and the busy controls.
+                    GateNamingEditor(m:m,request:request)
+                        .id(request.id).padding(.top,48)
+                }
             }
             .sheet(isPresented:$m.cleaning) {
                 if let f = m.frame {CleaningDialog(m:m,frame:f)}
@@ -203,5 +205,21 @@ struct Workbench: View {
                 }
                 Button(m.tr("OK","好")) { m.failure = nil }
             } message:{ Text(m.message(m.failure ?? "")) }
+    }
+}
+
+// Cross-tube selectors must not interpret a pending population as absent.
+private struct PendingTubeSummary: View {
+    @ObservedObject var tasks: BackgroundCalculations
+    let m: Workspace
+    var body: some View {
+        VStack(spacing:12) {
+            if tasks.contains(.gates) {
+                ProgressView(m.tr("Updating tube counts","正在更新各管的门统计"))
+            } else {
+                Button(m.tr("Retry tube counts","重新计算各管统计"),action:m.refreshOtherTubes)
+            }
+            Button(m.tr("Continue gating","继续圈门")) { m.navigate(.gating) }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 }

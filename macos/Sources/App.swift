@@ -42,13 +42,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var opening: URL?
     #if CYTO_UPDATES
     // Keep the updater alive when switching languages rebuilds the menu.
-    private lazy var updates = SPUStandardUpdaterController(
-        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
-
-    @objc private func toggleAutomaticChecks(_ sender: NSMenuItem) {
-        updates.updater.automaticallyChecksForUpdates.toggle()
-    }
-
+    @MainActor private lazy var updates = makeManualUpdater()
     #endif
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named:.aqua)
@@ -103,7 +97,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if workspace.busy != nil { workspace.cancel() }
         return (closing || workspace.discardOK()) ? .terminateNow : .terminateCancel
     }
-    func applicationWillTerminate(_ notification: Notification) { workspace.trainingBridge.shutdown(); workspace.bridge.shutdown() }
+    func applicationWillTerminate(_ notification: Notification) { workspace.calculations.worker.shutdown(); workspace.trainingBridge.shutdown(); workspace.bridge.shutdown() }
 
     @objc private func showAbout() {
         let paragraph = NSMutableParagraphStyle()
@@ -128,7 +122,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ])
     }
 
-    func buildMenu() {
+    @MainActor func buildMenu() {
         let menu = NSMenu()
         func section(_ title: String) -> NSMenu {
             let item = NSMenuItem()
@@ -144,10 +138,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #if CYTO_UPDATES
         app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
                     action:#selector(SPUStandardUpdaterController.checkForUpdates(_:)),keyEquivalent:"").target = updates
-        let auto = app.addItem(withTitle:workspace.tr("Automatically Check for Updates","自动检查更新"),
-                               action:#selector(toggleAutomaticChecks(_:)),keyEquivalent:"")
-        auto.target = self
-        app.delegate = self
         #endif
         app.addItem(.separator())
         app.addItem(withTitle:workspace.tr("Hide CytoRhytm","隐藏 CytoRhytm"), action:#selector(NSApplication.hide(_:)), keyEquivalent:"h")
@@ -221,12 +211,3 @@ extension DesktopDelegate: NSMenuItemValidation {
         return true
     }
 }
-
-#if CYTO_UPDATES
-extension DesktopDelegate: NSMenuDelegate {
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        let action = #selector(toggleAutomaticChecks(_:))
-        menu.items.first { $0.action == action }?.state = updates.updater.automaticallyChecksForUpdates ? .on : .off
-    }
-}
-#endif

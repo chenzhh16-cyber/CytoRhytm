@@ -6,6 +6,7 @@ import numpy as np
 from .analysis import Prepared, fields, number, _transform
 from .fcs import AnalysisError
 from .cache import Masks
+from . import polygon
 
 
 def _point(point):
@@ -18,8 +19,14 @@ def _polygon(x, y, points):
     if not isinstance(points, list) or len(points) < 3:
         raise AnalysisError("多边形至少需要三个顶点")
     vertices = [_point(p) for p in points]
-    if np.linalg.matrix_rank(np.asarray(vertices) - vertices[0]) < 2:
+    coordinates = np.asarray(vertices)
+    if np.linalg.matrix_rank(coordinates - coordinates[0]) < 2:
         raise AnalysisError("多边形顶点不能全部共线")
+    accelerated = polygon.contains(x, y, coordinates)
+    if accelerated is not None:
+        return accelerated
+    # Keep the portable scan contiguous even with strided FCS columns.
+    x, y = np.ascontiguousarray(x), np.ascontiguousarray(y)
     inside = np.zeros(x.shape, dtype=bool)
     boundary = np.zeros_like(inside)
     for i, (x1, y1) in enumerate(vertices):

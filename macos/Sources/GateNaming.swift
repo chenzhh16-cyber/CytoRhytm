@@ -60,10 +60,15 @@ enum GateName {
 
 // The sheet edits only the newly appended leaf (or linked quadrant group).
 // Region 0 represents the complete set of four quadrants.
-struct GateNaming: Identifiable {
+final class GateNaming: ObservableObject, Identifiable {
     let id = UUID()
     let gate: Gate
-    let counts: [Int]
+    @Published var counts: [Int]
+    var pending: Bool { counts.isEmpty }
+    // An early Return closes the editor. Only this creation can consume the name.
+    var submission: (name: String, region: Int)?
+    var editedName: String?
+    var editedRegion: Int?
     let parentCount: Int
     let initialRegion: Int
     private let base: String
@@ -81,7 +86,8 @@ struct GateNaming: Identifiable {
     }
 
     func count(_ region: Int) -> Int {
-        region == 0 ? counts.reduce(0,+) : counts[region-1]
+        guard !pending else { return 0 }
+        return region == 0 ? counts.reduce(0,+) : counts[region-1]
     }
     func names(_ name: String, region: Int) -> [String] {
         guard quadrants && region == 0 else { return [name] }
@@ -144,9 +150,9 @@ struct RegionPicker: View {
     }
 }
 
-struct GateNamingSheet: View {
+struct GateNamingEditor: View {
     @ObservedObject var m: Workspace
-    let request: GateNaming
+    @ObservedObject var request: GateNaming
     @State private var region: Int
     @State private var name: String
     @FocusState private var focused: Bool
@@ -161,7 +167,7 @@ struct GateNamingSheet: View {
     private var group: Bool { request.quadrants && region == 0 }
     private var trimmed: String { name.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var issue: String? {
-        if request.count(region) == 0 { return m.tr("This quadrant is empty.","此象限内没有事件。") }
+        if !request.pending && request.count(region) == 0 { return m.tr("This quadrant is empty.","此象限内没有事件。") }
         let limit = group ? 45 : 48
         if trimmed.count > limit { return m.tr("Use up to \(limit) characters.","最多可输入 \(limit) 个字符。") }
         if trimmed.isEmpty && !group { return m.tr("Enter a gate name.","请输入门名。") }
@@ -182,8 +188,8 @@ struct GateNamingSheet: View {
         let share = percent(Double(count)*100 / Double(max(1,request.parentCount)))
         VStack(alignment:.leading,spacing:14) {
             HStack(spacing:8) {
-                Image(systemName:"checkmark.circle.fill").foregroundStyle(Theme.green)
-                Text(request.added.count == 4 ? m.tr("Four gates added","已创建四象限门") : m.tr("Gate added","已创建子门"))
+                Image(systemName:request.pending ? "pencil.circle.fill" : "checkmark.circle.fill").foregroundStyle(Theme.green)
+                Text(request.quadrants ? m.tr("Name quadrants","象限命名") : m.tr("Name gate","子门命名"))
                 Spacer()
                 Text(request.gate.kind == "membership" ? m.tr("Mapped events · This tube","有坐标的事件 · 仅本管") : m.scopeNote).supporting()
             }.font(.system(size:16,weight:.semibold))
@@ -197,7 +203,7 @@ struct GateNamingSheet: View {
                 HStack {
                     Text(group ? m.tr("Name prefix","名称前缀") : m.tr("Gate name","门名")).fontWeight(.medium)
                     Spacer()
-                    Text(m.tr("\(count.formatted()) events · \(share) of parent","\(count.formatted()) 个事件 · 占父门 \(share)"))
+                    Text(request.pending ? m.tr("Counting events…","正在统计事件…") : m.tr("\(count.formatted()) events · \(share) of parent","\(count.formatted()) 个事件 · 占父门 \(share)"))
                         .supporting().monospacedDigit()
                 }
                 TextField(group ? m.tr("Optional prefix","可选前缀") : request.suggested(region),text:$name)
@@ -208,20 +214,25 @@ struct GateNamingSheet: View {
                     HStack(spacing:0) {
                         ForEach(1...4,id:\.self) { i in
                             let pct = percent(Double(request.count(i))*100 / Double(max(1,request.parentCount)))
-                            Text("Q\(i)  \(pct)").frame(maxWidth:.infinity)
+                            Text(request.pending ? "Q\(i)  —" : "Q\(i)  \(pct)").frame(maxWidth:.infinity)
                         }
                     }.supporting().monospacedDigit()
                 }
             }
             HStack(spacing:8) {
                 Spacer()
-                Button(m.tr("Keep default","保留默认名称")) { m.gateNaming = nil }
+                Button(m.tr("Keep default","保留默认名称")) { m.keepGateName(request) }
                     .buttonStyle(ActionStyle(plain:true)).keyboardShortcut(.cancelAction)
                 Button(m.tr("Done","完成"),action:done).buttonStyle(ActionStyle(primary:true))
-                    .keyboardShortcut(.defaultAction).disabled(issue != nil || m.busy != nil)
+                    .keyboardShortcut(.defaultAction).disabled(issue != nil)
             }
         }.font(.system(size:13)).foregroundStyle(Theme.ink).padding(22).frame(width:396)
-            .background(.white).tint(Theme.green)
+            .background { RoundedRectangle(cornerRadius:14).fill(.white)
+                .shadow(color:.black.opacity(0.16),radius:15,y:5) }
+            .overlay(RoundedRectangle(cornerRadius:14).stroke(Theme.border))
+            .tint(Theme.green)
             .onAppear { focused = true }
+            .onChange(of:name) { _,_ in request.editedName = trimmed }
+            .onChange(of:region) { _,value in request.editedRegion = value }
     }
 }

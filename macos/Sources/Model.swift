@@ -847,6 +847,7 @@ struct Stat: Decodable, Identifiable, Equatable {
 struct Sample: Decodable {
     let file, sha, version: String
     var acquired:Int?
+    var pending:Bool?
     let stats: [Stat]
     var label: String { (file as NSString).deletingPathExtension }
 }
@@ -870,6 +871,7 @@ struct Frame: Decodable {
     let axes: [Domain]
     let count: Int
     var samples: [Sample]
+    var hasPendingSamples: Bool { samples.contains { $0.pending == true } }
     let channels: [Channel]
     let x, y: String
     let scales: [String:String]

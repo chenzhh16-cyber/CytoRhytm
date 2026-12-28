@@ -58,6 +58,59 @@ class IncrementalTests(unittest.TestCase):
         self.s.execute("render",self.doc)
         self.check_reference()
 
+    def test_interactive_gate_edit_defers_other_tubes_even_on_plane_reuse(self):
+        frame = self.s.execute("render",self.doc,point_tokens=[])
+        token = frame["pointToken"]
+        self.doc["gates"][1]["bounds"][0] += .06
+        with patch.object(self.s,"compute",wraps=self.s.compute) as compute:
+            result = self.s.execute("render",self.doc,point_tokens=[token],selected_only=True)
+            self.assertEqual([a.args[0] for a in compute.call_args_list],[1])
+            self.assertEqual(result["pointToken"],token)
+            self.assertTrue(result["samples"][0]["pending"])
+            self.assertEqual(result["samples"][0]["stats"],frame["samples"][0]["stats"][:1])
+            self.assertNotIn("pending",result["samples"][1])
+            self.assertNotEqual(result["samples"][1]["stats"],frame["samples"][1]["stats"])
+            self.s.execute("preview",self.doc,dict(parent="All",kind="rangeX",x="FSC-A",
+                           y="SSC-A",bounds=[10000,40000]),selected_only=True)
+            self.assertTrue(all(a.args[0] == 1 for a in compute.call_args_list))
+            self.doc["gates"][1]["bounds"][0] += .06
+            self.doc["selected"] = 0
+            compute.reset_mock()
+            switched = self.s.execute("render",self.doc,selected_only=True)
+            self.assertEqual([a.args[0] for a in compute.call_args_list],[0])
+            self.assertNotIn("pending",switched["samples"][0])
+            self.assertTrue(switched["samples"][1]["pending"])
+            compute.reset_mock()
+            merged = self.s.execute("summaries",self.doc,selected_only=True)
+            self.assertEqual([a.args[0] for a in compute.call_args_list],[1])
+        self.assertEqual(merged["samples"],Session(self.folder).execute("render",self.doc)["samples"])
+        self.check_reference()
+
+    def test_projection_priority_uses_actual_linked_tubes(self):
+        self.doc["gates"][1]["bounds"][0] += .06
+        self.doc["focus"] = "child"
+        link = dict(protocol=2,command="link",project=self.doc)
+        with patch.object(self.s,"compute",wraps=self.s.compute) as compute:
+            np.array([[1,10],[1,21]],dtype="<u4").tofile(self.folder/"keys.u32")
+            self.s.dispatch(link)
+            self.assertEqual([a.args[0] for a in compute.call_args_list],[1])
+            np.array([[0,10],[1,21]],dtype="<u4").tofile(self.folder/"keys.u32")
+            self.s.dispatch(link)
+            self.assertEqual([a.args[0] for a in compute.call_args_list],[1,0])
+        self.check_reference()
+
+    def test_priority_requires_unchanged_roots_and_full_requests_validate_all(self):
+        self.doc["exclusions"] = {self.doc["fingerprints"][0]:dict(channel="Time",intervals=[[0,.5]])}
+        result = self.s.execute("render",self.doc,selected_only=True)
+        self.assertEqual(result["samples"],Session(self.folder).execute("render",self.doc)["samples"])
+        broken = copy.deepcopy(self.doc["gates"])
+        broken[2]["bounds"][0] = 1.
+        self.doc["tubeGates"] = {self.doc["fingerprints"][0]:dict(gates=broken)}
+        self.assertTrue(self.s.execute("render",self.doc,selected_only=True)["samples"][0]["pending"])
+        for command in ("summaries","render"):
+            with self.assertRaises(AnalysisError):
+                self.s.execute(command,self.doc)
+
     def test_priority_and_failed_batch(self):
         saved = self.s.masks
         broken = copy.deepcopy(self.doc["gates"])

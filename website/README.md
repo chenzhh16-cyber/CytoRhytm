@@ -18,7 +18,7 @@
 
 ## 官网直发版
 
-普通 `bash macos/build.sh` 保留离线开发流程。直发版单独构建，使用 [Sparkle 2](https://sparkle-project.org/documentation/)。首次需要下载框架，构建脚本会核对固定版本和 SHA-256。更新检查由用户授权，也可在 CytoRhytm 菜单随时手动检查或关闭。定时检查间隔为 24 小时，安装由用户确认。应用不向更新服务发送实验数据。
+普通 `bash macos/build.sh` 保留离线开发流程。直发版单独构建，使用 [Sparkle 2](https://sparkle-project.org/documentation/)。首次需要下载框架，构建脚本会核对固定版本和 SHA-256。官网和 GitHub 更新均由用户在 CytoRhytm 菜单手动检查。启动时会关闭旧版保留的自动检查设置。官网更新安装前由用户确认。应用不向更新服务发送实验数据。
 
 在已有本地分析进程归档 `.cytorhytm/worker.tar` 的情况下，执行 `bash macos/Tests/Updates.sh`。测试在临时目录内使用一次性密钥，生成并验签更新清单和 ZIP。随后用 Sparkle 客户端通过回环地址检测新版本和相同版本，不下载安装。
 

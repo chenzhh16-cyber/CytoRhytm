@@ -136,9 +136,9 @@ struct WorkbenchHeader: View {
         HStack(spacing:0) {
             brand
             HStack(spacing:6) {
-                projectMenu.frame(minWidth:100,maxWidth:.infinity,alignment:.leading)
+                projectMenu.disabled(m.busy != nil).frame(minWidth:100,maxWidth:.infinity,alignment:.leading)
                 navigation.layoutPriority(2)
-                actions.frame(minWidth:155,maxWidth:.infinity,alignment:.trailing)
+                actions.disabled(m.busy != nil).frame(minWidth:155,maxWidth:.infinity,alignment:.trailing)
             }.padding(.horizontal,20).frame(height:Theme.header)
             .overlay(alignment:.bottom){ Rectangle().fill(Theme.border).frame(height:1) }
         }.background(.white)

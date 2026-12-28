@@ -180,6 +180,10 @@ def color_scale(session, name, low, high, pad):
 
 def link(session, project, options):
     keys = np.fromfile(session.directory / "keys.u32", dtype="<u4").reshape(-1, 2)
+    # A gate projection links only the current tube. A joint map can
+    # reference other masks and must resolve all deferred edits first.
+    single = np.all(keys[:, 0] == project["selected"])
+    session.evaluate(project, deferred=set() if single else None)
     names = [project["x"], project["y"], options.get("color") or project["x"]]
     data = gather(session, keys, names, project["focus"])
     # Common limits across tubes. Switching the active tube never changes the view.

@@ -100,8 +100,8 @@ extension Workspace {
     func writeExcel(_ tables:[StatTable], separate: Bool, url: URL) {
         guard let frame, !tables.isEmpty, tables.allSatisfy({$0.result != nil}) else {return}
         let doc = project
-        job(tr("Exporting Excel","导出 Excel")) { token in
-            try self.bridge.excel(doc,sheets:tables.map(\.name),separate:separate,to:url,token) { i in
+        calculate(.export(UUID()),tr("Exporting Excel","导出 Excel")) { worker,token in
+            try worker.excel(doc,sheets:tables.map(\.name),separate:separate,to:url,token) { i in
                 var selected = doc
                 selected.selectedTable = tables[i].id
                 return try DataExport(doc:selected,frame:frame,linked:nil).csv(.statistics)

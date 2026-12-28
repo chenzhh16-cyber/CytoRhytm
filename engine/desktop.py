@@ -267,7 +267,7 @@ class Session:
     def loaded_samples(self):
         return dict(zip(self.key, self.panel.samples)) if self.key else {}
 
-    def evaluate(self, project, *, loaded=None, progress=None):
+    def evaluate(self, project, *, loaded=None, progress=None, deferred=None, worker_limit=4):
         if project.get("schema") not in (2, 3):
             raise AnalysisError("不支持此项目版本")
         paths = [Path(p) for p in project["paths"]]
@@ -325,6 +325,16 @@ class Session:
         shared = _config_key(plan["gates"])
         keys = tuple((shared if rule is plan["gates"] else _config_key(rule), _config_key(filters[i]))
                      for i, rule in enumerate(rules))
+        # A warm interactive render needs only the selected tube. Keep each
+        # deferred mask paired with its actual rules and cache key, so switching
+        # tubes or requesting a full report will still evaluate every change.
+        # A different panel, compensation or root filter requires a full pass.
+        if (deferred is not None and len(self.masks) == len(samples)
+                and all(old[1] == new[1] for old, new in zip(self.rule_keys, keys))):
+            deferred.update(i for i in range(len(samples)) if i != selected and self.rule_keys[i] != keys[i])
+            if deferred:
+                rules = tuple(self.rules[i] if i in deferred else rule for i, rule in enumerate(rules))
+                keys = tuple(self.rule_keys[i] if i in deferred else key for i, key in enumerate(keys))
         order = [selected] + [i for i in range(len(samples)) if i != selected]
         pending = [i for i in order if i >= len(self.masks) or self.rule_keys[i] != keys[i]]
         results = list(self.masks) + [None] * (len(samples)-len(self.masks))
@@ -337,7 +347,7 @@ class Session:
         # updated panel or change source row order if a worker fails.
         if pending:
             largest = max(len(samples[i].raw) for i in pending)
-            workers = min(len(pending), 4, max(1,(os.cpu_count() or 2)//2),
+            workers = min(len(pending), worker_limit, max(1,(os.cpu_count() or 2)//2),
                           max(1, ram() // max(1, largest * 1024)))
             if workers > 1 and largest >= 20000:
                 with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tube") as pool:
@@ -397,8 +407,18 @@ class Session:
         points.tofile(self.directory / "matrix.f32")
         return dict(axes=axes,count=len(indices),total=total)
 
-    def execute(self, command, project, draft=None, *, point_tokens=None):
-        plan = self.evaluate(project)
+    def execute(self, command, project, draft=None, *, point_tokens=None, selected_only=False):
+        deferred = set() if selected_only and command in ("render", "preview") else None
+        plan = self.evaluate(project, deferred=deferred, worker_limit=1 if command == "summaries" else 4)
+
+        def summaries():
+            rows = [self.summary(i) for i in range(len(self.prepared))]
+            for i in deferred or ():
+                rows[i].update(stats=rows[i]["stats"][:1], pending=True)
+            return rows
+
+        if command == "summaries":
+            return dict(samples=summaries())
         selected = project["selected"]
         focused = project["focus"]
         if command == "append":
@@ -438,7 +458,7 @@ class Session:
             prior = self.views[view]
             if prior["pointToken"] in point_tokens:
                 self.views.move_to_end(view)
-                return dict(prior, samples=[self.summary(i) for i in range(len(self.prepared))])
+                return dict(prior, samples=summaries())
         mask = self.masks[selected][focused]
         axes = []
         columns = []
@@ -471,7 +491,7 @@ class Session:
         points.tofile(self.directory / "points.f32")
         result = dict(axes=axes, histogram=histogram, count=int(mask.sum()), pointCount=len(points),
                     x=project["x"], y=project["y"], scales=project["scales"],
-                    samples=[self.summary(i) for i in range(len(self.prepared))],
+                    samples=summaries(),
                     channels=[dict(name=c.detector, marker=c.marker, role=c.role,
                                    unit=("s" if self.panel.samples[selected].timestep or self.prepared[selected].time_axis else c.unit or "ticks") if c.role == "time" else c.unit)
                               for c in self.panel.samples[0].channels])
@@ -516,11 +536,12 @@ class Session:
             if progress and message["command"] == "umap":
                 progress("prepare")
             from . import reduction
-            self.evaluate(project)
             if message["command"] == "umap":
+                self.evaluate(project)
                 return reduction.fit(self, message["options"], progress=progress)
             return reduction.link(self, project, message)
-        return self.execute(message["command"], project, message.get("draft"), point_tokens=message.get("pointTokens"))
+        return self.execute(message["command"], project, message.get("draft"),
+                            point_tokens=message.get("pointTokens"), selected_only=message.get("selectedOnly") is True)
 
 
 def progress_reporter(serial):

@@ -20,9 +20,9 @@ extension DesktopDelegate {
         for _ in 0..<1800 {
             try await Task.sleep(nanoseconds:100_000_000)
             if let message = workspace.failure { throw Failure(message) }
-            if workspace.busy == nil && !workspace.training {
+            if workspace.busy == nil && !workspace.training && !workspace.calculations.active {
                 try await Task.sleep(nanoseconds:180_000_000)
-                if workspace.busy == nil && !workspace.training { return }
+                if workspace.busy == nil && !workspace.training && !workspace.calculations.active { return }
             }
         }
         throw Failure("Timed out")
@@ -40,9 +40,10 @@ extension DesktopDelegate {
         let m = workspace
         guard let request = m.gateNaming, m.draft == nil,
               m.project.activeGates.suffix(request.added.count).elementsEqual(request.added),
-              let sheet = window.attachedSheet, let field = sheet.firstResponder as? NSTextView else {
-            throw Failure("Gate must be saved and name focused before confirmation")
+              window.attachedSheet == nil, let field = window.firstResponder as? NSTextView else {
+            throw Failure("Gate must be saved and inline name focused before confirmation")
         }
+        let sheet: NSWindow = window
         let initial = request.suggested(request.initialRegion)
         let before = m.history.count
         guard field.string == initial else {throw Failure("Incorrect gate suggestion: \(field.string) / \(initial)")}
@@ -108,7 +109,9 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if ProcessInfo.processInfo.environment["CYTO_CONCURRENCY"] != nil {
+                if ProcessInfo.processInfo.environment["CYTO_TUBE_PRIORITY"] != nil {
+                    try await verifyTubePriority()
+                } else if ProcessInfo.processInfo.environment["CYTO_CONCURRENCY"] != nil {
                     try await verifyConcurrency()
                 } else if ProcessInfo.processInfo.environment["CYTO_PROGRESS"] != nil {
                     try await verifyAnalysisProgress(dir)
@@ -136,14 +139,60 @@ extension DesktopDelegate {
                     try await verifyWindow(dir)
                 }
                 print("Window smoke done")
-                workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
+                workspace.calculations.worker.shutdown(); workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
                 exit(0)
             } catch {
                 print("Window test failed", error.localizedDescription)
-                workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
+                workspace.calculations.worker.shutdown(); workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
                 exit(3)
             }
         }
+    }
+    private func verifyTubePriority() async throws {
+        let m = workspace
+        try await waitUntilReady()
+        guard m.frame?.samples.count == 2, m.project.selected == 0 else {throw Failure("Expected two tubes")}
+        func foreground() async throws {
+            for _ in 0..<500 where m.busy != nil { try await Task.sleep(nanoseconds:10_000_000) }
+            if let message = m.failure {throw Failure(message)}
+            guard m.busy == nil, m.gateNaming == nil, m.calculations.contains(.gates),
+                  m.sample?.pending != true else {throw Failure("Foreground waited for other tubes")}
+        }
+        let hold = DispatchSemaphore(value:0)
+        m.calculations.worker.queue.async { _ = hold.wait(timeout:.now()+20) }
+        defer {hold.signal()}
+        for (name,lo,hi) in [("First",10000.0,75000.0),("Second",20000.0,49000.0)] {
+            let vertices = [[lo,5000.0],[hi,5000.0],[hi,85000.0],[lo,85000.0]]
+            m.completeGate(Gate(id:"Preview",parent:m.project.focus,kind:"polygon",x:m.project.x,y:m.project.y,
+                                vertices:vertices))
+            guard let request = m.gateNaming,request.pending else {throw Failure("Immediate naming")}
+            m.finishNaming(request,name:name,region:0)
+            try await foreground()
+            guard m.project.focus == name, let frame = m.frame, frame.count > 0,
+                  frame.samples[0].stats.last?.id == name,frame.samples[0].stats.last?.count == frame.count,
+                  frame.samples[1].pending == true,frame.samples[1].stats.map(\.id) == ["All"]
+            else {throw Failure("Stale counts or unavailable child")}
+            print("Foreground polygon",name,frame.count,"while background held")
+        }
+        m.choose(sample:1)
+        try await foreground()
+        guard m.project.selected == 1, m.project.focus == "Second", m.sample?.stats.last?.id == "Second"
+        else {throw Failure("Pending tube was not prioritized")}
+        m.choose(focus:"First")
+        try await foreground()
+        var moved = m.project.activeGates.last!
+        moved.vertices = moved.vertices?.map { [$0[0]+5000,$0[1]] }
+        m.moveGate(moved)
+        try await foreground()
+        guard m.frame?.samples[0].pending == true, m.project.activeGates.last == moved else {throw Failure("Edit")}
+        let viewport = m.viewport, current = m.project, points = m.frame?.pointToken
+        hold.signal()
+        try await waitUntilReady()
+        let expected = try m.bridge.queue.sync { try m.bridge.render(current,m.bridge.ticket()) }
+        guard m.viewport == viewport, m.project == current, m.frame?.pointToken == points,
+              m.frame?.hasPendingSamples == false, m.frame?.samples.map(\.stats) == expected.samples.map(\.stats)
+        else {throw Failure("Background merge differs from full evaluation")}
+        print("Tube switch, edit and latest counts matched full evaluation without changing viewport")
     }
     private func verifyConcurrency() async throws {
         let m = workspace
@@ -189,6 +238,60 @@ extension DesktopDelegate {
         guard let run = m.project.cluster, run.current(m.project), m.population?.id == run.id,
               m.project.gates != initial.gates else {throw Failure("Restart failed")}
         print("Background gate edit, plane reuse, stale rejection, navigation during UMAP, cancellation and restart OK")
+        m.navigate(.gating)
+        let stats = AnalysisOptions(kind:.statistics,indices:[0,1],features:[],parent:gate.id,
+                                    populations:[gate.id],methods:["count","pctTotal"])
+        m.analyze(stats)
+        try await waitUntilReady()
+        guard let first = m.project.currentTable, first.result != nil else {throw Failure("Initial table")}
+        let hold = DispatchSemaphore(value:0)
+        m.calculations.worker.queue.async { _ = hold.wait(timeout:.now()+8) }
+        defer {hold.signal()}
+        m.analyze(stats)
+        m.navigate(.board)
+        guard m.calculations.active, m.busy == nil, m.panel == .board else {throw Failure("Blocked navigation")}
+        m.navigate(.gating)
+        gate.bounds![0] += 3000
+        m.moveGate(gate)
+        m.choose(sample:0)
+        m.setAxis(true,"Green-A")
+        m.setAxis(true,"Blue-A")
+        m.setAxis(false,"Red-A")
+        for _ in 0..<400 where m.busy != nil {try await Task.sleep(nanoseconds:10_000_000)}
+        guard m.calculations.active, m.busy == nil, m.project.selected == 0,
+              m.project.x == "Blue-A", m.project.y == "Red-A", m.project.activeGates.first == gate,
+              m.project.currentTable?.result == nil else {throw Failure("Edit behind background report")}
+        m.newTable(stats)
+        let second = m.project.currentTable?.id
+        hold.signal()
+        try await waitUntilReady()
+        guard m.project.currentTable?.id == second, m.project.currentTable?.result == nil,
+              let refreshed = m.project.tables?.first(where:{$0.id == first.id})?.result,
+              refreshed != first.result, refreshed.rows.first?.count == m.sample?.stats.last?.count,
+              m.project.selected == 0, m.project.x == "Blue-A", m.project.y == "Red-A" else {
+            throw Failure("Late report overwrote current table or sample")
+        }
+        print("Independent reports, gate edit, queued sample and axes, correct table merge OK")
+        let pause = DispatchSemaphore(value:0)
+        m.bridge.queue.async { _ = pause.wait(timeout:.now()+6) }
+        defer { pause.signal() }
+        guard let current = m.frame else {throw Failure("Missing frame")}
+        m.completeGate(Gate(id:"Preview",parent:m.project.focus,kind:"rangeX",x:current.x,y:current.y,
+                            bounds:[current.axes[0].low,current.axes[0].high]))
+        guard let request = m.gateNaming else {throw Failure("Missing live editor")}
+        let field = try await waitForGateField(request)
+        field.insertText("Continue",replacementRange:field.selectedRange())
+        try await Task.sleep(nanoseconds:50_000_000)
+        m.choose(sample:1)
+        m.setAxis(false,"Green-A")
+        guard m.gateNaming == nil, request.pending else {throw Failure("Navigation blocked while counting")}
+        pause.signal()
+        try await waitUntilReady()
+        guard m.project.selected == 1, m.project.y == "Green-A",
+              m.project.activeGates.last?.id == "Continue", m.gateNaming == nil else {
+            throw Failure("Navigation or pending gate name lost")
+        }
+        print("Navigation accepted while counting, edited name preserved OK")
     }
     private func verifyAnalysisProgress(_ dir: URL) async throws {
         let m = workspace
@@ -1506,6 +1609,48 @@ extension DesktopDelegate {
         let request = GateNaming(gate,counts:[1],region:0,frame:frame,project:source,language:.english)
         guard request.suggested(0) == "Cells-2" else {throw Failure("Numbered gate name")}
     }
+    private func waitForGateField(_ request: GateNaming) async throws -> NSTextView {
+        let expected = request.suggested(request.initialRegion)
+        for _ in 0..<400 {
+            if let field = window.firstResponder as? NSTextView, field.string == expected,
+               field.selectedRange() == NSRange(location:0,length:(expected as NSString).length) {
+                return field
+            }
+            try await Task.sleep(nanoseconds:2_000_000)
+        }
+        throw Failure("Gate input not focused or selected")
+    }
+    private func sendGateReturn() throws {
+        guard let key = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+            context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)
+            else {throw Failure("Return event")}
+        if !window.performKeyEquivalent(with:key) { window.sendEvent(key) }
+    }
+    private func verifyEarlyGateName(_ frame: Frame) async throws {
+        let m = workspace, before = workspace.project, history = workspace.history.count
+        let held = DispatchSemaphore(value:0)
+        m.bridge.queue.async { _ = held.wait(timeout:.now()+5) }
+        m.completeGate(Gate(id:"Preview",parent:before.focus,kind:"rangeX",x:frame.x,y:frame.y,
+                            bounds:[frame.axes[0].low,frame.axes[0].high]))
+        guard let request = m.gateNaming else {throw Failure("Early naming")}
+        let field = try await waitForGateField(request)
+        field.insertText("Early",replacementRange:field.selectedRange())
+        try await Task.sleep(nanoseconds:40_000_000)
+        try sendGateReturn()
+        try await Task.sleep(nanoseconds:40_000_000)
+        guard request.pending, m.gateNaming == nil, m.project == before,
+              m.history.count == history else {throw Failure("Return blocked or premature commit")}
+        held.signal()
+        try await waitUntilReady()
+        guard m.project.focus == "Early", m.gateNaming == nil, m.history.count == history+1,
+              request.count(0) == m.frame?.count else {throw Failure("Early name lost")}
+        m.undo(); try await waitUntilReady()
+        guard m.project.activeGates == before.activeGates, m.project.focus == before.focus else {
+            throw Failure("Early naming undo")
+        }
+        print("Early Return before counts, background commit and single undo OK")
+    }
     private func verifyWindow(_ dir: URL) async throws {
         let m = workspace
         let w = min(1280, window.contentView!.bounds.width)
@@ -1591,7 +1736,7 @@ extension DesktopDelegate {
         guard poly > 0, poly <= n, m.project.gates.count == 2, m.project.focus != "Ignored" else { throw Failure("Polygon or Esc") }
         m.showParent(); try await waitUntilReady()
         try capture("polygon",in:dir)
-        try await drag(corner.x,far.y,to:corner.x+33,far.y-30)
+        try await drag(corner.x,far.y,to:corner.x+33,far.y-30,checkMove:true)
         guard m.gateNaming == nil, m.sample?.stats.last?.count != poly, m.project.gates.count == 2 else { throw Failure("Vertex drag") }
         m.undo(); try await waitUntilReady()
         m.undo(); try await waitUntilReady()
@@ -1650,6 +1795,38 @@ extension DesktopDelegate {
         try await waitUntilReady()
         guard try await nameGate(captureIn:dir) == n else { throw Failure("Freehand outline and rectangle disagree") }
         m.undo(); try await waitUntilReady()
+        // Use a long freehand path. Measure before the settling delays in waitUntilReady.
+        for i in 0..<150 {
+            let angle = Double(i) * 2 * Double.pi / 150
+            mouse(i == 0 ? .leftMouseDown : .leftMouseDragged,
+                  rootPlot.midX + rootPlot.width * 0.40 * cos(angle),
+                  rootPlot.midY + rootPlot.height * 0.40 * sin(angle),overlap:true)
+        }
+        let held = DispatchSemaphore(value:0)
+        m.bridge.queue.async { _ = held.wait(timeout:.now()+5) }
+        let released = ProcessInfo.processInfo.systemUptime
+        mouse(.leftMouseUp,rootPlot.midX + rootPlot.width * 0.40,rootPlot.midY)
+        guard let lasso = m.gateNaming, lasso.pending, lasso.gate.kind == "lasso",
+              (lasso.gate.vertices?.count ?? 0) >= 140 else {throw Failure("Immediate lasso editor")}
+        let field = try await waitForGateField(lasso)
+        print("Long lasso vertices",lasso.gate.vertices!.count,"release to focused input ms",
+              (ProcessInfo.processInfo.systemUptime - released)*1000)
+        field.insertText("单细胞 A",replacementRange:field.selectedRange())
+        try await Task.sleep(nanoseconds:50_000_000)
+        guard lasso.pending else { throw Failure("Expected delayed counts") }
+        try capture("gate-pending",in:dir)
+        held.signal()
+        try await waitUntilReady()
+        guard m.gateNaming === lasso, !lasso.pending, lasso.count(0) == m.frame?.count,
+              window.firstResponder === field, field.string == "单细胞 A" else {
+            throw Failure("Late counts disturbed the active editor")
+        }
+        try capture("gate-ready",in:dir)
+        try sendGateReturn()
+        try await waitUntilReady()
+        guard m.project.focus == "单细胞 A" else {throw Failure("Name after count")}
+        m.undo(); try await waitUntilReady()
+        try await verifyEarlyGateName(initial)
         try await press("x",7)
         try await drag(x,y,to:x+dx,y,overlap:true)
         let horizontal = try await nameGate()
@@ -1736,7 +1913,7 @@ extension DesktopDelegate {
         mouse(.mouseMoved,cx,cy)
         try await waitUntilReady()
         try capture("hover",in:dir)
-        try await drag(cx,cy,to:cx+45,cy)
+        try await drag(cx,cy,to:cx+45,cy,checkMove:true)
         print("Saved drag ms",m.lastJobMS,stats.map{$0.count},m.sample!.stats.map{$0.count})
         guard m.project.gates.first != original.first, m.project.gates.last == original.last,
               m.sample?.stats.last?.count != stats.last?.count else { throw Failure("Move saved gate and update descendants") }
@@ -1799,12 +1976,24 @@ extension DesktopDelegate {
         print("Both plot axis labels, search and Return OK")
         print("Saved drag, undo, double click, histogram, log and resize OK")
     }
-    private func drag(_ x: CGFloat, _ y: CGFloat, to u: CGFloat, _ v: CGFloat, overlap: Bool = false) async throws {
+    private func drag(_ x: CGFloat, _ y: CGFloat, to u: CGFloat, _ v: CGFloat, overlap: Bool = false, checkMove: Bool = false) async throws {
         mouse(.leftMouseDown,x,y,overlap:overlap)
         try await Task.sleep(nanoseconds:50_000_000)
         mouse(.leftMouseDragged,u,v)
         try await Task.sleep(nanoseconds:50_000_000)
         mouse(.leftMouseUp,u,v)
+        let pending = workspace.pendingMove
+        if checkMove {
+            guard let pending, let original = workspace.project.activeGates.first(where:{$0.id == pending.id}),
+                  original != pending, workspace.displayedGate(original) == pending else {
+                throw Failure("Released gate snapped back before computation")
+            }
+        }
         try await waitUntilReady()
+        if let pending {
+            guard workspace.pendingMove == nil, workspace.project.activeGates.contains(pending) else {
+                throw Failure("Released gate and committed geometry differ")
+            }
+        }
     }
 }

@@ -36,7 +36,7 @@ build/generate_appcast --ed-key-file test.key --download-url-prefix http://127.0
 build/sign_update --verify --ed-key-file test.key archives/appcast.xml
 swiftc -swift-version 5 -parse-as-library -module-cache-path "$stage/.cytorhytm/swiftmodule" \
     -F "$app/Contents/Frameworks" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-    UpdateProbe.swift -o "$app/Contents/MacOS/CytoRhytm"
+    -D CYTO_UPDATES macos/Sources/ManualUpdates.swift UpdateProbe.swift -o "$app/Contents/MacOS/CytoRhytm"
 python3 - <<'PY'
 import os, plistlib, subprocess, threading, xml.etree.ElementTree as et
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -46,6 +46,7 @@ assert info['SUPublicEDKey'] == os.environ['CYTO_TEST_PUBLIC_KEY']
 assert info['SUFeedURL'] == 'http://127.0.0.1:18764/appcast.xml'
 assert info['SURequireSignedFeed'] and info['SUVerifyUpdateBeforeExtraction'] and info['SURequireFeedBundleIdentifier']
 assert not info['SUAllowsAutomaticUpdates'] and not info['SUEnableAutomaticChecks']
+assert 'SUScheduledCheckInterval' not in info
 feed = Path('archives/appcast.xml').read_text()
 channel = et.fromstring(feed).find('channel')
 assert channel.findtext('{*}bundleIdentifier') == info['CFBundleIdentifier']
@@ -55,8 +56,10 @@ assert item.attrib['url'] == 'http://127.0.0.1:18764/UpdateTest.zip'
 signature = next(v for k, v in item.attrib.items() if k.endswith('}edSignature'))
 subprocess.run(['build/sign_update', '--verify', '--ed-key-file', 'test.key', 'archives/UpdateTest.zip', signature], check=True)
 
+requests = []
 class Feed(BaseHTTPRequestHandler):
     def do_GET(self):
+        requests.append(self.path)
         if self.path != '/appcast.xml':
             return self.send_error(404)
         self.send_response(200)
@@ -74,7 +77,10 @@ with HTTPServer(('127.0.0.1', 0), Feed) as server:
         info['CFBundleVersion'] = build
         (client / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
         subprocess.run(['codesign', '-fs', '-', client], check=True)
-        subprocess.run([client / 'Contents/MacOS/CytoRhytm', expected], check=True, timeout=16)
+        requests.clear()
+        options = ['--previously-enabled'] if build != latest else []
+        subprocess.run([client / 'Contents/MacOS/CytoRhytm', expected, *options], check=True, timeout=16)
+        assert requests == ['/appcast.xml'], requests
     server.shutdown()
 print('Sparkle test build, bundle, feed and archive checks passed.')
 PY

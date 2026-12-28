@@ -17,6 +17,7 @@ private struct Request: Encodable {
     var wspProgress: Bool?
     var analysisProgress: Bool?
     var pointTokens: [String]?
+    var selectedOnly: Bool?
 }
 struct WSPProgress: Decodable {
     enum Stage: String, Decodable { case read, prepare, gates }
@@ -109,6 +110,7 @@ final class Bridge {
     private func send(_ command: String, _ doc: Project, _ token: Int, _ draft: Gate? = nil,
                       options: FitOptions? = nil, color: String? = nil, analysis: AnalysisOptions? = nil, adjustment: Adjustment? = nil,
                       sheets: [String]? = nil, separate: Bool? = nil, workspacePath:String? = nil, sampleFolder:String? = nil,
+                      selectedOnly: Bool = false,
                       progress: ((AnalysisProgress) -> Void)? = nil) throws -> Data {
         try connect(token)
         serial += 1
@@ -131,7 +133,8 @@ final class Bridge {
                                                        prototype:prototype,
                                                        wspProgress:command == "wsp" && progress != nil ? true : nil,
                                                        analysisProgress:command != "wsp" && progress != nil ? true : nil,
-                                                       pointTokens:command == "render" ? planes.map { $0.token } : nil))
+                                                       pointTokens:command == "render" ? planes.map { $0.token } : nil,
+                                                       selectedOnly:selectedOnly ? true : nil))
         payload.append(10)
         try input!.write(contentsOf: payload)
         var data = Data()
@@ -192,8 +195,8 @@ final class Bridge {
         }
         return result
     }
-    func render(_ doc: Project, _ token: Int) throws -> Frame {
-        var frame = try JSONDecoder().decode(Frame.self, from: send("render", doc, token))
+    func render(_ doc: Project, _ token: Int, selectedOnly: Bool = false) throws -> Frame {
+        var frame = try JSONDecoder().decode(Frame.self, from: send("render", doc, token, selectedOnly:selectedOnly))
         let url = scratch!.appendingPathComponent("points.f32")
         defer { try? fm.removeItem(at: url) }
         if let key = frame.pointToken, let i = planes.firstIndex(where: { $0.token == key }) {
@@ -203,6 +206,7 @@ final class Bridge {
             frame.points = try Data(contentsOf:url, options:frame.pointCount > 0 ? .alwaysMapped : [])
         }
         guard frame.samples.count == doc.paths.count, frame.axes.count == 2,
+              frame.samples.indices.contains(doc.selected), frame.samples[doc.selected].pending != true,
               frame.histogram.count == 256, frame.histogram.reduce(0,+) <= frame.count,
               frame.pointCount <= frame.count, frame.points.count == 8 * frame.pointCount
         else { throw Failure("坐标或事件数不匹配") }
@@ -214,8 +218,16 @@ final class Bridge {
         }
         return frame
     }
+    func summaries(_ doc: Project, _ token: Int) throws -> [Sample] {
+        struct Result: Decodable { let samples: [Sample] }
+        let rows = try JSONDecoder().decode(Result.self,from:send("summaries",doc,token)).samples
+        guard rows.map(\.sha) == doc.fingerprints,
+              rows.allSatisfy({ $0.pending != true && $0.stats.first?.id == "All" })
+        else { throw Failure("样本与圈门统计不匹配") }
+        return rows
+    }
     func preview(_ doc: Project, _ gate: Gate, _ token: Int) throws -> [Int] {
-        let data = try send("preview", doc, token, gate)
+        let data = try send("preview", doc, token, gate, selectedOnly:true)
         guard let counts = try JSONDecoder().decode(Response.self, from: data).counts,
               counts.count == (gate.kind == "quadrant" ? 4 : 1) else { throw Failure("未收到圈门统计") }
         return counts

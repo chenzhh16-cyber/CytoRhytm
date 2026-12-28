@@ -26,16 +26,14 @@ else
     signing=(--sign -)
     key="${CYTO_TEST_PUBLIC_KEY:?Test build requires a disposable Sparkle public key}"
     feed="http://127.0.0.1:18764/appcast.xml"
-    plutil -insert SUEnableAutomaticChecks -bool false "$out/Info.plist"
 fi
 [[ $(printf '%s' "$key" | base64 -D | wc -c) -eq 32 ]] || { echo 'Invalid Sparkle public key' >&2; exit 1; }
 plutil -insert SUFeedURL -string "$feed" "$out/Info.plist"
 plutil -insert SUPublicEDKey -string "$key" "$out/Info.plist"
-plutil -insert SUScheduledCheckInterval -integer 86400 "$out/Info.plist"
 for flag in SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier; do
     plutil -insert "$flag" -bool true "$out/Info.plist"
 done
-for flag in SUAllowsAutomaticUpdates SUEnableSystemProfiling SUAllowsPackageUpdates; do
+for flag in SUEnableAutomaticChecks SUAllowsAutomaticUpdates SUEnableSystemProfiling SUAllowsPackageUpdates; do
     plutil -insert "$flag" -bool false "$out/Info.plist"
 done
 plutil -insert SUSignedFeedFailureExpirationInterval -integer 0 "$out/Info.plist"

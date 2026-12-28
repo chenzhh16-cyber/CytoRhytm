@@ -159,6 +159,10 @@ struct NavigationRail: View {
                                     Text(sample.label).font(.system(size:13.5,weight:active ? .semibold : .regular))
                                         .lineLimit(1).truncationMode(.middle)
                                     Spacer(minLength:1)
+                                    if sample.pending == true {
+                                        Image(systemName:"clock").foregroundStyle(Theme.muted)
+                                            .help(m.tr("Select to calculate now","正在后台统计，点选可优先计算"))
+                                    }
                                     Text(sample.stats[0].count.formatted()).monospacedDigit().font(.system(size:12,weight:active ? .semibold : .regular))
                                         .foregroundStyle(active ? Theme.green : Theme.muted)
                                 }.padding(.horizontal,11).frame(height:35).foregroundColor(active ? Theme.green : Theme.ink)
@@ -169,7 +173,7 @@ struct NavigationRail: View {
                                     Button(m.project.strategy(i) == nil ? m.tr("Use independent gates","仅此管独立圈门") :
                                                m.tr("Rejoin shared gates","恢复共享门树")) { m.toggleStrategy(for:i) }
                                     Button(m.tr("Add to Layout","加入排图")) {m.pin(i)}
-                                        .disabled(!sample.stats.contains(where:{$0.id == m.project.focus}))
+                                        .disabled(!m.project.hasPopulation(m.project.focus,in:i))
                                 }
                                 .draggable(URL(fileURLWithPath:m.project.paths[i]))
                         }

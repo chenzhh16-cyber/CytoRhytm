@@ -32,6 +32,7 @@ struct DataExport {
         } else if panel == .board {
             line(common+",count,parent_count,pct_parent,pct_all")
             for i in doc.board ?? [] {
+                guard frame.samples[i].pending != true else {throw Failure("正在更新样本统计，请稍后导出")}
                 guard let stat = frame.samples[i].stats.first(where:{$0.id == doc.focus}) else {
                     line(prefixes[i]+",,,,"); continue
                 }
@@ -239,6 +240,7 @@ private struct Printable: View {
 extension Workspace {
     var readyToExport: Bool {
         if importing { return false }
+        if panel != .gating && frame?.hasPendingSamples == true { return false }
         switch panel {
         case .layout: return !project.currentLayout.figures.isEmpty && project.currentLayout.figures.allSatisfy({layouts[$0.id] != nil})
         case .board: return !(project.board ?? []).isEmpty && tiles.count == project.board?.count
@@ -260,7 +262,7 @@ extension Workspace {
         dialog.nameFieldStringValue = "CytoRhytm-\(tab.rawValue)" + (events ? "-events" : "") + ".csv"
         guard dialog.runModal() == .OK, let url = dialog.url else {return}
         let result = DataExport(doc:project,frame:frame,linked:linked)
-        job(tr("Exporting CSV","正在导出 CSV")) { _ in
+        calculate(.export(UUID()),tr("Exporting CSV","正在导出 CSV")) { _,_ in
             try result.csv(tab,events:events).write(to:url,options:.atomic)
         } apply: { _ in self.exportURL = url; self.note = self.tr("CSV saved","CSV 已保存") }
     }
