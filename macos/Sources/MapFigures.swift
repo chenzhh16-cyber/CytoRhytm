@@ -34,8 +34,8 @@ extension Project {
 
 extension Workspace {
     func mapFigure(_ run:Embedding,filter:MapFilter,groups:Set<Int>? = nil) -> Figure {
-        let cluster = filter.color == MapFilter.byCluster ? project.cluster : nil
-        let slots = cluster.map { c in groups?.isEmpty == false ? groups!.count : c.options.k + (groups == nil ? 1 : 0) }
+        let cluster = filter.color == MapFilter.byCluster || groups != nil ? project.cluster : nil
+        let slots = filter.color == MapFilter.byCluster ? cluster.map { c in groups?.isEmpty == false ? groups!.count : c.options.k + (groups == nil ? 1 : 0) } : nil
         let sampleKeys = project.legendSlots(run,filter)
         var f = Figure(project,filter.tube ?? run.options.indices[0])
         f.map = MapSource(run:run.id,filter:filter,cluster:cluster?.id,groups:groups,legendSlots:slots ?? sampleKeys)
@@ -48,10 +48,12 @@ extension Workspace {
         if let index = project.embeddingIndex,let run = project.embeddings?[index],let link = population,
            let image = link.embedding {
             let f = link.filter
-            let filter = MapFilter(x:f.x,y:f.y,color:MapFilter.byCluster,tube:f.tube)
+            var filter = MapFilter(x:f.x,y:f.y,color:f.bySampleGroup ? MapFilter.byGroup : MapFilter.byCluster,
+                                   tube:f.tube,group:f.sampleGroup)
+            filter.extent = f.extent
             let ids = link.preview.indices.filter{ link.preview[$0] > 0 && (f.groups.isEmpty || f.groups.contains($0)) }
             var tile = BoardTile(image:image,bins:nil,axes:[],count:link.mapped,visible:link.mapped)
-            tile.mapCounts = MapCounts(selected:f.groups.isEmpty ? nil : link.highlighted,outside:0,clusters:ids.map{$0+1})
+            tile.mapCounts = MapCounts(selected:f.groups.isEmpty ? nil : link.highlighted,outside:link.outside,clusters:ids.map{$0+1})
             return (mapFigure(run,filter:filter,groups:f.groups),tile)
         }
         throw Failure(tr("No UMAP to display","没有可显示的 UMAP"))

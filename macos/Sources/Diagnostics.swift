@@ -13,6 +13,7 @@ extension Workspace {
             ("UMAP 样本","Invalid UMAP sample selection or source index."),
             ("UMAP 事件索引","Invalid UMAP event index."),
             ("UMAP 需要 Metal","UMAP requires a Metal GPU."),
+            ("UMAP 距离曲线","Could not fit the UMAP distance curve. Check spread and min_dist."),
             ("UMAP 至少需要 32","Choose at least 32 events for UMAP."),
             ("UMAP 至少需要两个","Choose at least two distinct channels with varying values."),
             ("UMAP 预览量","Increase the preview size or select fewer tubes."),

@@ -147,6 +147,7 @@ struct StatisticsWorkbench: View {
                     }
                     Divider()
                     selectionHeader(m.tr("Samples","样本"),Array(frame.samples.indices),$tubes)
+                    GroupSelectionMenu(m:m,eligible:Set(frame.samples.indices),selection:$tubes)
                     if let groups = m.project.wspGroups, !groups.isEmpty {
                         Menu(m.tr("Select WSP group","按 WSP 分组选管")) {
                             ForEach(groups.keys.sorted(),id:\.self) { key in

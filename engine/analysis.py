@@ -1,11 +1,12 @@
 """Compensation and per-channel transforms in each sample's original column order."""
 from dataclasses import dataclass
 from math import isfinite
+from functools import lru_cache
 
 import numpy as np
 from flowutils import compensate, transforms
 
-from .fcs import AnalysisError, Sample, freeze_correction
+from .fcs import AnalysisError, ColumnMatrix, Sample, freeze_correction
 
 
 def fields(obj, allowed, context, required=()):
@@ -76,7 +77,7 @@ def adjust(sample, data, residual):
 
 
 def _compensate(sample, config, rows=slice(None)):
-    data = sample.acquired[rows]
+    data = sample.acquired if isinstance(rows, slice) and rows == slice(None) else sample.acquired[rows]
     fields(config, {"state", "source", "matrix", "detectors", "residual"}, "补偿", ["state"])
     state = config["state"]
     source = config.get("source")
@@ -94,6 +95,32 @@ def _compensate(sample, config, rows=slice(None)):
         raise AnalysisError("补偿产生非有限数值")
     return corrected, {"state": state, "source": source, "applied": True,
                        "detectors": names, "matrix": matrix.tolist()}
+
+
+@lru_cache(maxsize=1)
+def _logicle_kernel():
+    # The pinned extension's Python wrapper holds the GIL for the entire
+    # column. CDLL releases it around the same reentrant C routine.
+    import ctypes as ct
+    import flowutils
+    if flowutils.__version__ != "1.2.2":
+        return None
+    try:
+        fn = ct.CDLL(transforms.logicle_c.__file__).logicle_scale
+    except (AttributeError, OSError, TypeError):
+        return None
+    fn.argtypes = [ct.c_double] * 4 + [ct.c_void_p, ct.c_int]
+    fn.restype = None
+    return fn
+
+
+def logicle_column(data, t, w, m, a):
+    fn = _logicle_kernel() if data.ndim == 1 and 4096 <= data.size < 2**31 else None
+    if fn is None:
+        return transforms.logicle(data, None, t=t, m=m, w=w, a=a)
+    result = np.array(data, dtype=np.float64, order="C", copy=True)
+    fn(t, w, m, a, result.ctypes.data, result.size)
+    return result
 
 
 def _transform(data, rule):
@@ -122,15 +149,15 @@ def _transform(data, rule):
         t, m, w, a = (number(rule[k], k) for k in keys)
         if t <= 0 or m <= 0 or not 0 <= 2*w <= m or not -w <= a <= m-2*w:
             raise AnalysisError("Logicle 参数范围无效")
-        return transforms.logicle(data, None, t=t, m=m, w=w, a=a)
+        return logicle_column(data, t, w, m, a)
     raise AnalysisError(f"未知变换 {kind}")
 
 
 @dataclass(frozen=True, eq=False)
 class Prepared:
     sample: Sample
-    corrected: np.ndarray
-    values: np.ndarray
+    corrected: np.ndarray | ColumnMatrix
+    values: np.ndarray | ColumnMatrix
     compensation: dict
     time_axis: dict | None = None
 
@@ -171,8 +198,10 @@ def prepare(sample: Sample, compensation, scales, *, time_axis=None):
                 values[:, i] = _transform(corrected[:, i], rule)
                 if not np.isfinite(values[:, i]).all():
                     raise AnalysisError(f"{name} 变换产生非有限数值")
-            corrected.setflags(write=False)
-            values.setflags(write=False)
+            if isinstance(corrected, np.ndarray):
+                corrected.setflags(write=False)
+            if values is not corrected:
+                values.setflags(write=False)
             return Prepared(sample, corrected, values, details, time_axis)
     except (ValueError, OverflowError, FloatingPointError, np.linalg.LinAlgError) as exc:
         raise AnalysisError(f"{sample.name} 处理失败，{exc}") from exc

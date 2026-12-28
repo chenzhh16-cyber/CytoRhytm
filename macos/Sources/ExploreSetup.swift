@@ -50,16 +50,36 @@ struct ExploreWorkbench: View {
                     }
                     MapResults(m:m,frame:frame,map:map,run:run)
                 } else if !m.mapOpen, let run = m.project.cluster, let link = m.population, run.id == link.id {
-                    PopulationResults(m:m,frame:frame,run:run,link:link).id(run.id)
-                } else if m.busy == nil && !m.calculations.contains(.map) {
-                    VStack(spacing:12) {
-                        Text(m.mapOpen ? m.tr("No UMAP coordinates yet","还没有 UMAP 坐标") : m.tr("No populations yet","还没有分群结果")).sectionHeading()
-                        Button(m.tr("Set up analysis","设置分析参数")) { m.copyExploration = false; m.editingExploration = true }
-                            .buttonStyle(ActionStyle())
-                    }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                } else { Spacer() }
+                    PopulationResults(m:m,tasks:m.calculations,frame:frame,run:run,link:link).id(run.id)
+                } else {
+                    ExplorePlaceholder(m:m,tasks:m.calculations)
+                }
             }.canvasPane()
         }
+    }
+}
+
+private struct ExplorePlaceholder:View {
+    @ObservedObject var m:Workspace
+    @ObservedObject var tasks:BackgroundCalculations
+    var body: some View {
+        VStack(spacing:12) {
+            if tasks.contains(m.mapOpen ? .map : .population) || m.busy != nil {
+                ProgressView()
+                Text(m.tr("Linking events…","正在关联事件…")).supporting()
+            } else if m.mapOpen, let index = m.project.embeddingIndex {
+                Text(m.tr("UMAP coordinates saved","UMAP 坐标已保留")).sectionHeading()
+                Button(m.tr("Reload plot","重新加载图形")) { m.displayMap(index) }
+                    .buttonStyle(ActionStyle())
+            } else if !m.mapOpen, m.project.cluster != nil {
+                Button(m.tr("Reload populations","重新加载分群结果")) { m.refreshPopulation() }
+                    .buttonStyle(ActionStyle())
+            } else {
+                Text(m.mapOpen ? m.tr("No UMAP coordinates yet","还没有 UMAP 坐标") : m.tr("No populations yet","还没有分群结果")).sectionHeading()
+                Button(m.tr("Set up analysis","设置分析参数")) { m.copyExploration = false; m.editingExploration = true }
+                    .buttonStyle(ActionStyle())
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 }
 
@@ -151,22 +171,38 @@ private struct ExploreSetup: View {
     }
     private var populations:[String] {
         var seen = Set<String>()
-        return frame.samples.flatMap(\.stats).map(\.id).filter {seen.insert($0).inserted}
+        return frame.samples.indices.flatMap { i -> [String] in
+            if frame.samples[i].pending == true { return ["All"] + m.project.gatesFor(i).map(\.id) }
+            return frame.samples[i].stats.map(\.id)
+        }.filter {seen.insert($0).inserted}
     }
     private var available:[Int:Int] {
         var result = [Int:Int]()
         for i in frame.samples.indices { result[i] = frame.samples[i].stats.first{$0.id == parent}?.count }
         return result
     }
+    // The background sweep may still be processing other tubes. Gate definitions
+    // determine eligibility. Never substitute a stale or made-up event count.
+    private var eligible:Set<Int> {
+        var result = Set(available.keys)
+        for i in frame.samples.indices where frame.samples[i].pending == true && m.project.hasPopulation(parent,in:i) {
+            result.insert(i)
+        }
+        return result
+    }
+    private var pending:Bool { parent != "All" && samples.contains{frame.samples.indices.contains($0) && frame.samples[$0].pending == true} }
     private var counts:[Int:Int] {available.filter{samples.contains($0.key)}}
     private var total:Int {counts.values.reduce(0,+)}
     private var trainN:Int {train.quotas(counts).values.reduce(0,+)}
     private var mapN:Int {preview.quotas(counts).values.reduce(0,+)}
     private var error:String? {
-        if samples.isEmpty || total == 0 {return m.tr("Select a nonempty population","请选择有事件的群体")}
+        if samples.isEmpty || (!pending && total == 0) {return m.tr("Select a nonempty population","请选择有事件的群体")}
         if clustering && cluster.count < 2 {return m.tr("Choose ≥ 2 clustering channels","分群至少选两个通道")}
         if mapping && map.count < 2 {return m.tr("Choose ≥ 2 UMAP channels","UMAP 至少选两个通道")}
         if !(0...2147483647).contains(Int(seed) ?? -1) {return m.tr("Seed 0–2147483647","种子范围 0–2147483647")}
+        if pending && ((clustering && train.mode == 3) || (mapping && preview.mode == 3)) {
+            return m.tr("Waiting for per-tube counts","逐管指定 N 需等父门计数完成")
+        }
         if (clustering && train.mode == 3 && !train.valid(counts)) || (mapping && preview.mode == 3 && !preview.valid(counts)) {
             return m.tr("Use 0 to parent count per tube","各管 N 须在 0 与该管父门事件数之间")
         }
@@ -177,11 +213,11 @@ private struct ExploreSetup: View {
             if !(2...maxK).contains(Int(k) ?? 0) {return m.tr("Choose K from 2–\(maxK)","K 的范围为 2–\(maxK)")}
             if !(1...300).contains(Int(epochs) ?? 0) {return m.tr("Training epochs 1–300","训练轮数 1–300")}
             let minimum = som ? side*side : (Int(k) ?? 0)
-            if !train.valid(counts) || trainN < minimum {return m.tr("Increase training N (≥ \(minimum))","请增大训练 N，至少 \(minimum)")}
+            if !train.valid(counts) || (!pending && trainN < minimum) {return m.tr("Increase training N (≥ \(minimum))","请增大训练 N，至少 \(minimum)")}
         }
         if mapping {
-            if !preview.valid(counts) || mapN < 32 {return m.tr("Increase UMAP N (≥ 32)","请增大 UMAP N，至少 32")}
-            let top = min(200,mapN-1)
+            if !preview.valid(counts) || (!pending && mapN < 32) {return m.tr("Increase UMAP N (≥ 32)","请增大 UMAP N，至少 32")}
+            let top = pending ? 200 : min(200,mapN-1)
             if !(2...top).contains(Int(neighbors) ?? 0) {return m.tr("Neighbors 2–\(top)","近邻数 2–\(top)")}
             guard let s = Double(spread), s.isFinite, s > 0 else {return m.tr("Spread must be positive","展开高级设置，分布范围须大于 0")}
             if !(0...s).contains(Double(minDist) ?? -1) {return m.tr("Minimum distance 0–\(spread)","最小距离 0–\(spread)")}
@@ -200,7 +236,7 @@ private struct ExploreSetup: View {
              transform:transform,standardize:zscore,stability:stability,markers:names.filter(cluster.union(extra).contains),
              tubeLimits:train.limits(counts)) : nil
         let fit = mapping ? FitOptions(indices:indices,features:names.filter(map.contains),
-             limit:preview.mode >= 2 ? mapN : preview.cap,parent:parent,perTube:preview.mode == 2 ? preview.cap : nil,
+             limit:preview.mode >= 2 ? (pending ? 0 : mapN) : preview.cap,parent:parent,perTube:preview.mode == 2 ? preview.cap : nil,
              neighbors:Int(neighbors),epochs:Int(iterations),seed:Int(seed),minDist:Double(minDist),transform:transform,standardize:zscore,
              tubeLimits:preview.limits(counts),spread:Double(spread),learningRate:Double(learningRate),negativeSampleRate:Int(negatives)) : nil
         m.runExplore(opts,fit)
@@ -220,7 +256,7 @@ private struct ExploreSetup: View {
     }
     private func loadSettings() {
         parent = m.project.focus
-        samples = Set(available.keys)
+        samples = eligible
         cluster = signals; map = signals
         mode = m.mapOpen ? 2 : 1
         guard m.copyExploration else {return}
@@ -241,7 +277,7 @@ private struct ExploreSetup: View {
     }
     private func restoreCommon(_ id:String,_ tubes:[Int],_ random:Int?,_ scale:String?,_ normalize:Bool?) {
         if populations.contains(id) {parent = id}
-        samples = Set(tubes).intersection(available.keys)
+        samples = Set(tubes).intersection(eligible)
         seed = String(random ?? 42); transform = scale ?? "logicle"; zscore = normalize ?? true
     }
     private func heading(_ title:String,_ value:String) -> some View {
@@ -256,18 +292,23 @@ private struct ExploreSetup: View {
         } else {Text(actual?.formatted() ?? "—").frame(width:54,alignment:.trailing)}
     }
     private var sampleList:some View {
-        let all = available, t = train.quotas(counts), u = preview.quotas(counts)
+        let all = available, allowed = eligible
+        let t = pending ? [:] : train.quotas(counts), u = pending ? [:] : preview.quotas(counts)
+        let names = m.project.groupNames
+        let groups = Set(allowed.map{names[$0]}).sorted()
+        let grouped = groups.contains{!$0.isEmpty}
         return VStack(alignment:.leading,spacing:12) {
             heading(m.tr("Population","分析群体"),"\(samples.count) / \(frame.samples.count)")
             Picker(m.tr("Parent","父门"),selection:Binding(get:{parent},set:{id in
-                parent = id; samples = Set(available.keys)
+                parent = id; samples = eligible
             })) {
                 ForEach(populations,id:\.self) { id in Text(m.gateLabel(id)).tag(id) }
             }
             HStack {
-                Button(m.tr("All eligible","全选可用样本")) {samples = Set(all.keys)}
+                Button(m.tr("All eligible","全选可用样本")) {samples = allowed}
                 Button(m.tr("Clear","清空")) {samples = []}
                 Spacer()
+                GroupSelectionMenu(m:m,eligible:allowed,selection:$samples)
             }.buttonStyle(.plain).foregroundStyle(Theme.green)
             Divider()
             HStack {
@@ -281,9 +322,12 @@ private struct ExploreSetup: View {
                     ForEach(frame.samples.indices,id:\.self) { i in
                         HStack {
                             Toggle(isOn:check(i,$samples)) {
-                                Text(frame.samples[i].label).lineLimit(1).truncationMode(.middle)
-                            }.frame(maxWidth:.infinity,alignment:.leading).disabled(all[i] == nil).help(frame.samples[i].file)
-                            Text(all[i]?.formatted() ?? "—").frame(width:62,alignment:.trailing)
+                                VStack(alignment:.leading,spacing:0) {
+                                    Text(frame.samples[i].label).lineLimit(1).truncationMode(.middle)
+                                    if grouped {Text(m.groupLabel(names[i])).font(.system(size:10)).foregroundStyle(Theme.muted).lineLimit(1)}
+                                }
+                            }.frame(maxWidth:.infinity,alignment:.leading).disabled(!allowed.contains(i)).help(frame.samples[i].file)
+                            Text(all[i]?.formatted() ?? (allowed.contains(i) ? "…" : "—")).frame(width:62,alignment:.trailing)
                             if mapping {quota($preview,i,u[i],all[i])}
                             if clustering {quota($train,i,t[i],all[i])}
                         }.monospacedDigit().font(.system(size:12)).frame(height:33).minimumScaleFactor(0.72)
@@ -291,12 +335,17 @@ private struct ExploreSetup: View {
                     }
                 }
             }
-            if all.count < frame.samples.count {
+            if allowed.count < frame.samples.count {
                 Text(m.tr("Tubes without this gate are excluded.","缺少该父门的样本不参与分析。")).supporting()
             }
-            heading(m.tr("Parent events","父门总数"),total.formatted())
-            if mapping { heading("UMAP N",mapN.formatted()) }
-            if clustering { heading(m.tr("Training N","训练 N"),trainN.formatted()) }
+            if pending {
+                Text(m.tr("Updating counts. Run now to calculate only the selected parent gates.",
+                          "正在更新计数。可直接开始，分析时只计算所选样本的父门。")).supporting().fixedSize(horizontal:false,vertical:true)
+            } else {
+                heading(m.tr("Parent events","父门总数"),total.formatted())
+                if mapping { heading("UMAP N",mapN.formatted()) }
+                if clustering { heading(m.tr("Training N","训练 N"),trainN.formatted()) }
+            }
             Text(samplingHelp)
                 .supporting().fixedSize(horizontal:false,vertical:true)
         }.padding(16)
@@ -447,6 +496,22 @@ private struct ExploreSetup: View {
                     .buttonStyle(ActionStyle(primary:true)).disabled(error != nil || m.training)
             }.padding(.horizontal,16).frame(height:Theme.bar).background(.white)
             Divider()
+            if let issue = m.trainingIssue {
+                HStack(spacing:12) {
+                    Label(issue,systemImage:"exclamationmark.triangle").lineLimit(2).help(issue)
+                    Spacer()
+                    if canCancel {
+                        Button(m.tr("View previous results","查看上次结果")) {
+                            m.trainingIssue = nil
+                            m.editingExploration = false
+                            if m.mapOpen, let i = m.project.embeddingIndex {m.displayMap(i)}
+                            else if !m.mapOpen && m.project.cluster != nil {m.refreshPopulation()}
+                            else {m.navigate(m.mapOpen ? .clusters : .umap)}
+                        }.fixedSize()
+                    }
+                    Button {m.trainingIssue = nil} label: {Image(systemName:"xmark")}.buttonStyle(.plain)
+                }.foregroundStyle(.orange).padding(.horizontal,16).padding(.vertical,8).background(Color.orange.opacity(0.08))
+            }
             GeometryReader { g in
                 HStack(spacing:0) {
                     sampleList.frame(width:max(318,g.size.width*0.3)).background(Theme.background)

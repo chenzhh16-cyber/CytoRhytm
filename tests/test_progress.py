@@ -6,12 +6,15 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
 from engine.desktop import Session, progress_reporter
+from engine import reduction
+from engine.fcs import read_sample, AnalysisError
 from examples.make_workbench import create
 
 
@@ -96,3 +99,92 @@ class AnalysisProgressTests(unittest.TestCase):
         self.assertEqual([l["serial"] for l in lines if "error" in l], [48])
         self.assertEqual(lines[0]["rows"], lines[-1]["rows"])
         self.assertIn("kmeans", [l["progress"]["stage"] for l in lines if "progress" in l])
+
+    def test_spread_curve_scale_and_endpoints(self):
+        np.testing.assert_allclose(reduction.curve_parameters(1., .1), (1.5769436, .89506072), rtol=1e-6)
+        for spread in (.01, .1, .2, 1., 4., 5., 10., 100.):
+            for ratio in (0., .02, .1, .5, 1.):
+                a, b = reduction.curve_parameters(spread, ratio * spread)
+                unit_a, unit_b = reduction.curve_parameters(1., ratio)
+                self.assertGreater(min(a, b), 0)
+                np.testing.assert_allclose((a * spread ** (2*b), b), (unit_a, unit_b), rtol=1e-6)
+        with self.assertRaisesRegex(AnalysisError, "spread"):
+            reduction.curve_parameters(1e60, .1)
+
+    def test_subset_warm_retry_and_parent_invalidation(self):
+        self.doc["gates"].append(dict(id="unrelated", parent="All", kind="rangeX",
+                                      x="Blue-A", y="Red-A", bounds=[0., .5]))
+        sha = self.doc["fingerprints"][1]
+        gate = dict(self.doc["gates"][0], id="local", bounds=[0, 80000, 0, 90000])
+        self.doc["tubeGates"] = {sha: dict(gates=[gate, self.doc["gates"][1]])}
+        opts = dict(self.opts, indices=[1], parent="local", limit=150)
+        ref = Session(self.root)
+        ref.evaluate(self.doc)
+        keys, _ = reduction.select_rows(ref, opts)
+        expected = reduction.gather(ref, keys, opts["features"])
+        expected -= expected.mean(axis=0, dtype=float)
+        expected /= reduction.gather(ref, keys, opts["features"]).std(axis=0, dtype=float)
+        def run(**changes):
+            return self.track(self.request("umap", options=dict(opts, **changes)))
+        with patch("engine.reduction.embed", side_effect=lambda v, **kw:(v[:, :2], 0.1)) as embed, \
+                patch("engine.desktop.read_sample", wraps=read_sample) as read:
+            _, updates = run()
+            for stage in ("read", "prepare", "gates"):
+                self.assertIn((stage, 0, 1, {}), updates)
+                self.assertIn((stage, 1, 1, {}), updates)
+            self.assertEqual(set(self.session.masks[0]), {"All", "local"})
+            np.testing.assert_array_equal(embed.call_args.args[0], expected)
+            np.testing.assert_array_equal(np.fromfile(self.root/"keys.u32","<u4").reshape(-1,2), keys)
+            self.session.dispatch(self.request("link", color="Blue-A"))
+            self.assertEqual((self.root/"linked.f32").stat().st_size, len(keys)*16)
+            self.doc["gates"][1]["bounds"][0] = .1
+            _, retry = run(spread=5)
+            self.assertFalse(any(s in ("read", "gates", "prepare", "features", "scale") for s,*_ in retry))
+            self.assertEqual(read.call_count, 1)
+            self.assertIs(embed.call_args_list[0].args[0], embed.call_args.args[0])
+            gate["bounds"][1] = 65000
+            _, changed = run(spread=5)
+            self.assertIn("features", [s for s,*_ in changed])
+            _, changed = run(seed=99)
+            self.assertIn("features", [s for s,*_ in changed])
+            self.doc["fingerprints"][1] = "0"*64
+            with self.assertRaises(AnalysisError):
+                run()
+
+    def test_cold_link_and_clustering_preserve_original_tube_ids(self):
+        opts = dict(self.opts, kind="clusters", indices=[1], algorithm="kmeans", k=3,
+                    limit=100, parent="Region A")
+        result, _ = self.track(self.request("report", analysis=opts))
+        labels = np.fromfile(self.root/"clusters.u32", "<u4").reshape(-1,3)
+        self.assertEqual(result["rows"][0]["index"], 1)
+        self.assertEqual(result["training"], 100)
+        self.assertEqual(len(labels), result["rows"][0]["count"])
+        self.assertTrue(len(labels) > result["training"] and np.all(labels[:, 0] == 1))
+        labels[:, :2].tofile(self.root/"keys.u32")
+        self.doc["focus"] = "Region A"
+        link = self.request("link", color="Blue-A")
+        self.session.dispatch(link)
+        expected = (self.root/"linked.f32").read_bytes()
+        cold = Session(self.root)
+        with patch("engine.desktop.read_sample", wraps=read_sample) as read:
+            cold.dispatch(link)
+            self.assertEqual(expected, (self.root/"linked.f32").read_bytes())
+            self.doc.update(focus="All", gates=[])
+            cold.dispatch(link)
+            self.assertEqual(read.call_count, 1)
+        self.assertEqual(set(cold.masks[0]), {"All"})
+
+    def test_sample_ids_match_full_mask_and_cache_respects_cleaning(self):
+        self.doc = json.loads(create(self.root/"clock", (800, 1200), with_time=True).read_text())
+        opts = dict(self.opts, limit=400)
+        self.session.evaluate(self.doc)
+        baseline = SimpleNamespace(masks=[{"All":mask["All"]} for mask in self.session.masks])
+        expected, _ = reduction.select_rows(baseline, opts)
+        with patch("engine.reduction.embed", side_effect=lambda v, **kw:(v[:, :2], 0.1)):
+            self.track(self.request("umap", options=opts))
+            np.testing.assert_array_equal(expected,np.fromfile(self.root/"keys.u32", "<u4").reshape(-1,2))
+            self.doc["exclusions"] = {self.doc["fingerprints"][0]:dict(channel="Time", intervals=[[0., .25]])}
+            _, updates = self.track(self.request("umap", options=opts))
+            self.assertIn("features", [s for s,*_ in updates])
+            observed = np.fromfile(self.root/"keys.u32", "<u4").reshape(-1,2)
+            self.assertTrue(np.all(observed[observed[:,0] == 0,1] >= 250))

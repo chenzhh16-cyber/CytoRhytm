@@ -104,7 +104,7 @@ struct WorkbenchHeader: View {
                 .quietMenu().help(m.tr("More · Language / 简体中文","更多 · 界面语言 / English"))
             Divider().frame(height:17).padding(.horizontal,4)
             Menu {
-                if m.linked != nil || m.population?.embedding != nil {
+                if m.panel != .board && (m.linked != nil || m.population?.embedding != nil) {
                     Button(m.tr("UMAP only · PNG…","仅导出 UMAP 图片…")) {m.savePNG(for:m.panel,mapOnly:true)}
                     Button(m.tr("Add UMAP to Layout","将 UMAP 加入排图")) {m.pinCurrentMap(show:true)}
                     Divider()
@@ -119,7 +119,7 @@ struct WorkbenchHeader: View {
                 if m.panel == .clusters {
                     Button(m.tr("Event labels CSV","逐事件簇标签 CSV")) { m.exportResult(events:true) }.disabled(m.report == nil)
                 }
-                if m.panel != .compensation {
+                if m.panel != .compensation && m.panel != .board {
                     Button(m.panel == .umap ? m.tr("UMAP and channel plot · PNG…","UMAP 与通道图一起导出…") : m.tr("Export PNG","导出 PNG 图片")) { m.savePNG(for:m.panel) }.disabled(!m.readyToExport)
                 }
                 if m.panel != .layout {

@@ -92,7 +92,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if workspace.busy != nil { workspace.cancel() }
         return (closing || workspace.discardOK()) ? .terminateNow : .terminateCancel
     }
-    func applicationWillTerminate(_ notification: Notification) { workspace.calculations.worker.shutdown(); workspace.trainingBridge.shutdown(); workspace.bridge.shutdown() }
+    func applicationWillTerminate(_ notification: Notification) { workspace.shutdownWorkers() }
 
     @objc private func showAbout() {
         let paragraph = NSMutableParagraphStyle()

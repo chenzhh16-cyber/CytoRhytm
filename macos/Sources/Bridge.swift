@@ -44,10 +44,17 @@ struct LinkedRows {
     let colorScale: MapColorScale?
 }
 
+// The engine returned a complete, correctly framed error response.
+struct AnalysisFailure: LocalizedError {
+    let errorDescription: String?
+}
+
 // I/O is serialized. Cancellation can interrupt a blocked pipe read.
 final class Bridge {
     let queue: DispatchQueue
-    init(background: Bool = false) {
+    private let gateStore:URL?
+    init(background: Bool = false, gateStore:URL? = nil) {
+        self.gateStore = gateStore
         queue = DispatchQueue(label: background ? "org.cytorhytm.training" : "org.cytorhytm.analysis",
                               qos: background ? .utility : .userInitiated)
     }
@@ -120,7 +127,14 @@ final class Bridge {
         scratch = folder
         let proc = Process(), inbound = Pipe(), outbound = Pipe()
         proc.executableURL = Bundle.main.resourceURL!.appendingPathComponent("CytoEngine/CytoEngine")
-        proc.arguments = [folder.path]
+        var arguments = [folder.path]
+        if let gateStore {
+            do {
+                try fm.createDirectory(at:gateStore,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+                arguments.append(gateStore.path)
+            } catch { /* Optional cache. Each worker can still evaluate from source. */ }
+        }
+        proc.arguments = arguments
         proc.currentDirectoryURL = folder
         proc.environment = ["PATH":"/usr/bin:/bin", "HOME":NSHomeDirectory(), "TMPDIR":folder.path,
                             "LC_CTYPE":"UTF-8", "PYTHONNOUSERSITE":"1", "OPENBLAS_NUM_THREADS":"1"]
@@ -175,7 +189,7 @@ final class Bridge {
                 block = block[block.index(after:end)...]
                 let reply = try JSONDecoder().decode(Response.self, from:data)
                 guard reply.protocol == 2, reply.serial == serial else { throw Failure("分析进程版本或任务号不一致") }
-                if let message = reply.error { throw Failure(message) }
+                if let message = reply.error { throw AnalysisFailure(errorDescription:message) }
                 guard let update = reply.progress else { return data }
                 progress?(update)
                 data.removeAll(keepingCapacity:true)
@@ -252,9 +266,9 @@ final class Bridge {
         }
         return frame
     }
-    func summaries(_ doc: Project, _ token: Int) throws -> [Sample] {
+    func summaries(_ doc: Project, _ token: Int, progress: ((AnalysisProgress) -> Void)? = nil) throws -> [Sample] {
         struct Result: Decodable { let samples: [Sample] }
-        let rows = try JSONDecoder().decode(Result.self,from:send("summaries",doc,token)).samples
+        let rows = try JSONDecoder().decode(Result.self,from:send("summaries",doc,token,progress:progress)).samples
         guard rows.map(\.sha) == doc.fingerprints,
               rows.allSatisfy({ $0.pending != true && $0.stats.first?.id == "All" })
         else { throw Failure("样本与圈门统计不匹配") }

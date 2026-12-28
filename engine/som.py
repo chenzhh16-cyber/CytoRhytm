@@ -1,9 +1,64 @@
-"""Optional native kernel. The bundled library is built from som.c."""
+"""Optional accelerators for online SOM training and batched prototype search."""
 import ctypes as ct
 from functools import lru_cache
 from pathlib import Path
 import sys
 import numpy as np
+
+
+# Avoid starting Metal for small previews. Each input, score or membership
+# matrix is at most 16 MiB, irrespective of event count or grid size.
+METAL_MIN_ROWS = 16_384
+METAL_MATRIX_BYTES = 16 << 20
+METAL_ERRORS = (ImportError, OSError, RuntimeError, MemoryError, AttributeError, ValueError)
+
+
+@lru_cache(maxsize=1)
+def metal():
+    """MLX can fail at import itself on Macs without an accessible GPU."""
+    try:
+        import mlx.core as mx
+        if mx.metal.is_available():
+            return mx
+    except METAL_ERRORS:
+        pass
+    return None
+
+
+def metal_blocks(mx, values, codes, *, update=False):
+    """Yield one evaluated block at a time. Negative IDs need a CPU recheck."""
+    k, d = codes.shape
+    rows = min(131_072, METAL_MATRIX_BYTES // (4 * max(k, d)))
+    if not rows or 4 * k * d > METAL_MATRIX_BYTES:
+        raise ValueError("Prototype matrix exceeds Metal budget")
+    c = np.asarray(codes, dtype=np.float64)
+    norms = np.einsum("ij,ij->i", c, c)
+    # Float32 dot products and conversion of double-precision SOM prototypes
+    # can reverse close comparisons. Include the common ||x||² in the error
+    # bound, but leave it out of the scores to reduce cancellation.
+    epsilon = float(16 * d * np.finfo(np.float32).eps)
+    with mx.stream(mx.gpu):
+        centers = mx.array(c.astype(np.float32))
+        bias = mx.array(norms.astype(np.float32))
+        for start in range(0, len(values), rows):
+            sl = slice(start, start + rows)
+            x = mx.array(np.ascontiguousarray(values[sl], dtype=np.float32))
+            scores = bias - 2.0 * (x @ centers.T)
+            tolerance = epsilon * (mx.sum(x * x, axis=1) + float(norms.max()))
+            limit = mx.min(scores, axis=1) + tolerance
+            unique = mx.sum(scores <= limit[:, None], axis=1) == 1
+            ids = mx.where(unique & mx.isfinite(limit), mx.argmin(scores, axis=1).astype(mx.int32), -1)
+            if update:
+                # Dense reductions avoid unordered atomic additions. Ambiguous
+                # rows have no membership here and are added once on the host.
+                membership = (ids[:, None] == mx.arange(k)).astype(mx.float32)
+                sums = membership.T @ x
+                counts = mx.sum(membership, axis=0)
+                mx.eval(ids, sums, counts)
+                yield sl, np.asarray(ids), np.asarray(sums), np.asarray(counts)
+            else:
+                mx.eval(ids)
+                yield sl, np.asarray(ids), None, None
 
 
 @lru_cache(maxsize=1)

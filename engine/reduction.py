@@ -1,11 +1,13 @@
 """Offline UMAP fits and source-row lookup. MLX is only imported on fit."""
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, redirect_stdout
+from functools import lru_cache
 import sys
 from time import perf_counter
 
 import numpy as np
 
-from .cache import ColumnCache, Masks
+from .cache import ColumnCache, Masks, config_key, worker_budget
 from .fcs import AnalysisError
 from .gates import gate_column
 
@@ -54,9 +56,15 @@ def select_rows(session, options):
     for index, count in zip(indices, quotas):
         if not count:
             continue
-        row = np.flatnonzero(session.masks[index][parent])
-        if count < len(row):
-            row = np.sort(rng.choice(row, count, replace=False))
+        masks = session.masks[index]
+        if isinstance(masks, Masks) and masks.records[parent].count == masks.n:
+            # Sampling range(n) uses the same RNG draws as sampling arange(n).
+            row = (np.sort(rng.choice(masks.n, count, replace=False)) if count < masks.n
+                   else np.arange(count, dtype="<u4"))
+        else:
+            row = np.flatnonzero(masks[parent])
+            if count < len(row):
+                row = np.sort(rng.choice(row, count, replace=False))
         keys[start:start+count, 0] = index
         keys[start:start+count, 1] = row
         start += count
@@ -78,39 +86,82 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4",
     tubes = keys[boundaries[:-1], 0]
     if progress:
         progress("features", 0, len(tubes) * len(names))
+    # Validate on the caller thread. Each task owns disjoint cells, including
+    # duplicate link columns, so scheduling cannot change the output order.
+    destinations = {}
+    for j, name in enumerate(names):
+        destinations.setdefault(name, []).append(j)
+    jobs = []
     for tube, i in enumerate(tubes):
         lo, hi = boundaries[tube:tube+2]
         rows = keys[lo:hi, 1]
         mask = session.masks[i]
+        if mask is None:
+            raise AnalysisError("UMAP 样本索引无效")
+        slot = session.slots[int(i)] if getattr(session, "slots", None) is not None else int(i)
         size = mask.n if isinstance(mask, Masks) else len(mask["All"])
         if rows[-1] >= size or np.any(rows[1:] <= rows[:-1]):
             raise AnalysisError("UMAP 事件索引无效")
-        for j, name in enumerate(names):
-            # Avoid a second transform when link() uses X as its color column.
-            if name in names[:j]:
-                values[lo:hi, j] = values[lo:hi, names.index(name)]
-                if progress:
-                    progress("features", tube * len(names) + j + 1, len(tubes) * len(names))
-                continue
-            scale = scales[name]
-            if len(rows) < .75 * size and isinstance(session.columns, ColumnCache):
-                subset = session.columns.subset(int(i), name, scale, rows)
-                if subset is None:
-                    from .desktop import scale_rule
-                    subset = gate_column(session.prepared[i], name, scale_rule(scale), rows=rows)
-                values[lo:hi, j] = subset[0]
-            else:
-                col, _ = session.columns(int(i), name, scale)
-                values[lo:hi, j] = col[rows]
-            if progress:
-                progress("features", tube * len(names) + j + 1, len(tubes) * len(names))
         if gate is not None:
-            if gate not in session.masks[i]:
+            if gate not in mask:
                 raise AnalysisError("UMAP 通道或门无效")
-            values[lo:hi, -1] = session.masks[i][gate][rows]
+            values[lo:hi, -1] = mask[gate][rows]
+        jobs.extend((slot, lo, hi, size, name) for name in destinations)
+
+    def fill(job):
+        i, lo, hi, size, name = job
+        rows = keys[lo:hi, 1]
+        scale = scales[name]
+        if len(rows) < .75 * size and isinstance(session.columns, ColumnCache):
+            subset = session.columns.subset(i, name, scale, rows)
+            if subset is None:
+                from .desktop import scale_rule
+                subset = gate_column(session.prepared[i], name, scale_rule(scale), rows=rows)
+            col = subset[0]
+        else:
+            col = session.columns(i, name, scale)[0][rows]
+        for j in destinations[name]:
+            values[lo:hi, j] = col
+        return len(destinations[name])
+
+    largest = int(np.diff(boundaries).max())
+    workers = min(len(jobs), worker_budget(largest))
+    parallel = workers > 1 and largest >= 4096 and transform in ("logicle", "wide")
+    with (ThreadPoolExecutor(workers, thread_name_prefix="feature") if parallel else nullcontext()) as pool:
+        done = 0
+        for count in (pool.map(fill, jobs) if pool else map(fill, jobs)):
+            done += count
+            if progress:
+                progress("features", done, len(tubes) * len(names))
     if not np.isfinite(values).all():
         raise AnalysisError("UMAP 通道具有非有限数值")
     return values
+
+
+@lru_cache(maxsize=32)
+def curve_parameters(spread, min_dist):
+    """Fit 1/(1 + a*d**(2*b)) without taking zero to a negative power."""
+    from scipy.optimize import least_squares
+    # Use t = d/spread on the same 300-point grid as mlx-vis. At t=0
+    # the residual is identically zero. Keep both parameters positive.
+    t = np.linspace(0., 3., 300)[1:]
+    target = np.exp(-np.maximum(t - min_dist / spread, 0.))
+
+    def residual(params):
+        a, b = params
+        return 1. / (1. + a * t ** (2 * b)) - target
+
+    try:
+        fit = least_squares(residual, (1., 1.), bounds=(0., np.inf),
+                            ftol=1e-12, xtol=1e-12, gtol=1e-12)
+        unit_a, b = fit.x
+        log_a = np.log(unit_a) - 2 * b * np.log(spread)
+        limits = np.finfo(np.float32)
+        if fit.success and b > 0 and np.log(limits.tiny) < log_a < np.log(limits.max):
+            return float(np.exp(log_a)), float(b)
+    except (FloatingPointError, ValueError, np.linalg.LinAlgError):
+        pass
+    raise AnalysisError(f"UMAP 距离曲线拟合失败，请调整分布范围或最小距离 (spread={spread}, min_dist={min_dist})")
 
 
 def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=1., negative_sample_rate=5,
@@ -122,10 +173,14 @@ def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate
         raise AnalysisError(f"MLX import failed: {exc} ({exc.__cause__ or exc.__context__})") from exc
     if not mx.metal.is_available():
         raise AnalysisError("UMAP 需要 Metal GPU")
+    curve_parameters(spread, min_dist)  # Validate before building the neighbor graph.
     mx.set_default_device(mx.gpu)
     mx.set_memory_limit(4500 * 2**20)
     mx.set_cache_limit(320 * 2**20)
-    model = UMAP(n_components=2, n_neighbors=neighbors, n_epochs=epochs, min_dist=min_dist, random_state=seed,
+    class StableUMAP(UMAP):
+        _find_ab_params = staticmethod(curve_parameters)
+
+    model = StableUMAP(n_components=2, n_neighbors=neighbors, n_epochs=epochs, min_dist=min_dist, random_state=seed,
                  spread=spread, learning_rate=learning_rate, negative_sample_rate=negative_sample_rate)
     mx.synchronize()
     start = perf_counter()
@@ -143,10 +198,25 @@ def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate
         mx.clear_cache()
 
 
-def fit(session, options, *, progress=None):
+def fit(session, options, *, progress=None, cache=None):
     if progress:
         progress("sample")
-    keys, available = select_rows(session, options)
+    # Snapshot identity includes compensation, cleaning and the entire parent
+    # path. Keep only one bounded matrix, never a fitted graph or coordinates.
+    cache_key = None
+    if cache is not None:
+        indices, parent = options["indices"], options["parent"]
+        if any(parent not in session.masks[i] for i in indices):
+            raise AnalysisError("样本或父门无效")
+        tokens = tuple(session.masks[i].records[parent].token for i in indices)
+        cache_key = tokens, config_key({k:options.get(k) for k in
+            ("indices", "parent", "limit", "perTube", "tubeLimits", "seed", "features", "transform", "standardize")})
+        if cache.get("key") != cache_key:
+            cache.clear()
+    if cache:
+        keys, available, values = cache["data"]
+    else:
+        keys, available = select_rows(session, options)
     if len(keys) < 32:
         raise AnalysisError("UMAP 至少需要 32 个事件")
     features = options["features"]
@@ -164,15 +234,19 @@ def fit(session, options, *, progress=None):
             or not 0 <= minimum <= spread or spread <= 0 or rate <= 0 or type(normalize) is not bool):
         raise AnalysisError("请检查最小距离、分布范围与学习率")
     transform = options.get("transform","logicle")
-    values = gather(session, keys, features, transform=transform, progress=progress)
-    if progress:
-        progress("scale")
-    mean, std = values.mean(axis=0, dtype=np.float64), values.std(axis=0, dtype=np.float64)
-    if np.count_nonzero(std) < 2:
-        raise AnalysisError("UMAP 至少需要两个有变化的通道")
-    if normalize:
-        values -= mean
-        values /= np.where(std > 0, std, 1)
+    if not cache:
+        values = gather(session, keys, features, transform=transform, progress=progress)
+        if progress:
+            progress("scale")
+        mean, std = values.mean(axis=0, dtype=np.float64), values.std(axis=0, dtype=np.float64)
+        if np.count_nonzero(std) < 2:
+            raise AnalysisError("UMAP 至少需要两个有变化的通道")
+        if normalize:
+            values -= mean
+            values /= np.where(std > 0, std, 1)
+        if cache is not None and keys.nbytes + values.nbytes <= 128 << 20:
+            values.setflags(write=False)
+            cache.update(key=cache_key, data=(keys, available, values))
     # Keep third-party diagnostics off the JSON line protocol.
     if progress:
         progress("umapInit")
@@ -206,8 +280,17 @@ def link(session, project, options):
     keys = np.fromfile(session.directory / "keys.u32", dtype="<u4").reshape(-1, 2)
     # A gate projection links only the current tube. A joint map can
     # reference other masks and must resolve all deferred edits first.
-    single = np.all(keys[:, 0] == project["selected"])
-    session.evaluate(project, deferred=set() if single else None)
+    if session.training_scope is not None or (session.key is None and project["fingerprints"]):
+        indices, parent, hashes = session.training_scope or ((), None, None)
+        # Linking the initial X/Y axes needs All, already in every parent path.
+        # Retain that path for subsequent fits with different UMAP parameters.
+        if (hashes != tuple(project["fingerprints"]) or project["focus"] not in ("All", parent)
+                or not np.isin(keys[:, 0], indices).all()):
+            indices, parent = np.unique(keys[:, 0]).tolist(), project["focus"]
+        session = session.analysis_view(project, indices, parent, linking=True)
+    else:
+        single = np.all(keys[:, 0] == project["selected"])
+        session.evaluate(project, deferred=set() if single else None)
     names = [project["x"], project["y"], options.get("color") or project["x"]]
     data = gather(session, keys, names, project["focus"])
     # Common limits across tubes. Switching the active tube never changes the view.

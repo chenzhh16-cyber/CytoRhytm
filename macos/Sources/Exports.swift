@@ -19,7 +19,7 @@ struct DataExport {
         let common = "sample,sample_id,parent"
         let item = doc.reportFor(panel)
         let run = linked.flatMap { doc.embeddings?[$0.index] }
-        let parent = panel == .umap ? run?.options.parent : panel == .board ? doc.focus : item?.options.parent
+        let parent = panel == .umap ? run?.options.parent : item?.options.parent
         let prefixes = frame.samples.map { quote($0.file)+",s_"+$0.sha.prefix(20)+","+quote(parent ?? doc.focus) }
         var data = Data()
         func line(_ s: String) { data.append(contentsOf:s.utf8); data.append(10) }
@@ -30,14 +30,12 @@ struct DataExport {
                 line(quote(adj.detectors[i]) + "," + row.map{String($0*100)}.joined(separator:","))
             }
         } else if panel == .board {
-            line(common+",count,parent_count,pct_parent,pct_all")
-            for i in doc.board ?? [] {
-                guard frame.samples[i].pending != true else {throw Failure("正在更新样本统计，请稍后导出")}
-                guard let stat = frame.samples[i].stats.first(where:{$0.id == doc.focus}) else {
-                    line(prefixes[i]+",,,,"); continue
-                }
-                let p = stat.pct_parent.map{String($0)} ?? "", a = stat.pct_all.map{String($0)} ?? ""
-                line("\(prefixes[i]),\(stat.count),\(stat.parent_count),\(p),\(a)")
+            line("sample,sample_id,group,acquired,retained")
+            let groups = doc.groupNames
+            for (i,sample) in frame.samples.enumerated() {
+                let count = sample.stats[0].count
+                line([quote(sample.file), "s_" + sample.sha.prefix(20), quote(groups[i]),
+                      String(sample.acquired ?? count), String(count)].joined(separator:","))
             }
         } else if panel == .umap, let run, let linked {
             let preview = run.details.count < run.details.available ? "preview" : "full"
@@ -167,21 +165,6 @@ private struct Printable: View {
     let panel: Panel
     let frame: Frame
     var mapOnly:(Figure,BoardTile)?
-    @ViewBuilder private var grid: some View {
-        let ids = m.project.board ?? []
-        let columns = ids.count < 2 ? 1 : ids.count <= 6 ? 2 : 3
-        Grid(horizontalSpacing:24,verticalSpacing:24) {
-            ForEach(0..<((ids.count+columns-1)/columns),id:\.self) { j in
-                GridRow {
-                    ForEach(0..<columns,id:\.self) { k in
-                        if ids.indices.contains(j*columns+k) {
-                            BoardCard(m:m,i:ids[j*columns+k]).frame(width:370)
-                        }
-                    }
-                }
-            }
-        }
-    }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             if let (figure,tile) = mapOnly {
@@ -193,8 +176,6 @@ private struct Printable: View {
                 PlotBoard(model:m,frame:frame,printing:true).frame(width:760,height:720)
             } else if panel == .layout {
                 LayoutPrint(m:m,frame:frame)
-            } else if panel == .board {
-                grid
             } else if panel == .umap, let map = m.linked, let run = m.project.embeddings?[map.index] {
                 let mode = run.details.count == run.details.available ? m.tr("Full","全量") : m.tr("Preview","抽样预览")
                 Text("UMAP \(map.index+1) · \(mode) · \(m.gateLabel(run.options.parent)) · \(run.details.count.formatted())").font(.headline)
@@ -256,10 +237,10 @@ private struct Printable: View {
 extension Workspace {
     var readyToExport: Bool {
         if importing { return false }
-        if panel != .gating && frame?.hasPendingSamples == true { return false }
+        if panel != .gating && panel != .board && frame?.hasPendingSamples == true { return false }
         switch panel {
         case .layout: return !project.currentLayout.figures.isEmpty && project.currentLayout.figures.allSatisfy({layouts[$0.id] != nil})
-        case .board: return !(project.board ?? []).isEmpty && tiles.count == project.board?.count
+        case .board: return frame != nil
         case .compensation: return (frame?.channels.filter{$0.role == "signal"}.count ?? 0) >= 2
         case .gating: return frame != nil
         case .umap: return linked != nil

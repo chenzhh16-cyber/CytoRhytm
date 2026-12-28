@@ -3,7 +3,7 @@ import SwiftUI
 extension Figure {
     static let panelWidth = 440.0
     var legendColumns:Int {
-        if let map {return map.cluster != nil ? 6 : 2}
+        if let map {return map.filter.color == MapFilter.byCluster ? 6 : 2}
         return 2
     }
     var panelHeight:Double {
@@ -21,7 +21,7 @@ struct FigurePanel:View {
     private var fontScale:Double {m.project.currentLayout.fontScale}
     private var legend:[MapKey] {
         if let map = item.map,let run = m.project.embeddings?.first(where:{$0.id == map.run}) {
-            if let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
+            if map.filter.color == MapFilter.byCluster, let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
                 return (tile?.mapCounts?.clusters ?? []).map { id in
                     let name = id == 0 ? m.tr("Unassigned","未分群") : cluster.options.group(id-1)
                     return MapKey(label:name,color:LinkedMap.clusterColor(id))

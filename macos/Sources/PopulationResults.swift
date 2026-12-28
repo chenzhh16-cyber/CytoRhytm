@@ -12,6 +12,7 @@ private func fraction(_ n:Int,_ d:Int) -> String {
 
 struct PopulationResults: View {
     @ObservedObject var m: Workspace
+    @ObservedObject var tasks: BackgroundCalculations
     let frame:Frame, run:ClusterRun, link:PopulationLink
     @State private var mode = 0
     @State private var sorting = 0
@@ -31,6 +32,46 @@ struct PopulationResults: View {
         return c.marker
     }
     private var f:PopulationFilter {link.filter}
+    private enum Scope:Hashable {case all, group(String), tube(Int)}
+    private var sampleGroups:[String] {
+        let names = m.project.groupNames
+        return Set(options.indices.map{names[$0]}).sorted()
+    }
+    private var grouped:Bool {sampleGroups.contains{!$0.isEmpty}}
+    private var scope:Binding<Scope> {
+        Binding(get:{f.tube.map(Scope.tube) ?? f.sampleGroup.map(Scope.group) ?? .all},set:{choice in
+            m.refreshPopulation { filter in
+                filter.sampleGroup = nil; filter.tube = nil
+                switch choice {
+                case .all:break
+                case .group(let name):filter.sampleGroup = name
+                case .tube(let i):filter.tube = i
+                }
+            }
+        })
+    }
+    private var visibleRows:[SummaryRow] {
+        guard let group = f.sampleGroup else {return run.result.rows}
+        return run.result.rows.filter{link.sampleGroups[$0.index] == group}
+    }
+    private struct FrequencyColumn: Identifiable {
+        let id:Int, label:String, detail:String, count:Int, sizes:[Int]
+    }
+    private var frequencies:[FrequencyColumn] {
+        if f.bySampleGroup {
+            let grouped = Dictionary(grouping:visibleRows) {link.sampleGroups[$0.index]}
+            return grouped.keys.sorted().enumerated().map { i, name in
+                let rows = grouped[name]!
+                let counts = (0..<options.k).map { j in rows.reduce(0){$0+($1.sizes?[j] ?? 0)} }
+                return FrequencyColumn(id:i,label:m.groupLabel(name),detail:m.tr("Pooled parent events","分组内合计父门事件"),
+                                       count:rows.reduce(0){$0+$1.count},sizes:counts)
+            }
+        }
+        return visibleRows.map { row in
+            FrequencyColumn(id:row.index,label:frame.samples[row.index].label,detail:frame.samples[row.index].file,
+                            count:row.count,sizes:row.sizes ?? Array(repeating:0,count:options.k))
+        }
+    }
     private var total:Int {link.counts.reduce(0,+)}
     private var selected:Int {f.groups.reduce(0){$0+link.counts[$1]}}
     private var comparison:Bool {f.gate != nil || m.project.clusterReference != nil}
@@ -56,10 +97,25 @@ struct PopulationResults: View {
     }
     private var controls:some View {
         HStack(spacing:13) {
-            Picker(m.tr("Tube","样本"),selection:Binding(get:{f.tube},set:{value in m.refreshPopulation { $0.tube = value }})) {
-                Text(m.tr("All","全部")).tag(nil as Int?)
-                ForEach(options.indices,id:\.self){i in Text(frame.samples[i].label).tag(Optional(i))}
-            }.frame(maxWidth:204)
+            Picker(m.tr("View","查看"),selection:scope) {
+                Text(m.tr("All","全部")).tag(Scope.all)
+                if grouped {
+                    Section(m.tr("Groups","分组")) {
+                        ForEach(sampleGroups,id:\.self){name in Text(m.groupLabel(name)).tag(Scope.group(name))}
+                    }
+                }
+                Section(m.tr("Samples","样本")) {
+                    ForEach(options.indices,id:\.self){i in Text(frame.samples[i].label).tag(Scope.tube(i))}
+                }
+            }.frame(maxWidth:180)
+            if grouped {
+                Picker(m.tr("Color","着色"),selection:Binding(get:{f.bySampleGroup},set:{value in
+                    m.refreshPopulation{$0.bySampleGroup = value}
+                })) {
+                    Text(m.tr("Cluster","聚类簇")).tag(false)
+                    Text(m.tr("Group","按分组")).tag(true)
+                }.fixedSize()
+            }
             Menu {
                 Button(m.tr("Clear reference","清除参照")) {m.refreshPopulation(pin:false)}
                 if m.project.clusterReference != nil {
@@ -140,10 +196,22 @@ struct PopulationResults: View {
                                 }
                             }
                         } label: {Text("UMAP \(index+1)")}.fixedSize()
-                        if link.embedding != nil {AddMapButton(m:m)}
+                        if link.embedding != nil, let map = m.project.embeddings?[index] {
+                            AddMapButton(m:m)
+                            MapExtentPicker(m:m,count:map.details.count,extent:f.extent,compact:true) {value in
+                                m.refreshPopulation{$0.extent = value}
+                            }
+                        }
                         Spacer(minLength:2)
-                        Text((f.groups.isEmpty ? "" : link.highlighted.formatted()+" / ")+link.mapped.formatted())
-                            .supporting().monospacedDigit().help(m.tr("Matched coordinates","有匹配坐标的事件数"))
+                        VStack(alignment:.trailing,spacing:0) {
+                            Text((f.groups.isEmpty ? "" : link.highlighted.formatted()+" / ")+link.mapped.formatted())
+                                .supporting().monospacedDigit().help(m.tr("Matched coordinates","有匹配坐标的事件数"))
+                            if link.outside > 0 {
+                                Button(m.tr("\(link.outside) outside · Show all","图外 \(link.outside) 个 · 全图")) {
+                                    m.refreshPopulation{$0.extent = .full}
+                                }.buttonStyle(.plain).font(.system(size:11)).foregroundStyle(.orange)
+                            }
+                        }.lineLimit(1).minimumScaleFactor(0.8)
                     }.frame(height:26)
                     if let map = m.project.embeddings?[index], !map.current(m.project) {
                         VStack {
@@ -189,7 +257,7 @@ struct PopulationResults: View {
     private var tubeBars:some View {
         ScrollView {
             VStack(spacing:10) {
-                ForEach(run.result.rows,id:\.index) { row in
+                ForEach(visibleRows,id:\.index) { row in
                     let n = f.groups.reduce(0){$0+(row.sizes?[$1] ?? 0)}
                     HStack {
                         Text(frame.samples[row.index].label).lineLimit(1).frame(width:94,alignment:.leading)
@@ -244,7 +312,7 @@ struct PopulationResults: View {
             Button(m.tr("Clear","清空")) {m.refreshPopulation{$0.selectGroups([])}}
                 .buttonStyle(.plain).foregroundStyle(Theme.green).disabled(f.groups.isEmpty)
             if f.groups.isEmpty {
-                Text(m.tr("Shift-click for a range","按住 Shift 连选")).supporting().lineLimit(1)
+                Text(m.tr("⌘ multi-select · Shift range","⌘ 多选 · Shift 连选")).supporting().lineLimit(1)
             } else {
                 Text("\(selected.formatted()) / \(total.formatted()) · \(fraction(selected,total))").monospacedDigit().lineLimit(1)
             }
@@ -253,10 +321,10 @@ struct PopulationResults: View {
             dataMenu(csv:true)
             Divider().frame(height:17)
             Button(m.tr("Pin as reference","固定为参照")) {m.refreshPopulation(pin:true)}
-                .disabled(f.groups.isEmpty)
+                .disabled(f.groups.isEmpty || tasks.contains(.population))
             Button {save = true} label: {
                 Label(m.tr("Create child gate…","创建子门…"),systemImage:"plus")
-            }.buttonStyle(ActionStyle(primary:true)).disabled(f.groups.isEmpty || !run.current(m.project))
+            }.buttonStyle(ActionStyle(primary:true)).disabled(f.groups.isEmpty || !run.current(m.project) || tasks.contains(.population))
                 .help(m.tr("Combine selected groups into one gate under ","将选中的群体合成一个子门，放在 ") + m.gateLabel(options.parent))
                 .sheet(isPresented:$save) { ChildGateDialog(m:m,frame:frame,run:run,f:f) }
         }.padding(.horizontal,16).frame(height:47).background(Theme.background)
@@ -319,9 +387,12 @@ struct PopulationResults: View {
                 Button(m.tr("Copy linear median","复制线性中位数")) {m.copyHeatmap(String(raw))}
                 Button(m.tr("Copy color value","复制色阶值")) {m.copyHeatmap(String(color))}
             }
-        } else {Text("—").frame(width:76)}
+        } else {
+            Button {select(j)} label: {Text("—").frame(width:76,height:28).contentShape(Rectangle())}
+                .buttonStyle(.plain)
+        }
     }
-    private var header:some View {
+    private func header(_ columns:[FrequencyColumn]) -> some View {
         HStack(spacing:4) {
             Text(m.tr("Group","群体")).frame(width:66,alignment:.leading)
             Text(m.tr("Events","事件数")).frame(width:76,alignment:.trailing)
@@ -340,13 +411,13 @@ struct PopulationResults: View {
                         .foregroundStyle(mode == 2 && marker == f.marker ? Theme.green : Theme.ink)
                 }.buttonStyle(.plain).help(m.label(marker) + (options.features.contains(marker) ? "" : m.tr(" · profile only"," · 仅展示")))
             }
-            ForEach(run.result.rows,id:\.index) { row in
-                Text(frame.samples[row.index].label).lineLimit(1).frame(width:92).help(frame.samples[row.index].file)
+            ForEach(columns) { column in
+                Text(column.label).lineLimit(1).frame(width:92).help(column.detail)
             }
         }.font(.system(size:12,weight:.medium)).foregroundStyle(Theme.muted).frame(height:29)
     }
-    private func row(_ j:Int, colors:[Double]) -> some View {
-        let count = link.counts[j], active = f.groups.contains(j)
+    private func row(_ j:Int, colors:[Double], columns:[FrequencyColumn]) -> some View {
+        let count = link.counts[j], active = m.requestedFilter(link).groups.contains(j)
         return HStack(spacing:4) {
             Button {select(j)} label: {
                 HStack(spacing:4) {
@@ -368,21 +439,23 @@ struct PopulationResults: View {
                 }.frame(height:28).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
             ForEach(markers.indices,id:\.self) { i in heatCell(j,i,colors:colors) }
-            ForEach(run.result.rows,id:\.index) { row in
+            ForEach(columns) { row in
                 Button {select(j)} label: {
-                    Text(fraction(row.sizes?[j] ?? 0,row.count)).frame(width:92,height:28).contentShape(Rectangle())
-                }.buttonStyle(.plain).help("\(row.sizes?[j] ?? 0) / \(row.count)")
+                    Text(fraction(row.sizes[j],row.count)).frame(width:92,height:28).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("\(row.sizes[j]) / \(row.count)")
             }
         }.font(.system(size:12)).monospacedDigit().frame(height:28)
             .background(active ? Theme.pale : .white)
+            .overlay(alignment:.leading) {if active {Rectangle().fill(Theme.green).frame(width:3).offset(x:-6).allowsHitTesting(false)}}
     }
     private var table:some View {
         let colors = link.heatmap.colors(run.heatmap,markers:markers)
+        let columns = frequencies
         return ScrollView([.vertical,.horizontal]) {
             LazyVStack(alignment:.leading,spacing:1,pinnedViews:[.sectionHeaders]) {
                 Section {
-                    ForEach(order,id:\.self) { j in row(j,colors:colors[j]) }
-                } header: {header.background(.white)}
+                    ForEach(order,id:\.self) { j in row(j,colors:colors[j],columns:columns) }
+                } header: {header(columns).background(.white)}
             }.padding(.horizontal,18)
         }
     }
@@ -435,7 +508,8 @@ struct PopulationResults: View {
                 .toggleStyle(.checkbox).fixedSize().help(m.tr("Show pooled linear medians","显示全部样本的线性群中位数"))
             Spacer(minLength:0)
             ViewThatFits(in:.horizontal) {
-                Text(m.tr("Tube columns show % of parent","各管显示占父门比例")).fixedSize()
+                Text(f.bySampleGroup ? m.tr("Group % of pooled parent","各组显示占组内父门总数的比例")
+                                    : m.tr("Tube columns show % of parent","各管显示占父门比例")).fixedSize()
                 Color.clear.frame(width:0,height:1)
             }
         }.supporting().padding(.horizontal,17).frame(height:38)
@@ -443,6 +517,21 @@ struct PopulationResults: View {
     var body:some View {
         VStack(spacing:0) {
             controls
+            if f.bySampleGroup, grouped {
+                let colors = LinkedMap.groupColors(link.sampleGroups)
+                ScrollView(.horizontal,showsIndicators:false) {
+                    HStack(spacing:16) {
+                        ForEach(sampleGroups,id:\.self) {name in
+                            Button {scope.wrappedValue = f.sampleGroup == name ? .all : .group(name)} label: {
+                                HStack(spacing:5) {
+                                    Circle().fill(Color(plotRGB:colors[name] ?? 0x89959e)).frame(width:9,height:9)
+                                    Text(m.groupLabel(name)).fontWeight(f.sampleGroup == name ? .bold : .regular)
+                                }
+                            }.buttonStyle(.plain)
+                        }
+                    }.padding(.horizontal,18)
+                }.frame(height:23)
+            }
             Divider()
             GeometryReader { g in
                 VStack(spacing:0) {
@@ -531,7 +620,11 @@ private struct ChildGateDialog:View {
     }
     private var groupNames:String { f.groups.sorted().map(options.group).joined(separator:"+") }
     private var destination:[SummaryRow] {
-        run.result.rows.filter { !singleTube || f.tube == nil || $0.index == f.tube }
+        let names = m.project.groupNames
+        return run.result.rows.filter { row in
+            (!singleTube || f.tube == nil || row.index == f.tube) &&
+                (f.sampleGroup == nil || names[row.index] == f.sampleGroup)
+        }
     }
     private func gateSize(_ row:SummaryRow) -> Int {
         f.groups.reduce(0){$0 + (row.sizes?[$1] ?? 0)}

@@ -17,7 +17,10 @@ private struct AnalysisProgressRow: View {
 
     private var stage: String {
         switch activity.update.stage {
-        case "prepare": return m.tr("Preparing samples and gates…","正在准备样本与门控…")
+        case "start": return m.tr("Starting analysis…","正在启动分析…")
+        case "read": return m.tr("Reading FCS files","读取 FCS 文件")
+        case "prepare": return m.tr("Preparing samples","处理样本数据")
+        case "gates": return m.tr("Evaluating parent gates","计算父门与清洗范围")
         case "sample": return m.tr("Selecting events…","正在选取事件…")
         case "features": return m.tr("Reading channel columns","提取通道数据列")
         case "scale": return m.tr("Preprocessing features…","正在预处理特征…")
@@ -118,7 +121,7 @@ struct Workbench: View {
                 Text("FCS " + s.version); Divider().frame(height:11)
                 Text(m.tr("\(f.channels.count) channels","\(f.channels.count) 个通道")); Divider().frame(height:11)
                 Text(m.modeLabel(m.project)); Divider().frame(height:11)
-                Text(m.mapOpen ? "MLX · Metal" : m.panel == .gating || m.panel == .board ? m.backend : "CPU")
+                Text(m.mapOpen ? "MLX · Metal" : m.panel == .gating ? m.backend : "CPU")
             }
         }.font(.system(size:11.5)).foregroundColor(Theme.muted).frame(height:31).padding(.horizontal,21)
             .background(.white).overlay(alignment:.top) { Rectangle().fill(Theme.border).frame(height:1) }
@@ -129,7 +132,7 @@ struct Workbench: View {
             Group {
                 if m.panel == .board {
                     BoardView(m:m)
-                } else if m.panel != .gating, m.frame?.hasPendingSamples == true {
+                } else if ![Panel.gating,.umap,.clusters].contains(m.panel), m.frame?.hasPendingSamples == true {
                     PendingTubeSummary(tasks:m.calculations,m:m)
                 } else if let f = m.frame, m.panel == .layout {
                     FigureLayout(m:m,frame:f)
@@ -175,7 +178,10 @@ struct Workbench: View {
             .dropDestination(for:URL.self) { urls,_ in
                 guard !m.importing, !urls.isEmpty, m.busy == nil else { return false }
                 if urls.count == 1, ["cytorhytm","wsp"].contains(urls[0].pathExtension.lowercased()) { m.open(urls[0]) }
-                else if m.panel == .board { return m.boardDrop(urls) }
+                else if m.panel == .board {
+                    guard urls.allSatisfy({$0.isFileURL && $0.pathExtension.lowercased() == "fcs"}) else {return false}
+                    m.add(urls.filter{!m.project.paths.contains($0.path)})
+                }
                 else { m.add(urls) }
                 return true
             } isTargeted: { targeted = $0 }

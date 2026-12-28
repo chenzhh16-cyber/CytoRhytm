@@ -413,6 +413,9 @@ struct OverlayStyle:Codable,Hashable {
     var layers:[PlotLayer]
     var fill = true
 }
+enum MapExtent:String, Codable, CaseIterable {
+    case automatic, full, central998, central98, central95
+}
 struct MapFilter: Codable, Hashable {
     static let byCluster = "\u{0}cluster"
     static let byGroup = "\u{0}group"
@@ -429,6 +432,12 @@ struct MapFilter: Codable, Hashable {
     }
     var gate: String?
     var zoomed = false
+    // Preserve full and 99.8% framing in existing saved figures.
+    var framing: MapExtent?
+    var extent: MapExtent {
+        get { zoomed ? framing ?? .central998 : .full }
+        set { zoomed = newValue != .full; framing = zoomed ? newValue : nil }
+    }
 }
 
 // The detector pair remains available when switching back from a projection.
@@ -870,12 +879,13 @@ struct Project: Codable, Equatable {
                 let f = map.filter
                 guard f.x != f.y, doc.scales[f.x] != nil,doc.scales[f.y] != nil,
                       f.channel.isEmpty || doc.scales[f.channel] != nil,
-                      f.group == nil || (f.tube == nil && map.groups == nil && map.gateOnly != true),
+                      f.group == nil || (f.tube == nil && map.gateOnly != true),
                       f.tube.map(doc.paths.indices.contains) != false,
                       map.gateOnly != true || (f.gate != nil && f.tube != nil && map.groups == nil),
                       (0...max(doc.paths.count,65)).contains(map.legendSlots),
                       map.groups?.allSatisfy({(0..<64).contains($0)}) != false,
-                      (f.color == MapFilter.byCluster) == (map.cluster != nil)
+                      map.groups == nil || f.color == MapFilter.byCluster || f.color == MapFilter.byGroup,
+                      (f.color == MapFilter.byCluster || map.groups != nil) == (map.cluster != nil)
                 else {throw Failure("Invalid UMAP source")}
             }
         }

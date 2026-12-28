@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from uuid import uuid4
 import os
@@ -15,7 +16,7 @@ from time import monotonic
 import numpy as np
 from flowutils import transforms
 
-from .cache import ColumnCache, config_key as _config_key, ram
+from .cache import ColumnCache, GateSnapshot, config_key as _config_key, ram, worker_budget
 from .analysis import prepare, _compensate, adjust
 from .fcs import AnalysisError, align, read_sample
 from .gates import gate_column, populations, statistics
@@ -268,6 +269,8 @@ def read_keys(keys, previous, reader, *, progress=None):
     samples = previous.copy()
     if not missing:
         return samples
+    if progress:
+        progress("read", 0, len(missing))
     def read(key):
         try:
             return reader(key[0])
@@ -288,6 +291,35 @@ def read_keys(keys, previous, reader, *, progress=None):
     return samples
 
 
+def _preparation_key(plan, sample):
+    return _config_key([plan.get("per_sample", {}).get(sample.id, plan["compensation"]),
+                        plan["transforms"], plan.get("time_axes", {}).get(sample.id)])
+
+
+def _gate_path(gates, parent):
+    """Keep the requested population and its ancestors in source order."""
+    if parent == "All":
+        return []
+    path = []
+    for gate in reversed(gates):
+        if gate["id"] == parent:
+            path.append(gate)
+            parent = gate.get("parent", "All")
+            if parent == "All":
+                return path[::-1]
+    raise AnalysisError("样本或父门无效")
+
+
+@dataclass(frozen=True)
+class AnalysisView:
+    directory: Path
+    panel: object
+    prepared: tuple
+    columns: ColumnCache
+    masks: tuple
+    slots: dict
+
+
 @dataclass
 class Session:
     directory: Path
@@ -305,12 +337,16 @@ class Session:
     initial_axis: object = None
     views: OrderedDict = field(default_factory=OrderedDict)
     rule_keys: tuple = ()
+    training_scope: tuple | None = None
+    umap_cache: dict = field(default_factory=dict)
+    gate_store: Path | None = None
 
     def cache_columns(self):
         # Bounded per-session cache. Skip transforms on unused channels, especially
         # on first load of an unmixed panel with many fluorescence parameters.
         session = weakref.proxy(self)
         self.views.clear()
+        self.umap_cache.clear()
 
         def lookup(index, name, scale):
             return gate_column(session.prepared[index], name, scale_rule(scale))
@@ -329,7 +365,7 @@ class Session:
         self.columns = lookup
         self.initial_axis = initial_axis
 
-    def compute(self, index, gates, exclusion=None, *, packed=False, previous=None):
+    def compute(self, index, gates, exclusion=None, *, packed=False, previous=None, snapshot=None, axis_pool=None):
         def scale_name(rule):
             if rule is None:
                 return "linear"
@@ -343,18 +379,104 @@ class Session:
         def subset(name, rule, rows):
             return self.columns.subset(index, name, scale_name(rule), rows)
         return populations(self.prepared[index], gates, column=get, subset=subset, exclusion=exclusion,
-                           packed=packed, previous=previous)
+                           packed=packed, previous=previous, snapshot=snapshot, axis_pool=axis_pool)
 
 
     def loaded_samples(self):
         return dict(zip(self.key, self.panel.samples)) if self.key else {}
 
-    def evaluate(self, project, *, loaded=None, progress=None, deferred=None, worker_limit=4):
+    def _loaded_slots(self, subset):
+        """Resolve original tubes without shrinking or renumbering a warm panel."""
+        if not self.masks or len(self.masks) != len(self.panel.samples):
+            return None
+        by_source = {key: i for i, key in enumerate(self.key)}
+        try:
+            slots = [by_source[source_key(Path(p))] for p in subset["paths"]]
+        except (KeyError, OSError):
+            return None
+        if len(set(slots)) != len(slots):
+            return None
+        plan = self._validated_plan(subset)
+        for slot, sha in zip(slots, subset["fingerprints"]):
+            sample = self.panel.samples[slot]
+            if sample.fingerprint != sha:
+                raise AnalysisError("原始文件指纹已变化，已阻止复用旧门")
+            if self.base[slot] != _preparation_key(plan, sample):
+                return None
+        return slots, plan
+
+    def _refresh_paths(self, slots, plan, parent, progress):
+        # Deferred tubes may still use older rules than the active tube.
+        # Compare only the requested ancestry, including its axis transforms.
+        rules, filters, keys = list(self.rules), list(self.exclusions), list(self.rule_keys)
+        changed = []
+        for i in slots:
+            sid = self.panel.samples[i].id
+            path = plan.get("sample_gates", {}).get(sid, plan["gates"])
+            exclusion = plan.get("exclusions", {}).get(sid)
+            key = _config_key(path), _config_key(exclusion)
+            if (parent in self.masks[i] and self.rule_keys[i][1] == key[1]
+                    and _config_key(_gate_path(self.rules[i], parent)) == key[0]):
+                continue
+            rules[i], filters[i], keys[i] = path, exclusion, key
+            changed.append(i)
+        if changed:
+            self._gate_batch(changed, tuple(rules), tuple(filters), tuple(keys), progress, publish=False)
+
+    def analysis_view(self, project, indices, parent, progress=None, *, linking=False):
+        paths, hashes = project["paths"], project["fingerprints"]
+        if (not indices or any(type(i) is not int or not 0 <= i < len(paths) for i in indices)
+                or list(indices) != sorted(set(indices)) or len(hashes) != len(paths)):
+            raise AnalysisError("样本或父门无效")
+        selected = [hashes[i] for i in indices]
+        subset = dict(project, selected=0, focus=parent, paths=[paths[i] for i in indices],
+                      fingerprints=selected)
+        for key in ("wspTime", "wspMatrices", "exclusions", "tubeGates"):
+            if key in project:
+                subset[key] = {sha:project[key][sha] for sha in selected if sha in project[key]}
+        overrides = subset.get("tubeGates", {})
+        subset["gates"] = (_gate_path(project["gates"], parent)
+                           if any(sha not in overrides for sha in selected) else [])
+        for sha, strategy in overrides.items():
+            overrides[sha] = dict(strategy, gates=_gate_path(strategy["gates"], parent))
+        # A link after deletion of the entire strategy should drop its old path.
+        cleared = linking and not project["gates"] and not project.get("tubeGates")
+        cached = None if cleared else self._loaded_slots(subset)
+        if cached is None:
+            self.evaluate(subset, progress=progress, publish=False)
+            loaded = range(len(indices))
+        else:
+            loaded, plan = cached
+            self._refresh_paths(loaded, plan, parent, progress)
+        if any(parent not in self.masks[i] for i in loaded):
+            raise AnalysisError("样本或父门无效")
+        # Only the first link following a fit shares that fit's parent. Later
+        # highlights must remain readable even if the old gate was deleted.
+        self.training_scope = (tuple(indices), "All" if linking else parent, tuple(hashes))
+        # Never renumber output keys or cluster rows, even for non-contiguous selections.
+        masks = [None] * len(paths)
+        slots = dict(zip(indices, loaded))
+        for i, slot in slots.items():
+            masks[i] = self.masks[slot]
+        return AnalysisView(self.directory, self.panel, self.prepared, self.columns, tuple(masks), slots)
+
+    def _validated_plan(self, project):
+        if project.get("schema") not in (2, 3):
+            raise AnalysisError("不支持此项目版本")
+        if project["x"] == project["y"] or any(project[k] not in self.panel.detectors for k in ("x", "y")):
+            raise AnalysisError("请指定面板中的两个不同通道")
+        return plan_for(project, self.panel.detectors)
+
+    def evaluate(self, project, *, loaded=None, progress=None, deferred=None, worker_limit=6, publish=True):
+        self.training_scope = None
         if project.get("schema") not in (2, 3):
             raise AnalysisError("不支持此项目版本")
         paths = [Path(p) for p in project["paths"]]
         if not paths or not all(p.is_file() and p.suffix.lower() == ".fcs" for p in paths):
             raise AnalysisError("找不到原始 FCS，请恢复到保存项目时的位置后重试")
+        selected = project["selected"]
+        if not 0 <= selected < len(paths):
+            raise AnalysisError("找不到项目选中的样本")
         key = tuple(map(source_key, paths))
         if loaded is not None and tuple(loaded) != key:
             raise AnalysisError("导入期间原始 FCS 已改变，请重新导入")
@@ -362,7 +484,13 @@ class Session:
             # Keep already verified files in memory when appending a batch. Never
             # reuse prepared columns across a reorder or a changed file.
             previous = self.loaded_samples() if loaded is None else loaded
-            verified = read_keys(key, previous, read_sample)
+            def read(path):
+                if path == paths[selected]:
+                    axes = (project["x"] or "FSC-A", project["y"] or "SSC-A")
+                    return read_sample(path, preload=axes)
+                return read_sample(path)
+
+            verified = read_keys(key, previous, read, progress=progress)
             for k in key:
                 if isinstance(verified[k], AnalysisError):
                     raise verified[k]
@@ -377,8 +505,6 @@ class Session:
         known = project["fingerprints"]
         if len(known) > len(samples) or any(k != s.fingerprint for k, s in zip(known, samples)):
             raise AnalysisError("原始文件指纹已变化，已阻止复用旧门")
-        if not 0 <= project["selected"] < len(samples):
-            raise AnalysisError("找不到项目选中的样本")
         if not project["x"] and not project["y"] and not known and not project["gates"]:
             names = self.panel.detectors
             project["x"] = "FSC-A" if "FSC-A" in names else names[0]
@@ -388,27 +514,28 @@ class Session:
             project["y"] = "SSC-A" if "SSC-A" in available else available[0]
             for j, channel in enumerate(samples[0].channels):
                 project["scales"].setdefault(channel.detector, initial_scale(samples[0], j))
-        if project["x"] == project["y"] or any(project[k] not in self.panel.detectors for k in ("x", "y")):
-            raise AnalysisError("请指定面板中的两个不同通道")
-        plan = plan_for(project, self.panel.detectors)
-        base = _config_key([plan["compensation"], plan.get("per_sample"), plan["transforms"],
-                            plan.get("time_axes")])
+        plan = self._validated_plan(project)
+        base = tuple(_preparation_key(plan, s) for s in samples)
         if not self.prepared or self.base != base or len(self.prepared) != len(samples):
-            changing = not self.prepared or self.base != base
+            changing = not self.prepared or self.base != base[:len(self.prepared)]
             kept = () if changing else self.prepared
+            total = len(samples) - len(kept)
+            if progress:
+                progress("prepare", 0, total)
             def prepare_sample(i, s):
+                result = prepare(s, plan.get("per_sample",{}).get(s.id,plan["compensation"]), plan["transforms"],
+                                 time_axis=plan.get("time_axes",{}).get(s.id))
                 if progress:
-                    progress("prepare", i + 1, len(samples))
-                return prepare(s, plan.get("per_sample",{}).get(s.id,plan["compensation"]), plan["transforms"],
-                               time_axis=plan.get("time_axes",{}).get(s.id))
+                    progress("prepare", i + 1 - len(kept), total)
+                return result
             self.prepared = kept + tuple(prepare_sample(i, samples[i]) for i in range(len(kept), len(samples)))
+            self.base = base
             if changing:
-                self.base, self.masks = base, ()
+                self.masks = ()
                 self.cache_columns()
         rules = tuple(plan.get("sample_gates", {}).get(s.id, plan["gates"]) for s in samples)
         # Editing an isolated tube should not invalidate every other population.
         filters = tuple(plan.get("exclusions", {}).get(s.id) for s in samples)
-        selected = project["selected"]
         self.columns.active = selected
         shared = _config_key(plan["gates"])
         keys = tuple((shared if rule is plan["gates"] else _config_key(rule), _config_key(filters[i]))
@@ -425,41 +552,53 @@ class Session:
                 keys = tuple(self.rule_keys[i] if i in deferred else key for i, key in enumerate(keys))
         order = [selected] + [i for i in range(len(samples)) if i != selected]
         pending = [i for i in order if i >= len(self.masks) or self.rule_keys[i] != keys[i]]
-        results = list(self.masks) + [None] * (len(samples)-len(self.masks))
-
-        def compute_tube(i):
-            old = self.masks[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1] else None
-            return self.compute(i, rules[i], filters[i], packed=True, previous=old)
-
-        # Only independent tubes run concurrently. Never publish a partially
-        # updated panel or change source row order if a worker fails.
         if pending:
-            largest = max(len(samples[i].raw) for i in pending)
-            workers = min(len(pending), worker_limit, max(1,(os.cpu_count() or 2)//2),
-                          max(1, ram() // max(1, largest * 1024)))
-            if workers > 1 and largest >= 20000:
-                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tube") as pool:
-                    for done, (i, result) in enumerate(zip(pending, pool.map(compute_tube, pending)),1):
-                        results[i] = result
-                        if progress:
-                            progress("gates", done, len(pending))
-            else:
-                for done, i in enumerate(pending,1):
-                    if progress:
-                        progress("gates", done, len(pending))
-                    results[i] = compute_tube(i)
-            masks = tuple(results)
-            self.summaries = tuple(self.summaries[i] if i < len(self.masks) and self.masks[i] is mask
-                                   else list(statistics(mask, rules[i])) for i, mask in enumerate(masks))
-            self.stat_cache = tuple(self.stat_cache[i] if i < len(self.masks) else OrderedDict()
-                                    for i in range(len(masks)))
-            self.extrema = tuple(self.extrema[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1]
-                                 else {} for i in range(len(masks)))
-            self.exclusions = deepcopy(filters)
-            self.masks, self.rules, self.rule_keys = masks, deepcopy(rules), keys
+            self._gate_batch(pending, rules, filters, keys, progress, worker_limit, publish)
         if project["focus"] not in self.masks[project["selected"]]:
             raise AnalysisError("项目选中的门不存在")
         return plan
+
+    def _gate_batch(self, pending, rules, filters, keys, progress, worker_limit=6, publish=True):
+        results = list(self.masks) + [None] * (len(self.panel.samples)-len(self.masks))
+
+        def compute_tube(i):
+            old = self.masks[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1] else None
+            snapshot = None
+            if self.gate_store is not None and (rules[i] or filters[i]):
+                snapshot = GateSnapshot(self.gate_store, self.prepared[i], filters[i], rules[i])
+            result = self.compute(i, rules[i], filters[i], packed=True, previous=old, snapshot=snapshot,
+                                  axis_pool=axis_pool)
+            if not publish and old is not None and rules[i]:
+                # Keep at most one full index across path-only revisions. A
+                # later render can still reuse siblings with matching lineage.
+                result.full_rules = old.full_rules if old.full_rules is not None else old.by_rule
+            if snapshot is not None and publish:
+                snapshot.publish(result)
+            return result
+
+        # Reserve a free thread before allowing a tube to wait on a second
+        # axis in the same pool. Keep result publication in request order.
+        if progress:
+            progress("gates", 0, len(pending))
+        largest = max(len(self.prepared[i].values) for i in pending)
+        workers = min(2 * len(pending), worker_budget(largest, worker_limit))
+        parallel = workers > 1 and largest >= 20000
+        with (ThreadPoolExecutor(workers, thread_name_prefix="tube") if parallel else nullcontext()) as pool:
+            axis_pool = pool if workers > len(pending) else None
+            compute = pool.map if pool and len(pending) > 1 else map
+            for done, (i, result) in enumerate(zip(pending, compute(compute_tube, pending)), 1):
+                results[i] = result
+                if progress:
+                    progress("gates", done, len(pending))
+        masks = tuple(results)
+        self.summaries = tuple(self.summaries[i] if i < len(self.masks) and self.masks[i] is mask
+                               else list(statistics(mask, rules[i])) for i, mask in enumerate(masks))
+        self.stat_cache = tuple(self.stat_cache[i] if i < len(self.masks) else OrderedDict()
+                                for i in range(len(masks)))
+        self.extrema = tuple(self.extrema[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1]
+                             else {} for i in range(len(masks)))
+        self.exclusions = deepcopy(filters)
+        self.masks, self.rules, self.rule_keys = masks, deepcopy(rules), keys
 
     def summary(self, i):
         s = self.panel.samples[i]
@@ -495,9 +634,9 @@ class Session:
         points.tofile(self.directory / "matrix.f32")
         return dict(axes=axes,count=len(indices),total=total)
 
-    def execute(self, command, project, draft=None, *, point_tokens=None, selected_only=False):
+    def execute(self, command, project, draft=None, *, point_tokens=None, selected_only=False, progress=None):
         deferred = set() if selected_only and command in ("render", "preview") else None
-        plan = self.evaluate(project, deferred=deferred, worker_limit=1 if command == "summaries" else 4)
+        plan = self.evaluate(project, deferred=deferred, progress=progress)
 
         def summaries():
             rows = [self.summary(i) for i in range(len(self.prepared))]
@@ -568,20 +707,31 @@ class Session:
             else:
                 info = plot_axis(col, valid, scale, limits=ranges.get(name))
             axes.append(info)
-            # Clip only a detached display buffer. Log-invalid events belong
-            # on the lower rail even when the manual minimum is below 1.
-            shown = col[mask]
+            # Clip only detached display blocks, keeping the scratch space
+            # independent of the number of events in a full-tube scatter.
             low, high = info["low"], info["high"]
-            outside |= (shown < low) | (shown > high)
+            values = col if count == len(col) else col[mask]
             if valid is not None:
-                invalid = ~valid[mask]
-                outside |= invalid
-                shown[invalid] = low
-            np.clip(shown, low, high, out=shown)
+                valid = valid if count == len(col) else valid[mask]
             if i == 0:
-                histogram = np.histogram(shown, bins=HISTOGRAM_BINS, range=(low, high))[0].tolist()
+                bins = np.zeros(HISTOGRAM_BINS, dtype=np.int64)
+            for first in range(0, count, 131072):
+                rows = slice(first, first + 131072)
+                block = values[rows]
+                outside[rows] |= (block < low) | (block > high)
+                shown = np.clip(block, low, high)
+                if valid is not None:
+                    invalid = ~valid[rows]
+                    outside[rows] |= invalid
+                    shown[invalid] = low
+                if i == 0:
+                    bins += np.histogram(shown, bins=HISTOGRAM_BINS, range=(low, high))[0]
+                shown -= low
+                shown /= high - low
+                points[rows, i] = shown
+            if i == 0:
+                histogram = bins.tolist()
                 histogram_piled = int(outside.sum())
-            points[:, i] = (shown - low) / (high - low)
         points.tofile(self.directory / "points.f32")
         result = dict(axes=axes, histogram=histogram, count=count, pointCount=len(points),
                     piled=int(outside.sum()), histogramPiled=histogram_piled,
@@ -620,28 +770,32 @@ class Session:
             self.evaluate(project)
             return saved_medians(self, message["analysis"], include_heat=message["command"] == "markerHeatmap")
         if message["command"] == "report":
-            if progress and message["analysis"]["kind"] == "clusters":
-                progress("prepare")
             from .explore import analyze
-            self.evaluate(project)
+            opts = message["analysis"]
+            if opts["kind"] == "clusters":
+                view = self.analysis_view(project, opts["indices"], opts["parent"], progress)
+            else:
+                self.evaluate(project)
+                view = self
             if "prototype" in message:
-                message["analysis"]["prototype"] = message["prototype"]
-            return analyze(self, message["analysis"], project["scales"], progress=progress)
+                opts["prototype"] = message["prototype"]
+            return analyze(view, opts, project["scales"], progress=progress)
         if message["command"] in ("umap", "link"):
-            if progress and message["command"] == "umap":
-                progress("prepare")
             from . import reduction
             if message["command"] == "umap":
-                self.evaluate(project)
-                return reduction.fit(self, message["options"], progress=progress)
+                opts = message["options"]
+                view = self.analysis_view(project, opts["indices"], opts["parent"], progress)
+                return reduction.fit(view, opts, progress=progress, cache=self.umap_cache)
             return reduction.link(self, project, message)
         return self.execute(message["command"], project, message.get("draft"),
-                            point_tokens=message.get("pointTokens"), selected_only=message.get("selectedOnly") is True)
+                            point_tokens=message.get("pointTokens"), selected_only=message.get("selectedOnly") is True,
+                            progress=progress)
 
 
-def progress_reporter(serial):
+def progress_reporter(serial, stream=None):
     # MLX diagnostics are redirected during fitting. Keep the original protocol pipe.
-    stream = sys.stdout
+    if stream is None:
+        stream = sys.stdout
     last = 0.
     previous = None
 
@@ -662,21 +816,26 @@ def progress_reporter(serial):
 
 
 def main():
-    session = Session(Path(sys.argv[1]))
+    # Native libraries can bypass redirect_stdout and write to descriptor 1.
+    # Reserve a separate descriptor for the JSON protocol, including progress.
+    protocol = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    session = Session(Path(sys.argv[1]), gate_store=Path(sys.argv[2]) if len(sys.argv) > 2 else None)
     for line in sys.stdin.buffer:
         req = {}
         try:
             req = json.loads(line, object_pairs_hook=_unique_keys)
             # Older callers expect exactly one response line per request.
             requested = ((req.get("wspProgress") is True and req.get("command") == "wsp") or
-                         (req.get("analysisProgress") is True and req.get("command") in ("umap", "report")))
-            progress = progress_reporter(req["serial"]) if requested else None
+                         (req.get("analysisProgress") is True and req.get("command") in ("umap", "report", "summaries")))
+            progress = progress_reporter(req["serial"], protocol) if requested else None
             result = session.dispatch(req, progress=progress)
             response = dict(protocol=PROTOCOL, serial=req["serial"], **result)
             text = json.dumps(response, ensure_ascii=False, allow_nan=False)
         except Exception as exc:
-            text = json.dumps(dict(protocol=PROTOCOL, serial=req.get("serial", -1), error=str(exc)))
-        print(text, flush=True)
+            text = json.dumps(dict(protocol=PROTOCOL, serial=req.get("serial", -1),
+                                   error=str(exc).strip() or type(exc).__name__))
+        print(text, file=protocol, flush=True)
 
 
 if __name__ == "__main__":

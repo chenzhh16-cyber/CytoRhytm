@@ -4,9 +4,17 @@ import CoreGraphics
 struct PopulationFilter: Equatable {
     var x, y, marker: String
     var tube: Int?
+    var sampleGroup: String?
+    var bySampleGroup = false
     var groups = Set<Int>()
     var gate: String?
+    var extent: MapExtent = .automatic
     private(set) var anchor:Int?
+
+    func includes(_ i:Int, names:[String]) -> Bool {
+        if let tube {return tube == i}
+        return sampleGroup == nil || names[i] == sampleGroup
+    }
 
     mutating func selectGroups(_ selection:Set<Int>) {
         groups = selection
@@ -20,25 +28,35 @@ struct PopulationFilter: Equatable {
             return
         }
         anchor = group
-        if marker != nil && !command {
-            if !groups.contains(group) {groups = [group]}
-        } else if !groups.insert(group).inserted {groups.remove(group)}
+        if !command {groups = [group]}
+        else if !groups.insert(group).inserted {groups.remove(group)}
     }
 }
 
 // All counts and original channels use the full parent. Only the UMAP image is sampled.
 struct PopulationLink {
-    let id: UUID, filter: PopulationFilter
+    let id: UUID
+    private(set) var filter: PopulationFilter
     let heatmap:PhenotypeHeatmap
     let source: Data
-    let scatter, embedding: CGImage?
-    let counts, hits, comparable, preview: [Int]
-    let totalReference, mapped, highlighted: Int
+    let scatter: CGImage?
+    let counts, hits, comparable: [Int]
+    let totalReference: Int
+    private let map: Embedding?
+    private let mapGroups: [Int]
+    let sampleGroups:[String]
+    private(set) var embedding: CGImage?
+    private(set) var preview = [Int]()
+    private(set) var mapped = 0, highlighted = 0, outside = 0
     let parentHistogram, histogram: [Int]
 
     static func make(_ doc: Project, filter f: PopulationFilter, previous: PopulationLink?,
                      bridge: Bridge, token: Int) throws -> Self {
         guard let run = doc.cluster, let data = run.result.assignments else { throw Failure("Missing cluster data") }
+        let names = doc.groupNames
+        let allowed = names.indices.map {f.includes($0,names:names)}
+        let palette = LinkedMap.groupColors(names)
+        let tubeColors = names.map {palette[$0]!}
         let heatmap:PhenotypeHeatmap
         if let previous, previous.id == run.id {heatmap = previous.heatmap}
         else {
@@ -73,9 +91,9 @@ struct PopulationLink {
         let colors = (1...run.options.k).map(LinkedMap.clusterColor)
         let side = LinkedMap.size
         var pixels = Array(repeating:UInt32(0xffffff),count:side*side)
-        var counts = Array(repeating:0,count:colors.count), hits = counts, comparable = counts, preview = counts
+        var counts = Array(repeating:0,count:colors.count), hits = counts, comparable = counts
         var background = Array(repeating:0,count:64), bins = background
-        var totalReference = 0, mapped = 0, highlighted = 0
+        var totalReference = 0
         data.withUnsafeBytes { raw in
             let a = raw.bindMemory(to:UInt32.self)
             source.withUnsafeBytes { values in
@@ -86,7 +104,7 @@ struct PopulationLink {
                     // Sorted sample/row keys. Compare only events observed in both runs.
                     for i in 0..<(a.count/3) {
                         let tube = a[3*i], row = a[3*i+1], g = Int(a[3*i+2])
-                        if let only = f.tube, Int(tube) != only {continue}
+                        if !allowed[Int(tube)] {continue}
                         counts[g] += 1
                         if f.gate != nil && !v.isEmpty {
                             comparable[g] += 1
@@ -107,37 +125,64 @@ struct PopulationLink {
                 }
                 if !v.isEmpty {
                     for i in LinkedMap.drawOrder(a.count/3) {
-                        if let only = f.tube, Int(a[3*i]) != only {continue}
+                        let tube = Int(a[3*i])
+                        if !allowed[tube] {continue}
                         let g = Int(a[3*i+2]), p = SIMD2(v[4*i],v[4*i+1])
                         let dim = !f.groups.isEmpty && !f.groups.contains(g)
-                        LinkedMap.dot(&pixels,p,dim ? 0xdce2e4 : colors[g],dim)
+                        let color = f.bySampleGroup ? tubeColors[tube] : colors[g]
+                        LinkedMap.dot(&pixels,p,dim ? 0xdce2e4 : color,dim)
                     }
                 }
             }
         }
         let scatter = source.isEmpty ? nil : try LinkedMap.bitmap(pixels)
-        var embedding: CGImage?
-        if let index = doc.embeddingIndex, let map = doc.embeddings?[index], map.current(doc), run.residual == doc.residual {
-            let groups = try LinkedMap.currentLabels(map,doc,bridge:bridge,token:token)
-            let coords = try LinkedMap.normalize(map,zoomed:false)
-            pixels = Array(repeating:0xffffff,count:side*side)
-            map.keys.withUnsafeBytes { raw in
-                let ids = raw.bindMemory(to:UInt32.self)
-                for i in LinkedMap.drawOrder(groups.count) where groups[i] > 0 {
-                    if let only = f.tube, Int(ids[2*i]) != only {continue}
-                    let g = groups[i]-1, dim = !f.groups.isEmpty && !f.groups.contains(g)
-                    mapped += 1
-                    preview[g] += 1
-                    if f.groups.contains(g) { highlighted += 1 }
-                    LinkedMap.dot(&pixels,coords[i],dim ? 0xdce2e4 : colors[g],dim)
-                }
-            }
-            if mapped > 0 { embedding = try LinkedMap.bitmap(pixels) }
+        let map = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
+        let active = run.residual == doc.residual && map?.current(doc) == true ? map : nil
+        let groups: [Int]
+        if let previous, previous.id == run.id, previous.map == active, run.current(doc) {
+            groups = previous.mapGroups
+        } else {
+            groups = try active.map {try LinkedMap.currentLabels($0,doc,bridge:bridge,token:token)} ?? []
         }
-        return Self(id:run.id,filter:f,heatmap:heatmap,source:source,scatter:scatter,embedding:embedding,
-                    counts:counts,hits:hits,comparable:comparable,preview:preview,totalReference:totalReference,
-                    mapped:mapped,highlighted:highlighted,parentHistogram:background,histogram:bins)
+        var link = Self(id:run.id,filter:f,heatmap:heatmap,source:source,scatter:scatter,
+                        counts:counts,hits:hits,comparable:comparable,totalReference:totalReference,
+                        map:active,mapGroups:groups,sampleGroups:names,parentHistogram:background,histogram:bins)
+        try link.reframe(f.extent)
+        return link
     }
+
+    // View changes only visit the embedded rows, even for a multi-million-event
+    // clustering. Count matched rows before clipping so UMAP N remains stable.
+    mutating func reframe(_ extent:MapExtent) throws {
+        guard let map else {return}
+        filter.extent = extent
+        let coords = try LinkedMap.normalize(map,extent:extent)
+        let colors = (1...counts.count).map(LinkedMap.clusterColor)
+        let allowed = sampleGroups.indices.map {filter.includes($0,names:sampleGroups)}
+        let palette = LinkedMap.groupColors(sampleGroups)
+        let tubeColors = sampleGroups.map {palette[$0]!}
+        var pixels = Array(repeating:UInt32(0xffffff),count:LinkedMap.size * LinkedMap.size)
+        mapped = 0; highlighted = 0; outside = 0
+        preview = Array(repeating:0,count:counts.count)
+        map.keys.withUnsafeBytes { raw in
+            let ids = raw.bindMemory(to:UInt32.self)
+            for i in LinkedMap.drawOrder(mapGroups.count) where mapGroups[i] > 0 {
+                let tube = Int(ids[2*i])
+                if !allowed[tube] {continue}
+                let g = mapGroups[i]-1, selected = filter.groups.contains(g)
+                mapped += 1
+                preview[g] += 1
+                if selected {highlighted += 1}
+                let p = coords[i]
+                guard p.x >= 0, p.y >= 0, p.x <= 1, p.y <= 1 else {outside += 1; continue}
+                let dim = !filter.groups.isEmpty && !selected
+                let color = filter.bySampleGroup ? tubeColors[tube] : colors[g]
+                LinkedMap.dot(&pixels,p,dim ? 0xdce2e4 : color,dim)
+            }
+        }
+        embedding = mapped > 0 ? try LinkedMap.bitmap(pixels) : nil
+    }
+
 }
 
 extension ClusterRun {

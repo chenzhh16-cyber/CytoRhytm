@@ -177,17 +177,19 @@ def gate_column(prepared, name, transform, *, rows=slice(None)):
     return result, None
 
 
-def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusion=None, packed=False, previous=None):
+def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusion=None, packed=False,
+                previous=None, snapshot=None, axis_pool=None):
     if not isinstance(gates, list):
         raise AnalysisError("gates 需要按父门在前排列的数组")
     channels = prepared.sample.detectors
     from .cleaning import retained
     if packed:
         masks = Masks(len(prepared.values))
-        if previous is None:
+        root = previous.records["All"] if previous is not None else snapshot.get("All") if snapshot else None
+        if root is None:
             masks.add("All", retained(prepared, exclusion))
         else:
-            masks.records["All"] = previous.records["All"]
+            masks.records["All"] = root
     else:
         masks = {"All": retained(prepared, exclusion)}
     absent = set()
@@ -202,16 +204,34 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
     # Scoped arrays live for this evaluation only. Share them across siblings,
     # including quadrants, but never key the full-column cache by a row subset.
     scoped = {}
-    def values(axis, transform, parent, rows):
-        if rows is None:
-            return column(axis, transform) if column else gate_column(prepared, axis, transform)
-        key = parent, axis, config_key(transform)
-        if key not in scoped:
+    def load(axis, transform, rows):
+        # NumPy error state is thread-local.
+        with np.errstate(over="raise", invalid="raise"):
+            if rows is None:
+                return column(axis, transform) if column else gate_column(prepared, axis, transform)
             cached = subset(axis, transform, rows) if subset else None
-            if len(scoped) >= 8:
-                scoped.pop(next(iter(scoped)))
-            scoped[key] = cached if cached is not None else gate_column(prepared, axis, transform, rows=rows)
-        return scoped[key]
+            return cached if cached is not None else gate_column(prepared, axis, transform, rows=rows)
+
+    def pair(axes, transforms, parent, rows):
+        # Only the tube owner mutates scoped and masks. A spare worker may
+        # transform the second independent axis while we compute the first.
+        args = [(a, transforms.get(a), rows) for a in axes]
+        keys = [(parent, a, config_key(t)) for a, t, _ in args] if rows is not None else [None, None]
+        future = None
+        if (axis_pool is not None and (rows is None or len(rows) >= 4096)
+                and all(k not in scoped for k in keys)
+                and all(isinstance(t, dict) and t.get("kind") in ("logicle", "wsp") for _, t, _ in args)):
+            future = axis_pool.submit(load, *args[1])
+        for j, key in enumerate(keys):
+            if key in scoped:
+                yield scoped[key]
+                continue
+            result = future.result() if j and future is not None else load(*args[j])
+            if key is not None:
+                if len(scoped) >= 8:
+                    scoped.pop(next(iter(scoped)))
+                scoped[key] = result
+            yield result
 
     for rule in gates:
         if not isinstance(rule, dict) or not all(isinstance(rule.get(k), str)
@@ -236,6 +256,11 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
             key = masks.reuse(name, parent, rule, previous)
             if name in masks:
                 continue
+            if snapshot is not None:
+                record = snapshot.get(name)
+                if record is not None:
+                    masks.records[name] = masks.by_rule[key] = record
+                    continue
         if rule["kind"] == "membership":
             # A frozen set can be absent from a tube, e.g. one appended after the fit.
             # Never count such a set (or its descendants) as an observed zero.
@@ -266,7 +291,7 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
             with np.errstate(over="raise", invalid="raise"):
                 # The WSP acquisition-start correction needs the entire tube.
                 rows = parent_rows(parent) if parent != "All" and not rule.get("wspTimeEdge") else None
-                (x, vx), (y, vy) = (values(a, transforms.get(a), parent, rows) for a in axes)
+                (x, vx), (y, vy) = pair(axes, transforms, parent, rows)
                 inside = _inside(rule, x, y, prepared.time_axis)
                 if vx is not None and rule["kind"] != "rangeY":
                     inside &= vx

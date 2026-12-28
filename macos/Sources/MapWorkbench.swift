@@ -56,6 +56,7 @@ struct MapWorkbench: View {
                         Button(m.tr("All","全选")) { samples = Set(frame.samples.indices) }
                             .buttonStyle(.plain).foregroundStyle(Theme.green)
                     }
+                    GroupSelectionMenu(m:m,eligible:Set(frame.samples.indices),selection:$samples)
                     ForEach(frame.samples.indices,id:\.self) { i in
                         Toggle(isOn:choice(i,$samples)) {
                             Text(frame.samples[i].label).lineLimit(1).truncationMode(.middle)
@@ -213,7 +214,6 @@ struct MapResults: View {
     private var grouped:Bool {names.contains{!$0.isEmpty}}
     private var controls: some View {
         HStack(spacing:13) {
-            SampleGroupsButton(m:m,frame:frame).fixedSize()
             Picker(m.tr("View","查看"),selection:scope) {
                 Text(m.tr("All","全部")).tag(Scope.all)
                 if grouped {
@@ -269,16 +269,14 @@ struct MapResults: View {
                     AddMapButton(m:m)
                     Spacer()
                     if map.outside > 0 {
-                        Text(m.tr("\(map.outside) offscreen","图外 \(map.outside) 个"))
-                            .font(.system(size:11)).foregroundStyle(.orange).fixedSize()
+                        Button(m.tr("\(map.outside) outside · Show all","图外 \(map.outside) 个 · 全图")) {
+                            m.filterMap { $0.extent = .full }
+                        }.buttonStyle(.plain).font(.system(size:11)).foregroundStyle(.orange).fixedSize()
                     }
-                    if run.details.count >= 1000 {
-                        Button { m.filterMap { $0.zoomed.toggle() } } label: {
-                            Image(systemName:filter.zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass")
-                                .frame(width:26,height:26).contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundStyle(Theme.green)
-                        .help(filter.zoomed ? m.tr("Show all points","显示全部点")
-                              : m.tr("Zoom to the central 99.8% of each axis","放大各轴中间 99.8% 的范围"))
+                    if run.details.count >= 40 {
+                        MapExtentPicker(m:m,count:run.details.count,extent:filter.extent) {value in
+                            m.filterMap { $0.extent = value }
+                        }
                     }
                 }
             }.frame(height:28)
@@ -429,5 +427,39 @@ struct ClusterLegend: View {
                 }
             }
         }.font(.system(size:12))
+    }
+}
+
+struct MapExtentPicker:View {
+    let m:Workspace, count:Int, extent:MapExtent
+    var compact = false
+    let change:(MapExtent)->Void
+    private func extentLabel(_ extent:MapExtent) -> String {
+        switch extent {
+        case .automatic: return m.tr("Auto range","自动范围")
+        case .full: return m.tr("Full range","全图")
+        case .central998: return m.tr("Central 99.8%","中央 99.8%")
+        case .central98: return m.tr("Central 98%","中央 98%")
+        case .central95: return m.tr("Central 95%","中央 95%")
+        }
+    }
+    private var choices:some View {
+        Picker(m.tr("UMAP range","UMAP 范围"),selection:Binding(get:{extent},set:change)) {
+            ForEach(MapExtent.allCases,id:\.self) { value in
+                Text(extentLabel(value)).tag(value)
+                    .disabled((value == .central998 && count < 1000) || (value == .central98 && count < 100))
+            }
+        }.labelsHidden()
+    }
+    var body:some View {
+        if compact {
+            Menu {choices.pickerStyle(.inline)} label: {
+                Image(systemName:"scope").barIcon()
+            }.quietMenu().fixedSize().help(m.tr("UMAP range","UMAP 范围")+" · "+extentLabel(extent))
+        } else {
+            choices.frame(width:125)
+                .help(m.tr("Range per axis. Offscreen events remain in the analysis.",
+                           "按各轴分位数取景，图外事件仍计入分析。"))
+        }
     }
 }

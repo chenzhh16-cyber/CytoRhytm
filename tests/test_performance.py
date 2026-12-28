@@ -204,6 +204,50 @@ class IncrementalTests(unittest.TestCase):
             full = gates.populations(prepared, [dict(self.s.rules[i][1],parent="All")])
             np.testing.assert_array_equal(self.s.masks[i]["subset"], full["subset"] & self.s.masks[i]["tiny"])
 
+    def test_shared_masks_reuse_by_lineage_and_fail_closed(self):
+        store = self.folder / "shared"
+        store.mkdir()
+        source = Session(self.folder, gate_store=store)
+        source.execute("summaries", self.doc)
+        def read():
+            return Session(self.folder, gate_store=store).analysis_view(self.doc, [1], "leaf")
+        with patch("engine.gates._inside", wraps=gates._inside) as call:
+            self.doc["gates"][-1]["vertices"][0][0] = .05
+            view = read()
+            call.assert_not_called()
+            np.testing.assert_array_equal(view.masks[1]["leaf"], self.s.masks[1]["leaf"])
+            self.doc["gates"][1]["bounds"][1] = .45
+            view = read()
+            self.assertEqual([c.args[0]["id"] for c in call.call_args_list], ["child", "leaf"])
+        self.s.execute("summaries", self.doc)
+        np.testing.assert_array_equal(view.masks[1]["leaf"], self.s.masks[1]["leaf"])
+        path = store / (self.doc["fingerprints"][1] + ".masks")
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with patch("engine.gates._inside", wraps=gates._inside) as call:
+            np.testing.assert_array_equal(read().masks[1]["leaf"], self.s.masks[1]["leaf"])
+            self.assertEqual(call.call_count, 3)
+        path.write_bytes(data)
+        self.doc["mode"] = "raw"
+        with patch("engine.gates._inside", wraps=gates._inside) as call:
+            read()
+            self.assertEqual(call.call_count, 3)
+
+    def test_parallel_logicle_matches_reference(self):
+        from engine.analysis import logicle_column
+        from flowutils import transforms
+        from concurrent.futures import ThreadPoolExecutor
+        raw = self.s.prepared[1].corrected
+        def check(i):
+            values = raw[::2, i]
+            before = values.copy()
+            w = .5 if i % 2 else 1.25
+            actual = logicle_column(values, 262144., w, 4.5, 0.)
+            np.testing.assert_array_equal(actual, transforms.logicle(values, None, w=w))
+            np.testing.assert_array_equal(values, before)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(check, range(raw.shape[1])))
+
     def test_channel_cache_bound(self):
         lookup = ColumnCache(lambda i,n,s: (np.arange(n,dtype=float),None),budget=8192)
         lookup.active = 2

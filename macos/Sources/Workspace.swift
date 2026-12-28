@@ -105,12 +105,22 @@ final class Workspace: ObservableObject {
         UserDefaults.standard.set(value.rawValue,forKey:InterfaceLanguage.preferenceKey)
         language = value; note = ""; languageDidChange?()
     }
-    let bridge = Bridge()
-    let calculations = BackgroundCalculations()
-    let trainingBridge = Bridge(background:true)
+    private let gateStore = FileManager.default.temporaryDirectory.appendingPathComponent("CytoRhytm-gates-" + UUID().uuidString)
+    let bridge:Bridge
+    let calculations:BackgroundCalculations
+    let trainingBridge:Bridge
+    func shutdownWorkers() {
+        calculations.worker.shutdown()
+        trainingBridge.shutdown()
+        bridge.shutdown()
+        try? FileManager.default.removeItem(at:gateStore)
+    }
     private var trainingRelease:DispatchWorkItem?
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
     init() {
+        bridge = Bridge(gateStore:gateStore)
+        calculations = BackgroundCalculations(gateStore:gateStore)
+        trainingBridge = Bridge(background:true,gateStore:gateStore)
         pressure.setEventHandler { [weak self] in
             guard let self else {return}
             self.mapCache.removeAll()
@@ -145,7 +155,6 @@ final class Workspace: ObservableObject {
     var mapOpen: Bool { panel == .umap }
     @Published private(set) var layoutIssues = [UUID:String]()
     @Published private(set) var layouts: [UUID:BoardTile] = [:]
-    @Published private(set) var tiles: [Int:BoardTile] = [:]
     var boardWindow: NSWindow?
     weak var workbenchWindow: NSWindow?
     var showMain: (() -> Void)?
@@ -186,6 +195,7 @@ final class Workspace: ObservableObject {
     private var mapRequest = UUID()
     private func resetMaps() {
         mapCache.removeAll(); mapFilters.removeAll(); mapRequest = UUID()
+        trainingIssue = nil
     }
     private func showMap(_ view:LinkedMap,_ run:Embedding) {
         linked = view
@@ -201,6 +211,13 @@ final class Workspace: ObservableObject {
         })
     }
     @Published private(set) var population: PopulationLink?
+    @Published private var pendingPopulation: (id:UUID, filter:PopulationFilter)?
+    func requestedFilter(_ link:PopulationLink) -> PopulationFilter {
+        if calculations.contains(.population), let pendingPopulation, pendingPopulation.id == link.id {
+            return pendingPopulation.filter
+        }
+        return link.filter
+    }
     var copyExploration = false
     @Published var editingExploration = false
     @Published var backend = ""
@@ -241,6 +258,7 @@ final class Workspace: ObservableObject {
     }
     @Published private var foregroundActivity: AnalysisActivity?
     @Published private var trainingActivity: AnalysisActivity?
+    @Published var trainingIssue: String?
     var analysisActivity: AnalysisActivity? { foregroundActivity ?? trainingActivity }
     var training: Bool { trainingActivity != nil }
     @Published var note = ""
@@ -309,7 +327,7 @@ final class Workspace: ObservableObject {
                 }
             }
         }
-        notify(AnalysisProgress(stage:"prepare"))
+        notify(AnalysisProgress(stage:"start"))
         return notify
     }
 
@@ -321,7 +339,8 @@ final class Workspace: ObservableObject {
         trainingRelease?.cancel()
         let snapshot = project, initialPanel = panel, view = viewport
         let worker = trainingBridge, token = worker.ticket()
-        trainingActivity = AnalysisActivity(name,AnalysisProgress(stage:"prepare"))
+        trainingIssue = nil
+        trainingActivity = AnalysisActivity(name,AnalysisProgress(stage:"start"))
         note = ""
         worker.queue.async {
             let result = Result { try work(worker,token) }
@@ -341,6 +360,7 @@ final class Workspace: ObservableObject {
             }
             return
         }
+        let method = trainingActivity?.name ?? ""
         trainingActivity = nil
         releaseAfterIdle()
         guard project.fingerprints == before.fingerprints, project.paths == before.paths,
@@ -351,7 +371,10 @@ final class Workspace: ObservableObject {
         }
         switch result {
         case .failure(let e):
-            cancelTraining()
+            // A completed engine error leaves the verified inputs available for
+            // another attempt. Discard a broken pipe or malformed response.
+            if !(e is AnalysisFailure) { cancelTraining() }
+            trainingIssue = method + " · " + message(e.localizedDescription)
             failure = e.localizedDescription
         case .success(let output):
             apply(output, panel == origin && view == viewport && project == before &&
@@ -581,7 +604,7 @@ final class Workspace: ObservableObject {
             }
             self.gateProjection = projection; self.projectionError = problem
             if self.mapOpen || self.panel == .clusters { self.closeMap() }
-            self.tiles = [:]; self.layouts = [:]; self.layoutIssues = [:]
+            self.layouts = [:]; self.layoutIssues = [:]
             if edit && recordUndo {
                 self.history = Array((self.history + [self.project]).suffix(32))
             }
@@ -624,7 +647,6 @@ final class Workspace: ObservableObject {
             done()
             guard self.busy == nil, self.gateNaming == nil else { return }
             if self.panel == .layout { self.refreshLayout() }
-            else if self.panel == .board || self.boardWindow?.isVisible == true { self.refreshBoard() }
         }
     }
     func applyCleaning(_ sha:String,filter:AcquisitionFilter) {
@@ -758,7 +780,6 @@ final class Workspace: ObservableObject {
             self.raster.image(frame,density:updated.density,pointSize:updated.dotSize)
         } apply: { bitmap in
             self.image = bitmap; self.project = updated
-            self.updateTiles()
         }
     }
     func setDensity(_ density: Bool) {
@@ -780,7 +801,6 @@ final class Workspace: ObservableObject {
                 self.project.isHistogram = false
             }
             self.image = bitmap; self.backend = backend; self.project.density = density
-            self.updateTiles()
         }
     }
     func showHistogram() {
@@ -797,7 +817,6 @@ final class Workspace: ObservableObject {
         viewport = UUID()
         project.isHistogram = true
         image = nil; backend = "CPU"
-        updateTiles()
     }
     func selectRegion(_ value: Int) {
         guard busy == nil, gateNaming == nil, (0...4).contains(value), region != value else {return}
@@ -841,7 +860,6 @@ final class Workspace: ObservableObject {
         guard gateNaming === request else { return }
         gateNaming = nil
         resumeChoices()
-        if busy == nil && boardWindow?.isVisible == true { refreshBoard() }
     }
     func finishNaming(_ request: GateNaming, name: String, region: Int) {
         guard gateNaming === request, request.available(name,region:region),
@@ -854,7 +872,6 @@ final class Workspace: ObservableObject {
         gateNaming = nil
         applyGateName(request,name:name,region:region)
         resumeChoices()
-        if busy == nil && boardWindow?.isVisible == true { refreshBoard() }
     }
     private func applyGateName(_ request: GateNaming, name: String, region: Int) {
         let added = request.added
@@ -887,7 +904,7 @@ final class Workspace: ObservableObject {
             project = next
             frame = current
             viewport = UUID()
-            tiles = [:]; layouts = [:]; layoutIssues = [:]
+            layouts = [:]; layoutIssues = [:]
             if current.hasPendingSamples { refreshOtherTubes() }
             note = scopeNote
             return
@@ -963,7 +980,7 @@ final class Workspace: ObservableObject {
     func newProject() {
         guard !importing, busy == nil, discardOK() else { return }
         closeMap()
-        boardWindow?.orderOut(nil); tiles = [:]; layouts = [:]; layoutIssues = [:]
+        boardWindow?.orderOut(nil); layouts = [:]; layoutIssues = [:]
         calculations.reset(); cancelTraining(); resetMaps(); bridge.cancel(); frame = nil; image = nil; parentPreview = nil; project = Project()
         gateProjection = nil; projectionError = nil
         matrixDraft = nil; lastSaved = project; savedURL = nil; history = []; gateNaming = nil; clearDraft(); note = ""; exportURL = nil
@@ -984,9 +1001,9 @@ final class Workspace: ObservableObject {
             self.urls = urls; self.initial = initial; self.toBoard = toBoard
         }
     }
-    func add(_ urls: [URL], knownMode: String? = nil, toBoard: Bool = false) {
+    func add(_ urls: [URL], knownMode: String? = nil) {
         guard !importing, busy == nil, !urls.isEmpty else { return }
-        let task = ImportBatch(urls, project, toBoard || panel == .board)
+        let task = ImportBatch(urls, project, panel == .board)
         batch = task
         if ![.board,.gating].contains(panel) { navigate(.gating) }
         if project.paths.isEmpty { firstTube(task,mode:knownMode ?? "unmixed") }
@@ -998,7 +1015,6 @@ final class Workspace: ObservableObject {
         let url = task.urls[task.next]
         var doc = Project()
         doc.mode = mode; doc.paths = [url.path]
-        if task.toBoard { doc.board = [0] }
         #if UITEST
         let started = DispatchTime.now().uptimeNanoseconds
         #endif
@@ -1053,7 +1069,6 @@ final class Workspace: ObservableObject {
                 let index = project.paths.count
                 func extend(_ doc: inout Project) {
                     doc.paths.append(url.path); doc.fingerprints.append(sample.sha)
-                    if task.toBoard { doc.board = (doc.board ?? []) + [index] }
                 }
                 // An edit made while loading must not undo the remainder of the import.
                 for i in history.indices where history[i].paths == project.paths &&
@@ -1067,7 +1082,6 @@ final class Workspace: ObservableObject {
         }
         task.next += urls.count
         objectWillChange.send()
-        if task.toBoard && (panel == .board || boardWindow?.isVisible == true) { refreshBoard() }
         advance(task)
     }
     func stopImport() {
@@ -1141,6 +1155,8 @@ extension Workspace {
     func closeMap() {
         mapRequest = UUID()
         linked = nil; population = nil; editingExploration = false; copyExploration = false; panel = .gating
+        pendingPopulation = nil
+        trainingIssue = nil
     }
     func openMap() {
         guard frame != nil, busy == nil else { return }
@@ -1160,15 +1176,15 @@ extension Workspace {
             rows = previous.rows
         } else { rows = try bridge.link(sourceDoc,run.keys,filter.channel,token) }
         let normalized: [SIMD2<Float>]
-        if let previous, previous.filter.zoomed == filter.zoomed { normalized = previous.normalized }
-        else { normalized = try LinkedMap.normalize(run,zoomed:filter.zoomed) }
+        if let previous, previous.filter.extent == filter.extent { normalized = previous.normalized }
+        else { normalized = try LinkedMap.normalize(run,extent:filter.extent) }
         let clusters = try previous?.clusterIDs ?? LinkedMap.currentLabels(run,doc,bridge:bridge,token:token)
         return try LinkedMap.render(index:index,run:run,filter:filter,rows:rows,clusters:clusters,normalized:normalized,groups:groups,sampleGroups:doc.groupNames)
     }
     func fitMap(_ options: FitOptions) {
         let doc = project
         let index = doc.embeddings?.count ?? 0
-        let filter = MapFilter(x:doc.x,y:doc.y)
+        let filter = MapFilter(x:doc.x,y:doc.y,zoomed:true,framing:.automatic)
         train("UMAP") { worker, token in
             let run = try worker.fit(doc,options,token,progress:self.analysisProgress("UMAP",token,worker:worker))
             let map = try self.makeMap(doc,run,index,filter,nil,token,worker:worker)
@@ -1178,9 +1194,13 @@ extension Workspace {
             guard run.current(self.project) else { self.staleTraining(); return }
             self.project.embeddings = (self.project.embeddings ?? []) + [run]
             if present {
+                self.mapRequest = UUID()
                 self.project.selectedEmbedding = run.id
                 self.panel = .umap; self.editingExploration = false; self.population = nil
                 self.showMap(map,run)
+            } else if self.mapOpen && self.linked == nil && self.project.embeddingIndex == index {
+                // The user may have returned to UMAP after navigating during a fit.
+                self.displayMap(index)
             }
             self.note = self.tr("UMAP added to project","UMAP 已加入项目")
         }
@@ -1223,9 +1243,8 @@ extension Workspace {
         let doc = project, run = runs[index]
         mapRequest = UUID()
         let request = mapRequest
-        if project.selectedEmbedding != run.id {project.selectedEmbedding = run.id}
         let names = doc.groupNames
-        var next = filter ?? mapFilters[run.id] ?? MapFilter(x:doc.x,y:doc.y)
+        var next = filter ?? mapFilters[run.id] ?? MapFilter(x:doc.x,y:doc.y,zoomed:true,framing:.automatic)
         if let group = next.group, !run.options.indices.contains(where:{names[$0] == group}) {next.group = nil}
         if next.color == MapFilter.byGroup && !run.options.indices.contains(where:{!names[$0].isEmpty}) {next.color = ""}
         if let gate = next.gate, !run.options.indices.allSatisfy({doc.hasPopulation(gate,in:$0)}) {next.gate = nil}
@@ -1233,18 +1252,21 @@ extension Workspace {
         let key = LinkInputs(doc,run,next)
         let previous = mapCache.first{$0.view.index == index && $0.key == key}?.view
         if let previous, previous.filter == next, previous.sampleGroups == names {
+            if project.selectedEmbedding != run.id {project.selectedEmbedding = run.id}
             showMap(previous,run)
             return
         }
-        // Keep the last image while fetching a different highlight for this fit.
-        if linked?.index != index || !mapCache.contains(where:{$0.key.run == run}) {linked = nil}
+        // Keep the current image and selection together until the replacement is
+        // ready. A refit under the same ID must never use the prior row keys.
+        if linked?.index == index && !mapCache.contains(where:{$0.key.run == run}) {linked = nil}
         let revision = viewport, origin = panel
         calculate(.map,tr("Linking events","正在回查事件")) { worker,token in
             try self.makeMap(doc,run,index,next,previous,token,worker:worker)
         } apply: { view in
             guard self.mapRequest == request, self.panel == origin, self.viewport == revision,
-                  self.project.selectedEmbedding == run.id, self.project.embeddings?.firstIndex(of:run) == index,
+                  self.project.selectedEmbedding == doc.selectedEmbedding, self.project.embeddings?.firstIndex(of:run) == index,
                   self.project.sampleGroups == doc.sampleGroups, self.project.cluster?.id == doc.cluster?.id else {return}
+            self.project.selectedEmbedding = run.id
             self.showMap(view,run)
         }
     }
@@ -1260,7 +1282,7 @@ extension Workspace {
                 guard var map = figure.map, map.filter.color == MapFilter.byGroup || map.filter.group != nil,
                       let run = doc.embeddings?.first(where:{$0.id == map.run}) else {continue}
                 layouts[figure.id] = nil; layoutIssues[figure.id] = nil
-                if map.cluster == nil {
+                if map.filter.color != MapFilter.byCluster {
                     map.legendSlots = doc.legendSlots(run,map.filter)
                     pages[p].figures[f].map = map
                     changed = true
@@ -1270,6 +1292,7 @@ extension Workspace {
         if changed {doc.setPages(pages,active:doc.currentLayout.id)}
         project = doc
         if mapOpen,let index = doc.embeddingIndex {displayMap(index)}
+        if panel == .clusters, doc.cluster != nil {refreshPopulation()}
         if panel == .layout {refreshLayout()}
     }
     func filterMap(_ update: (inout MapFilter) -> Void) {
@@ -1311,7 +1334,6 @@ extension Workspace {
         if target == .umap { openMap(); return }
         panel = target
         if target == .clusters { refreshPopulation() }
-        if target == .board { refreshBoard() }
         if target == .layout { refreshLayout() }
     }
 
@@ -1319,7 +1341,18 @@ extension Workspace {
         guard frame?.hasPendingSamples == true else {return}
         let snapshot = project
         calculate(.gates,tr("Updating other tubes","正在更新其他管的门统计")) { worker,token in
-            try worker.summaries(snapshot,token)
+            try worker.summaries(snapshot,token) { update in
+                DispatchQueue.main.async {
+                    guard worker.ticket() == token, let n = update.current, let total = update.total else {return}
+                    let stage:String
+                    switch update.stage {
+                    case "read": stage = self.tr("Reading tubes","读取样本")
+                    case "prepare": stage = self.tr("Preparing samples","处理样本数据")
+                    default: stage = self.tr("Updating gates","更新门统计")
+                    }
+                    self.calculations.update(.gates,"\(stage)  \(n) / \(total)")
+                }
+            }
         } apply: { rows in
             guard self.project.sameGateInputs(snapshot), var current = self.frame,
                   current.hasPendingSamples, current.samples.count == rows.count else {return}
@@ -1542,7 +1575,11 @@ extension Workspace {
             if let cluster = map.cluster {project.selectedCluster = cluster}
             if let groups = map.groups {
                 panel = .clusters
-                refreshPopulation(map:map.run) { $0.tube = map.filter.tube; $0.selectGroups(groups) }
+                refreshPopulation(map:map.run) {
+                    $0.tube = map.filter.tube; $0.sampleGroup = map.filter.group
+                    $0.bySampleGroup = map.filter.color == MapFilter.byGroup
+                    $0.extent = map.filter.extent; $0.selectGroups(groups)
+                }
             } else {
                 panel = .umap
                 displayMap(index,filter:map.filter)
@@ -1608,60 +1645,6 @@ extension Workspace {
                 self.layoutIssues[item.id] = errors[item.id].map(self.message)
             }
         }
-    }
-    func place(_ indices: [Int]) {
-        guard busy == nil else { return }
-        var board = project.board ?? []
-        for i in indices where project.paths.indices.contains(i) && !board.contains(i) { board.append(i) }
-        project.board = board
-        refreshBoard()
-    }
-    func removeTile(_ index: Int) {
-        project.board?.removeAll { $0 == index }
-        tiles[index] = nil
-    }
-    func boardDrop(_ urls: [URL]) -> Bool {
-        guard !importing, busy == nil, !urls.isEmpty, urls.allSatisfy({$0.isFileURL && $0.pathExtension.lowercased() == "fcs"}) else { return false }
-        let known = urls.compactMap {project.paths.firstIndex(of:$0.path)}
-        let added = urls.filter{!project.paths.contains($0.path)}
-        if added.isEmpty { place(known) }
-        else {
-            if !known.isEmpty {
-                var order = project.board ?? []
-                for i in known where !order.contains(i) { order.append(i) }
-                project.board = order
-            }
-            add(added,toBoard:true)
-        }
-        return true
-    }
-    func refreshBoard(force: Bool = false) {
-        let doc = project
-        if force { tiles = [:] }
-        let pending = (doc.board ?? []).filter { tiles[$0] == nil }
-        guard !pending.isEmpty else { return }
-        let view = viewport
-        calculate(.board,tr("Drawing workspace","正在绘制工作区")) { worker, token in
-            var result = [Int:BoardTile]()
-            for i in pending {
-                var d = doc; d.selected = i
-                if !d.hasPopulation(d.focus) {
-                    result[i] = BoardTile(image:nil,bins:nil,axes:[],count:0,visible:0)
-                    continue
-                }
-                result[i] = try self.makeTile(d,token,large:false,worker:worker)
-            }
-            return result
-        } apply: { result in
-            guard self.viewport == view, self.project.density == doc.density,
-                  self.project.dotSize == doc.dotSize else {return}
-            let visible = Set(self.project.board ?? [])
-            self.tiles.merge(result.filter { visible.contains($0.key) }) { _,new in new }
-        }
-    }
-    func updateTiles() {
-        tiles = [:]
-        if panel == .board || boardWindow?.isVisible == true { refreshBoard() }
     }
 }
 
@@ -1817,6 +1800,11 @@ extension Workspace {
                 if fit != nil, let map = doc.embeddings?.last {
                     self.project.embeddings = (self.project.embeddings ?? []) + [map]
                 }
+                if self.mapOpen, self.linked == nil, let index = self.project.embeddingIndex {
+                    self.displayMap(index)
+                } else if self.panel == .clusters && self.population == nil {
+                    self.refreshPopulation()
+                }
             }
             self.note = self.tr("Analysis saved in project","分析结果已加入项目")
         }
@@ -1829,19 +1817,36 @@ extension Workspace {
         if let map { next.selectedEmbedding = map }
         guard let run = next.cluster else { return }
         let previous = population?.id == run.id ? population : nil
-        var filter = previous?.filter ?? initialFilter(next,run)
+        var filter = previous.map(requestedFilter) ?? initialFilter(next,run)
         change(&filter)
+        let names = next.groupNames
+        if let group = filter.sampleGroup, !run.options.indices.contains(where:{names[$0] == group}) {
+            filter.sampleGroup = nil
+        }
+        if !run.options.indices.contains(where:{!names[$0].isEmpty}) {filter.bySampleGroup = false}
         if let pin {
             next.clusterReference = pin ? ClusterReference(run:run.id,groups:filter.groups) : nil
             filter.gate = nil
         }
         let doc = next, target = filter
+        pendingPopulation = (run.id,target)
         let revision = viewport, origin = panel
         calculate(.population,tr("Linking populations","正在回查群体")) { worker,token in
-            try PopulationLink.make(doc,filter:target,previous:previous,bridge:worker,token:token)
+            if var link = previous, id == nil, map == nil, pin == nil,
+               link.sampleGroups == names, link.filter.extent != target.extent {
+                var prior = target
+                prior.extent = link.filter.extent
+                if link.filter == prior {
+                    try link.reframe(target.extent)
+                    return link
+                }
+            }
+            return try PopulationLink.make(doc,filter:target,previous:previous,bridge:worker,token:token)
         } apply: { result in
             guard self.panel == origin, self.viewport == revision,
+                  self.project.sampleGroups == doc.sampleGroups,
                   self.project.clusterRuns?.contains(where:{$0.id == run.id}) == true else {return}
+            self.pendingPopulation = nil
             self.project.selectedCluster = doc.selectedCluster
             self.project.selectedEmbedding = doc.selectedEmbedding
             self.project.clusterReference = doc.clusterReference
@@ -1894,7 +1899,10 @@ extension Workspace {
     func savePopulation(_ text:String,recluster:Bool,only:Int? = nil) {
         let name = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard let run = project.cluster, let link = population, link.id == run.id, let frame else {return}
-        let indices = run.options.indices.filter{only == nil || $0 == only}
+        let names = project.groupNames
+        let indices = run.options.indices.filter{ i in
+            (only == nil || i == only) && (link.filter.sampleGroup == nil || names[i] == link.filter.sampleGroup)
+        }
         guard run.result.rows.contains(where:{row in indices.contains(row.index) && link.filter.groups.contains{(row.sizes?[$0] ?? 0)>0}}) else {
             failure = tr("Choose at least one nonempty group.","请至少选择一个有事件的群体。")
             return
@@ -1903,7 +1911,8 @@ extension Workspace {
         else { failure = tr("Use a unique name up to 48 characters.","请使用不重复的门名，最多 48 个字符。"); return }
         do {
             var gate = try run.membership(name,groups:link.filter.groups,doc:project,frame:frame)
-            if let only {gate.members = gate.members?.filter{$0.key == project.fingerprints[only]}}
+            let included = Set(indices.map{project.fingerprints[$0]})
+            gate.members = gate.members?.filter{included.contains($0.key)}
             if link.embedding != nil,let index = project.embeddingIndex {
                 gate.embeddingID = project.embeddings?[index].id
             }

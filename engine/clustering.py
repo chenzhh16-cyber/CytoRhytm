@@ -8,7 +8,7 @@ import mmap
 
 import numpy as np
 from scipy.cluster.hierarchy import cut_tree, linkage
-from scipy.cluster.vq import ClusterError, kmeans2
+from scipy.cluster.vq import ClusterError, kmeans2, vq
 from scipy.spatial.distance import cdist
 
 from .analysis import _transform
@@ -38,6 +38,7 @@ class Partition:
     nodes: np.ndarray | None = None
     groups: np.ndarray | None = None
     distances: np.ndarray | None = None
+    backend: str | None = None
 
 
 class ClusterMethod(Protocol):
@@ -45,14 +46,44 @@ class ClusterMethod(Protocol):
     def __call__(self, data: ClusterInput) -> Partition: ...
 
 
-# Bound the double precision distance matrix to 32 MiB even for a 20x20 grid.
 BLOCK = 100_000
 
 
 def nearest(values, codes):
+    """Shared by standalone fits, streaming assignment and stability runs."""
+    if len(values) >= som.METAL_MIN_ROWS:
+        mx = som.metal()
+        if mx is not None:
+            try:
+                return _nearest_metal(mx, values, codes)
+            except som.METAL_ERRORS:
+                # Discard partial blocks, including on a failed device sync.
+                pass
+    return _nearest_cpu(values, codes)
+
+
+def _nearest_metal(mx, values, codes):
+    c = np.asarray(codes, dtype=np.float64)
+    nodes = np.empty(len(values), dtype=np.int32)
+    distances = np.empty(len(values), dtype=np.float64)
+    for sl, ids, _, _ in som.metal_blocks(mx, values, c):
+        x = np.asarray(values[sl], dtype=np.float64)
+        idx = nodes[sl]
+        idx[:] = ids
+        close = np.flatnonzero(idx < 0)
+        if len(close):
+            idx[close] = cdist(x[close], c, "sqeuclidean").argmin(1)
+        # Preserve the existing float64 distance and file rounding semantics.
+        delta = x - c[idx]
+        distances[sl] = np.sqrt(np.einsum("ij,ij->i", delta, delta))
+    return nodes, distances
+
+
+def _nearest_cpu(values, codes):
     """BLAS candidate search, with direct differences for close calls and distances."""
     c = np.asarray(codes, dtype=np.float64)
     norms = np.einsum("ij,ij->i", c, c)
+    # Bound the double precision distance matrix to 32 MiB even for a 20x20 grid.
     block = max(1, (32 << 20) // (8 * len(c)))
     nodes = np.empty(len(values), dtype=np.int32)
     distances = np.empty(len(values), dtype=np.float64)
@@ -82,30 +113,62 @@ def nearest(values, codes):
     return nodes, distances
 
 
+def _lloyd_metal(mx, training, codes):
+    # Fixed block order and double precision across partial reductions.
+    sums = np.zeros(codes.shape, dtype=np.float64)
+    counts = np.zeros(len(codes), dtype=np.int64)
+    for sl, ids, partial_sums, partial_counts in som.metal_blocks(mx, training, codes, update=True):
+        sums += partial_sums
+        counts += partial_counts.astype(np.int64)
+        close = np.flatnonzero(ids < 0)
+        if len(close):
+            rows = training[sl][close]
+            labels, _ = vq(rows, codes)
+            np.add.at(sums, labels, rows)
+            counts += np.bincount(labels, minlength=len(codes))
+    if not np.isfinite(sums).all() or counts.sum() != len(training):
+        raise ValueError("Invalid Metal centroid reduction")
+    if not counts.all():
+        raise ClusterError("Empty cluster")
+    return (sums / counts[:, None]).astype(training.dtype)
+
+
 def kmeans(data):
     training = data.values[data.train]
+    mx = (som.metal() if data.epochs > 1 and len(training) >= som.METAL_MIN_ROWS
+          and training.dtype == np.float32 else None)
     try:
-        # scipy has no iteration callback. Initialize once, then continue Lloyd's
-        # updates with the preceding centroids, using the same empty-cluster rule.
+        # Keep SciPy's seeded k-means++ and first iteration on both paths.
         if data.progress:
             data.progress("kmeans", 0, data.epochs)
-        batch = 1 if data.progress else data.epochs
+        batch = 1 if data.progress or mx is not None else data.epochs
         codes = data.k
         for start in range(0, data.epochs, batch):
-            codes, _ = kmeans2(training, codes, iter=batch, minit="matrix" if start else "++",
-                               missing="raise", rng=data.seed)
+            if start and mx is not None:
+                try:
+                    codes = _lloyd_metal(mx, training, codes)
+                except som.METAL_ERRORS:
+                    # Replay from the seed so fallback never mixes reduction
+                    # orders or sends duplicate progress notifications.
+                    mx = None
+                    codes, _ = kmeans2(training, data.k, iter=start+1, minit="++",
+                                       missing="raise", rng=data.seed)
+            else:
+                codes, _ = kmeans2(training, codes, iter=batch, minit="matrix" if start else "++",
+                                   missing="raise", rng=data.seed)
             if data.progress:
                 data.progress("kmeans", start + batch, data.epochs)
     except ClusterError as exc:
         raise AnalysisError("存在空簇，请减少聚类数") from exc
+    backend = "mlx-kmeans-v1" if mx is not None else "scipy-kmeans2-v1"
     if data.fit_only:
-        return Partition(None, codes)
+        return Partition(None, codes, backend=backend)
     if data.progress:
         data.progress("assign")
     labels, _ = nearest(data.values, codes)
     if len(np.unique(labels)) != data.k:
         raise AnalysisError("存在空簇，请减少聚类数")
-    return Partition(labels, codes)
+    return Partition(labels, codes, backend=backend)
 
 
 def _meta(data, codes):
@@ -362,7 +425,7 @@ def cluster(session, opts, *, progress=None):
         if not n:
             raise AnalysisError("父门内没有事件")
     part = parts[0]
-    extra = dict(training=training, backend="cytorhytm-online-som-average-v1" if som else "scipy-kmeans2-v1")
+    extra = dict(training=training, backend="cytorhytm-online-som-average-v1" if som else part.backend)
     sums = np.zeros((k, len(features)))
     counts = np.zeros(k, dtype=np.int64)
     node_counts = np.zeros(side*side, dtype=np.int64)

@@ -62,10 +62,10 @@ struct LinkedMap {
         return result
     }
 
-    static func normalize(_ run: Embedding, zoomed: Bool) throws -> [SIMD2<Float>] {
-        try coordinates(run,zoomed:zoomed).points
+    static func normalize(_ run: Embedding, extent: MapExtent) throws -> [SIMD2<Float>] {
+        try coordinates(run,extent:extent).points
     }
-    static func coordinates(_ run:Embedding,zoomed:Bool) throws -> (points:[SIMD2<Float>],axes:[Domain]) {
+    static func coordinates(_ run:Embedding,extent:MapExtent) throws -> (points:[SIMD2<Float>],axes:[Domain]) {
         try run.xy.withUnsafeBytes { raw in
             let pts = raw.bindMemory(to:SIMD2<Float>.self)
             var lo = pts[0], hi = pts[0]
@@ -73,11 +73,25 @@ struct LinkedMap {
                 lo.x = min(lo.x,p.x); lo.y = min(lo.y,p.y)
                 hi.x = max(hi.x,p.x); hi.y = max(hi.y,p.y)
             }
-            if zoomed && pts.count >= 1000 {
+            if extent != .full {
                 let x = pts.map(\.x).sorted(), y = pts.map(\.y).sorted()
-                let i = pts.count / 1000, j = pts.count - 1 - i
-                if x[j] > x[i], y[j] > y[i] {
-                    lo = SIMD2(x[i],y[i]); hi = SIMD2(x[j],y[j])
+                let divisors: [Int]
+                switch extent {
+                case .automatic: divisors = [1000,100,40]
+                case .central998: divisors = [1000]
+                case .central98: divisors = [100]
+                case .central95: divisors = [40]
+                case .full: divisors = []
+                }
+                // Use a tighter range only if the outer points cost at least
+                // a third of the plot width. Keep joint, isotropic coordinates.
+                for divisor in divisors {
+                    let i = pts.count / divisor, j = pts.count - 1 - i
+                    guard i > 0, x[j] > x[i], y[j] > y[i] else {continue}
+                    let width = max(x[j]-x[i], y[j]-y[i])
+                    if extent != .automatic || max(hi.x-lo.x, hi.y-lo.y) > 1.5 * width {
+                        lo = SIMD2(x[i],y[i]); hi = SIMD2(x[j],y[j])
+                    }
                 }
             }
             let span = max(hi.x-lo.x,hi.y-lo.y)*1.08

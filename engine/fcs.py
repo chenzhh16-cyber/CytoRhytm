@@ -1,4 +1,8 @@
 """Read-only FCS ingestion. Source columns are one-based, event rows zero-based."""
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -15,6 +19,8 @@ import warnings
 from flowio import FlowData
 from flowio.exceptions import FCSParsingError, FlowIOException, MultipleDataSetsError
 import numpy as np
+
+from .cache import ram
 
 
 class AnalysisError(ValueError):
@@ -41,8 +47,8 @@ class Sample:
     channels: tuple[Channel, ...]
     timestep: float | None
     spill: dict[str, str]
-    raw: np.ndarray = field(repr=False)
-    acquired: np.ndarray = field(repr=False)
+    raw: np.ndarray | ColumnMatrix = field(repr=False)
+    acquired: np.ndarray | ColumnMatrix = field(repr=False)
 
     @property
     def id(self):
@@ -84,9 +90,9 @@ def _channels(f):
     return tuple(result)
 
 
-# Keep small panels in RAM. Large matrices are read-only snapshots, never
-# mappings of a mutable user file (which may be replaced or truncated).
+# Snapshot DATA rather than mapping a mutable original that can be truncated.
 MAP_BYTES = 32 << 20
+LAZY_BYTES = 8 << 20
 
 
 def backing_store(size):
@@ -118,33 +124,223 @@ def _flow(stream, only_text):
         return FlowData(source, only_text=only_text)
 
 
-def _blocks(stream, f, digest):
-    """Hash every byte, including any padding and ANALYSIS after DATA."""
+def _scaled(col, channel, step):
+    """Apply FlowIO's operations in order, in place on a private float64 copy."""
+    if step is not None:
+        col *= step
+    decades, log0 = channel.amplification
+    if decades > 0:
+        col[:] = (10 ** (decades * col / channel.value_range)) * log0
+    if channel.gain not in (0, 1):
+        col /= channel.gain
+    if not np.isfinite(col).all():
+        raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+    return col
+
+
+class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
+    """Read-only float64 facade over a validated event-major float32 snapshot."""
+    dtype = np.dtype(np.float64)
+    itemsize = dtype.itemsize
+    ndim = 2
+
+    def __init__(self, source, scales, cached=None):
+        self._source = source
+        self.base = source.base
+        self._scales = scales
+        self.shape = source.shape
+        self.size = source.size
+        self.nbytes = self.size * self.dtype.itemsize
+        self.flags = source.flags
+        self._columns = OrderedDict(cached or ())
+        self._lock = Lock()
+
+    def __len__(self):
+        return len(self._source)
+
+    def _column(self, i, rows):
+        if not -self.shape[1] <= i < self.shape[1]:
+            raise IndexError("column index out of bounds")
+        i %= self.shape[1]
+        full = isinstance(rows, slice) and rows == slice(None)
+        with self._lock:
+            cached = self._columns.get(i)
+            if cached is not None:
+                self._columns.move_to_end(i)
+        if cached is not None:
+            return cached if full else cached[rows]
+        # Subset gates, UMAP and initial_scale need only the requested rows.
+        col = self._source[:, i][rows]
+        values = np.asarray(col, dtype=float, order="C")
+        if i in self._scales:
+            _scaled(values.reshape(-1), *self._scales[i])
+        if values.ndim == 0:
+            return values[()]
+        if isinstance(rows, slice):
+            values.setflags(write=False)
+        if full:
+            # Compute outside the lock so independent axis workers can overlap.
+            with self._lock:
+                values = self._columns.setdefault(i, values)
+                if len(self._columns) > max(2, (128 << 20) // values.nbytes):
+                    self._columns.popitem(last=False)
+        return values
+
+    def __getitem__(self, key):
+        if isinstance(key, (slice, list, np.ndarray)):
+            key = (key, slice(None))
+        if isinstance(key, tuple) and len(key) == 2:
+            rows, cols = key
+            if rows is Ellipsis:
+                rows = slice(None)
+            if (isinstance(cols, (int, np.integer)) and not isinstance(cols, (bool, np.bool_))
+                    and rows is not None):
+                return self._column(int(cols), rows)
+            # Ordinary slices, row selections and np.ix_ keep a channel axis.
+            # Gather in float32 first so a small selection stays small.
+            if isinstance(cols, slice) or (isinstance(rows, slice) and isinstance(cols, (list, tuple, np.ndarray))):
+                selected = self._source[rows, cols]
+                if selected.ndim == 2:
+                    indices = np.arange(self.shape[1])[cols if not isinstance(cols, tuple) else list(cols)]
+                    result = self._decode(selected, indices)
+                    if not selected.flags.writeable:
+                        result.setflags(write=False)
+                    return result
+            if (isinstance(rows, np.ndarray) and isinstance(cols, np.ndarray)
+                    and rows.ndim == cols.ndim == 2 and rows.shape[1] == cols.shape[0] == 1
+                    and rows.dtype.kind in "iu" and cols.dtype.kind in "iu"):
+                return self._decode(self._source[key], cols[0])
+        # Preserve NumPy's broadcasting and advanced-index semantics.
+        return np.asarray(self)[key]
+
+    def _decode(self, selected, indices, order="C"):
+        out = selected.astype(float, order=order)
+        for j, i in enumerate(indices):
+            scale = self._scales.get(int(i) % self.shape[1])
+            if scale is not None:
+                _scaled(out[:, j], *scale)
+        return out
+
+    def copy(self, order="C"):
+        return self._decode(self._source, range(self.shape[1]), order)
+
+    def __array__(self, dtype=None, copy=None):
+        if copy is False:
+            raise ValueError("float64 decoding requires a copy")
+        out = self.copy()
+        out.setflags(write=False)
+        return np.asarray(out, dtype=dtype)
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        if any(isinstance(out, ColumnMatrix) for out in kwargs.get("out", ())):
+            raise ValueError("output array is read-only")
+        arrays = (np.asarray(a) if isinstance(a, ColumnMatrix) else a for a in inputs)
+        return getattr(ufunc, method)(*arrays, **kwargs)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(np.asarray(self), name)
+
+
+def _float_layout(f):
     start = int(f.text["begindata"])
-    size = int(f.text["enddata"]) - start + 1
-    order = {"1,2": "<", "1,2,3,4": "<", "2,1": ">", "4,3,2,1": ">"}.get(f.text["byteord"])
-    kind = f.data_type.upper()
-    width = f.channel_count * (4 if kind == "F" else 8)
+    stop = int(f.text["enddata"])
+    order = {"1,2,3,4": "<", "4,3,2,1": ">"}.get(f.text["byteord"])
+    if (f.data_type.upper() == "F" and order and f.event_count > 0
+            and start > f.header["text_stop"] and stop < f.file_size
+            and stop - start + 1 == f.event_count * f.channel_count * 4
+            and not any(k in f.text for k in ("compr", "compress", "compression"))
+            and all(f.text.get(f"p{i}b", "").strip() == "32" for i in f.channels)):
+        return start, np.dtype(order + "f4")
+
+
+def _hash_bytes(stream, digest, count):
+    while count:
+        block = stream.read(min(count, 1 << 20))
+        if not block:
+            raise EOFError()
+        digest.update(block)
+        count -= len(block)
+
+
+def _lazy_matrices(stream, f, layout, scales, digest, preload):
+    start, dtype = layout
+    shape = f.event_count, f.channel_count
+    width = 4 * f.channel_count
+    size = width * f.event_count
+    rows = max(1, (4 << 20) // width)
+    # Bound each linear operation by sqrt(DBL_MAX / FLT_MAX). Validate
+    # nonlinear or potentially overflowing columns even if never requested.
+    limit = np.sqrt(np.finfo(float).max / float(np.finfo(np.float32).max))
+    check = {i: (c, step) for i, (c, step) in scales.items()
+             if c.amplification[0] > 0 or (step or 1) >= limit or abs(c.gain or 1) <= 1 / limit}
+    cached = {i: np.empty(f.event_count) for i, name in enumerate(f.pnn_labels)
+              if name in preload and i not in scales}
+    stream.seek(0)
+    _hash_bytes(stream, digest, start)
+    # Copy DATA once. A mapping of the user's file could change under a live
+    # gate, or SIGBUS after truncation. Spill large snapshots to a private file.
+    store = backing_store(size) if size > ram() // 16 else None
+    with store or nullcontext(), ThreadPoolExecutor(1, thread_name_prefix="sha256") as pool:
+        if store is None:
+            buffer = memoryview(mmap.mmap(-1, size))
+        pending = deque()
+        for first in range(0, f.event_count, rows):
+            n = min(rows, f.event_count - first)
+            if store is None:
+                block = buffer[first * width:(first + n) * width]
+                if stream.readinto(block) != len(block):
+                    raise EOFError()
+            else:
+                block = stream.read(n * width)
+                if len(block) != n * width:
+                    raise EOFError()
+                store.write(block)
+            # One worker preserves byte order. Keep a bounded read-ahead
+            # window so short read stalls don't starve the hash.
+            pending.append(pool.submit(digest.update, block))
+            if len(pending) >= 8:
+                pending.popleft().result()
+            events = np.frombuffer(block, dtype).reshape(n, f.channel_count)
+            if not np.isfinite(events).all():
+                raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+            for i, rule in check.items():
+                _scaled(events[:, i].astype(float), *rule)
+            for i, col in cached.items():
+                col[first:first+n] = events[:, i]
+        for task in pending:
+            task.result()
+        _hash_bytes(stream, digest, f.file_size - start - size)
+        if store is not None:
+            store.flush()
+            view = mmap.mmap(store.fileno(), 0, access=mmap.ACCESS_READ)
+            source = np.ndarray(shape, dtype=dtype, buffer=view)
+        else:
+            # frombuffer retains the read-only export of the anonymous map.
+            source = np.frombuffer(buffer.toreadonly(), dtype).reshape(shape)
+    for col in cached.values():
+        col.setflags(write=False)
+    raw = ColumnMatrix(source, {}, cached)
+    return raw, ColumnMatrix(source, scales, cached) if scales else raw
+
+
+def _blocks(stream, f, digest, layout):
+    """Small float32 panels and FlowIO's eager fallback for other layouts."""
     rows = max(1, (4 << 20) // (8 * f.channel_count))
-    # Delegate integer bit masking and nonstandard offset diagnostics to FlowIO.
-    if kind == "I" or not order or start < 0 or size != width * f.event_count:
+    if layout is None:
         f = _flow(stream, False)
         if len(f.events) != f.channel_count * f.event_count:
             raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
         stream.seek(0)
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
+        _hash_bytes(stream, digest, f.file_size)
         for i in range(0, len(f.events), rows * f.channel_count):
             yield np.asarray(f.events[i:i + rows * f.channel_count], dtype=float).reshape(-1, f.channel_count)
         return
-    dtype = np.dtype(order + ("f4" if kind == "F" else "f8"))
+    start, dtype = layout
+    width = 4 * f.channel_count
     stream.seek(0)
-    while start:
-        block = stream.read(min(start, 1 << 20))
-        if not block:
-            raise EOFError()
-        digest.update(block)
-        start -= len(block)
+    _hash_bytes(stream, digest, start)
     for first in range(0, f.event_count, rows):
         n = min(rows, f.event_count - first)
         block = stream.read(n * width)
@@ -156,20 +352,24 @@ def _blocks(stream, f, digest):
         digest.update(block)
 
 
-def event_matrices(stream, f, channels, step, digest):
+def event_matrices(stream, f, channels, step, digest, preload=()):
     shape = (f.event_count, f.channel_count)
     changed = [i for i, c in enumerate(channels) if c.gain not in (0, 1) or
                c.amplification[0] > 0 or (i == f.time_index and step not in (None, 1))]
     size = f.event_count * f.channel_count * 8
     if size > f.file_size * 8:
         raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
+    layout = _float_layout(f)
+    if layout is not None and size // 2 >= LAZY_BYTES:
+        scales = {i: (channels[i], step if i == f.time_index else None) for i in changed}
+        return _lazy_matrices(stream, f, layout, scales, digest, preload)
     # A column-major snapshot keeps private copy-on-write pages confined to
     # scaled columns. Never map the source, or write a second acquired file.
     with backing_store(size) or nullcontext() as store:
         if store is None:
             raw = np.empty(shape, dtype=float)
         first = 0
-        for block in _blocks(stream, f, digest):
+        for block in _blocks(stream, f, digest, layout):
             if not np.isfinite(block).all():
                 raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
             if store is None:
@@ -193,17 +393,7 @@ def event_matrices(stream, f, channels, step, digest):
                     if store is not None else raw.copy())
     # Same operation order and float64 intermediates as FlowIO.as_array(True).
     for i in changed:
-        c = channels[i]
-        col = acquired[:, i]
-        if i == f.time_index and step is not None:
-            col *= step
-        decades, log0 = c.amplification
-        if decades > 0:
-            col[:] = (10 ** (decades * col / c.value_range)) * log0
-        if c.gain not in (0, 1):
-            col /= c.gain
-        if not np.isfinite(col).all():
-            raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+        _scaled(acquired[:, i], channels[i], step if i == f.time_index else None)
     acquired.setflags(write=False)
     return raw, acquired
 
@@ -219,7 +409,7 @@ def freeze_correction(data):
     return data
 
 
-def _read(path: Path):
+def _read(path: Path, preload):
     with path.open("rb", buffering=0) as stream:
         header = stream.read(58)
         if len(header) < 58 or header[:6] not in (b"FCS3.0", b"FCS3.1"):
@@ -238,7 +428,7 @@ def _read(path: Path):
         if step is not None and (not np.isfinite(step) or step <= 0):
             raise AnalysisError("$TIMESTEP 必须为正数")
         digest = sha256()
-        raw, acquired = event_matrices(stream, f, channels, step, digest)
+        raw, acquired = event_matrices(stream, f, channels, step, digest, preload)
         after = path.stat()
         if (not os.path.samestat(before, after) or before.st_size != after.st_size or
                 before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
@@ -247,10 +437,11 @@ def _read(path: Path):
     return Sample(path.name, digest.hexdigest(), f.version, channels, step, spill, raw, acquired)
 
 
-def read_sample(path):
+def read_sample(path, *, preload=()):
+    """Validate and fingerprint the whole file. Optionally warm the first display axes."""
     path = Path(path)
     try:
-        return _read(path)
+        return _read(path, preload)
     except MultipleDataSetsError as exc:
         raise AnalysisError(f"{path.name} 含多个数据集，暂不支持") from exc
     except FCSParsingError as exc:

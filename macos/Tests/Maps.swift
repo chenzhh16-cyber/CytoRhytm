@@ -8,7 +8,7 @@ enum MapSmoke {
     static func main() throws {
         signal(SIGPIPE,SIG_IGN)
         let m = Workspace()
-        defer {m.bridge.shutdown(); m.trainingBridge.shutdown(); m.calculations.worker.shutdown()}
+        defer {m.shutdownWorkers()}
         func ready() throws {
             let timeout = Date().addingTimeInterval(60)
             while m.busy != nil || m.training || m.calculations.active {
@@ -32,6 +32,16 @@ enum MapSmoke {
         }
         let run = Embedding(id:UUID(),options:opts,details:details,fingerprints:doc.fingerprints,
                             gates:doc.gates,xy:xy.withUnsafeBytes{Data($0)},keys:keys.withUnsafeBytes{Data($0)})
+        for i in 0..<20 {xy[2*i] = i.isMultiple(of:2) ? -500 : 500}
+        let distant = Embedding(id:UUID(),options:opts,details:details,fingerprints:doc.fingerprints,
+                                gates:doc.gates,xy:xy.withUnsafeBytes{Data($0)},keys:run.keys)
+        let full = try LinkedMap.normalize(distant,extent:.full)
+        let auto = try LinkedMap.normalize(distant,extent:.automatic)
+        guard full.allSatisfy({(0...1).contains($0.x)}),
+              auto.filter({!(0...1).contains($0.x)}).count == 20,
+              auto[1199].y-auto[30].y > 0.85, full[1199].y-full[30].y < 0.05,
+              try LinkedMap.normalize(run,extent:.automatic) == LinkedMap.normalize(run,extent:.full)
+        else {throw Failure("Automatic framing or full range")}
         let parent = FitOptions(indices:[0,1],features:features,limit:1200,parent:"Region A")
         doc.gates[0].bounds = [-1e6,1e6,-1e6,1e6]
         doc.gates[0].freezeAxes(doc.scales)
@@ -107,5 +117,31 @@ enum MapSmoke {
         m.cancelTraining()
         guard m.trainingBridge.ticket() != token else {throw Failure("Idle worker release")}
         print("Bundled FlowSOM, full parent counts, stability, recut and worker reuse OK")
+        m.navigate(.umap); try ready()
+        let prior = m.project, image = m.linked?.left
+        var fit = FitOptions(indices:[1],features:features,limit:500,parent:"All",epochs:1,spread:5)
+        m.editingExploration = true
+        m.fitMap(fit)
+        do {try ready()} catch where m.failure != nil {}
+        guard m.trainingIssue != nil, m.failure != nil, m.project == prior, m.linked?.left === image,
+              m.editingExploration else {throw Failure("Missing UMAP error or lost previous result")}
+        m.failure = nil
+        fit.epochs = 20
+        m.fitMap(fit); m.cancelTraining(); try ready()
+        guard m.project == prior, m.linked?.left === image else {throw Failure("Cancel lost the map")}
+        print("Automatic framing, training failure and cancellation retain the map OK")
+        if CommandLine.arguments.contains("--metal") {
+            m.fitMap(fit); try ready()
+            guard let fresh = m.project.embeddings?.last, fresh.options == fit,
+                  m.linked?.totals == [1:500], m.trainingIssue == nil, !m.editingExploration,
+                  m.linked?.filter.extent == .automatic else {throw Failure("Spread retry or original tube IDs")}
+            m.selectMap(CGRect(x:0,y:0,width:0.5,height:1)); try ready()
+            let fitted = m.project.embeddings
+            m.filterMap{$0.extent = .central95}; try ready()
+            m.filterMap{$0.extent = .full}; try ready()
+            guard m.project.embeddings == fitted, m.linked?.outside == 0,
+                  m.linked?.totals == [1:500] else {throw Failure("Viewport changed source selection")}
+            print("Metal spread 5, selected tube, brush and range changes OK")
+        }
     }
 }

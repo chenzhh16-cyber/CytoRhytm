@@ -117,6 +117,7 @@ struct NavigationRail: View {
     private var matches: [Int] {
         let key = search.trimmingCharacters(in:.whitespacesAndNewlines)
         return f.samples.indices.filter { key.isEmpty || f.samples[$0].label.localizedCaseInsensitiveContains(key)
+            || m.project.sampleGroups?[f.samples[$0].sha]?.localizedCaseInsensitiveContains(key) == true
             || URL(fileURLWithPath:f.samples[$0].file).lastPathComponent.localizedCaseInsensitiveContains(key) }
     }
     private var sampleList: some View {
@@ -156,8 +157,13 @@ struct NavigationRail: View {
                                     } else {
                                         Image(systemName:"testtube.2").foregroundStyle(active ? Theme.green : Theme.muted)
                                     }
-                                    Text(sample.label).font(.system(size:13.5,weight:active ? .semibold : .regular))
-                                        .lineLimit(1).truncationMode(.middle)
+                                    VStack(alignment:.leading,spacing:0) {
+                                        Text(sample.label).font(.system(size:13.5,weight:active ? .semibold : .regular))
+                                            .lineLimit(1).truncationMode(.middle)
+                                        if let group = m.project.sampleGroups?[sample.sha] {
+                                            Text(group).font(.system(size:10)).foregroundStyle(Theme.muted).lineLimit(1)
+                                        }
+                                    }
                                     Spacer(minLength:1)
                                     if sample.pending == true {
                                         Image(systemName:"clock").foregroundStyle(Theme.muted)

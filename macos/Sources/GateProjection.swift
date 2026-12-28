@@ -99,7 +99,7 @@ struct GateProjection {
               run.id == map.run, map.exists(in:doc),run.current(doc) else {throw Failure("Missing UMAP source")}
         var source = doc
         source.selected = tube; source.focus = gate
-        let plane = try LinkedMap.coordinates(run,zoomed:false)
+        let plane = try LinkedMap.coordinates(run,extent:.full)
         let range = run.keys.withUnsafeBytes { raw -> Range<Int> in
             let keys = raw.bindMemory(to:UInt32.self)
             func lower(_ index:Int)->Int {

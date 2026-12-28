@@ -34,6 +34,11 @@ def ram():
 Info = namedtuple("Info", "hits misses maxsize currsize")
 
 
+def worker_budget(rows, limit=6):
+    """Bound simultaneous tube/column scratch space even on very large inputs."""
+    return max(1, min(limit, 6, os.cpu_count() or 4, ram() // max(1, rows * 1024)))
+
+
 class ColumnCache:
     """Byte-bounded LRU. Reserve at most a quarter for recently used active axes."""
     def __init__(self, lookup, budget=None):
@@ -68,8 +73,10 @@ class ColumnCache:
                 return self.entries[key][0]
             self.misses += 1
         result = self.lookup(*key)
-        # A linear column is a view into the already accounted sample.
-        size = 256 + sum(a.nbytes for a in result if a is not None and scale != "linear")
+        # Linear views share an eager sample. A lazily decoded linear column
+        # owns its storage and can outlive the decoder's smaller cache.
+        size = 256 + sum(a.nbytes for a in result if a is not None
+                         and (scale != "linear" or a.flags.owndata))
         if size > self.budget:
             return result
         with self.lock:
@@ -107,6 +114,7 @@ class Masks(Mapping):
         self.n = n
         self.records = {}
         self.by_rule = {}
+        self.full_rules = None
 
     def __len__(self):
         return len(self.records)
@@ -134,9 +142,85 @@ class Masks(Mapping):
     def reuse(self, name, parent, rule, previous):
         key = (self.records[parent].token,
                config_key({k:v for k,v in rule.items() if k not in ("id","parent")}))
-        if previous is not None and key in previous.by_rule:
-            self.records[name] = self.by_rule[key] = previous.by_rule[key]
+        if previous is not None:
+            record = previous.by_rule.get(key)
+            if record is None and previous.full_rules is not None:
+                record = previous.full_rules.get(key)
+            if record is not None:
+                self.records[name] = self.by_rule[key] = record
         return key
 
     def overlap(self, a, b):
         return int(np.bitwise_count(self.records[a].bits & self.records[b].bits).sum())
+
+
+class GateSnapshot:
+    """One atomic, disposable packed snapshot per tube in a private workspace.
+
+    Parent digests cover the whole chain, including the actual per-tube matrix,
+    time axis and cleaning. No dependency on sample position or display state.
+    """
+    limit = 32 << 20
+
+    def __init__(self, directory, prepared, exclusion, gates):
+        from hashlib import sha256
+        import json
+
+        def digest(parent, value):
+            return sha256(parent + json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+        sample = prepared.sample
+        self.path = directory / (sample.fingerprint + ".masks")
+        self.width = (len(sample.raw) + 7) // 8
+        self.keys = {"All": digest(b"", [sample.fingerprint, len(sample.raw), prepared.compensation,
+                                         prepared.time_axis, exclusion])}
+        for rule in gates:
+            parent = self.keys.get(rule.get("parent", "All"))
+            if parent is not None:
+                self.keys[rule["id"]] = digest(parent, rule)
+        self.records = {}
+        try:
+            with self.path.open("rb") as stream:
+                data = stream.read(self.limit + 1)
+        except OSError:
+            return
+        stride = 32 + self.width
+        if (len(data) > self.limit or len(data) < 32 or (len(data)-32) % stride or
+                sha256(memoryview(data)[32:]).digest() != data[:32]):
+            return
+        for offset in range(32, len(data), stride):
+            self.records[data[offset:offset+32]] = np.frombuffer(data, np.uint8, self.width, offset+32)
+
+    def get(self, name):
+        bits = self.records.get(self.keys.get(name))
+        if bits is not None:
+            # Don't pin the rest of the file for the lifetime of one gate.
+            bits = bits.copy()
+            bits.setflags(write=False)
+            return Population(bits, int(np.bitwise_count(bits).sum()))
+
+    def publish(self, masks):
+        from hashlib import sha256
+        from uuid import uuid4
+        if (self.width + 32) * len(masks) + 32 > self.limit:
+            return
+        if all(self.keys[name] in self.records for name in masks):
+            return
+        temp = self.path.with_suffix("." + uuid4().hex)
+        try:
+            with temp.open("xb") as stream:
+                checksum = sha256()
+                stream.write(bytes(32))
+                for name, record in masks.records.items():
+                    for part in (self.keys[name], record.bits):
+                        checksum.update(part)
+                        stream.write(part)
+                stream.seek(0)
+                stream.write(checksum.digest())
+            temp.replace(self.path)
+        except OSError:
+            # Disk pressure must never prevent gating or change counts.
+            try:
+                temp.unlink()
+            except OSError:
+                pass

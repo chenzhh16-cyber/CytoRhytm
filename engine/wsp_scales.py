@@ -71,8 +71,10 @@ def transform(raw, key, inverse=False):
     data = np.asarray(raw,dtype=float)
     if kind == "logicle":
         t,w,m,a = p
-        fn = transforms.logicle_inverse if inverse else transforms.logicle
-        return fn(data,None,t=t,w=w,m=m,a=a)
+        from .analysis import logicle_column
+        if inverse:
+            return transforms.logicle_inverse(data,None,t=t,w=w,m=m,a=a)
+        return logicle_column(data,t,w,m,a)
     if kind == "biex":
         v,b = _biex(*p)
         return np.interp(data,b,v) if inverse else np.interp(data,v,b)

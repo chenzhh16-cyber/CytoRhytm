@@ -110,11 +110,13 @@ extension DesktopDelegate {
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
                 if ProcessInfo.processInfo.environment["CYTO_TUBE_PRIORITY"] != nil {
-                    try await verifyTubePriority()
+                    try await verifyTubePriority(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_CONCURRENCY"] != nil {
                     try await verifyConcurrency()
                 } else if ProcessInfo.processInfo.environment["CYTO_PROGRESS"] != nil {
                     try await verifyAnalysisProgress(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_SPREAD"] != nil {
+                    try await verifySpread(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_READABILITY"] != nil {
                     try await verifyReadability(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_HEATMAP"] != nil {
@@ -139,16 +141,16 @@ extension DesktopDelegate {
                     try await verifyWindow(dir)
                 }
                 print("Window smoke done")
-                workspace.calculations.worker.shutdown(); workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
+                workspace.shutdownWorkers()
                 exit(0)
             } catch {
                 print("Window test failed", error.localizedDescription)
-                workspace.calculations.worker.shutdown(); workspace.trainingBridge.shutdown(); workspace.bridge.shutdown()
+                workspace.shutdownWorkers()
                 exit(3)
             }
         }
     }
-    private func verifyTubePriority() async throws {
+    private func verifyTubePriority(_ dir:URL) async throws {
         let m = workspace
         try await waitUntilReady()
         guard m.frame?.samples.count == 2, m.project.selected == 0 else {throw Failure("Expected two tubes")}
@@ -159,7 +161,7 @@ extension DesktopDelegate {
                   m.sample?.pending != true else {throw Failure("Foreground waited for other tubes")}
         }
         let hold = DispatchSemaphore(value:0)
-        m.calculations.worker.queue.async { _ = hold.wait(timeout:.now()+20) }
+        m.calculations.worker.queue.async { _ = hold.wait(timeout:.now()+60) }
         defer {hold.signal()}
         for (name,lo,hi) in [("First",10000.0,75000.0),("Second",20000.0,49000.0)] {
             let vertices = [[lo,5000.0],[hi,5000.0],[hi,85000.0],[lo,85000.0]]
@@ -185,6 +187,27 @@ extension DesktopDelegate {
         m.moveGate(moved)
         try await foreground()
         guard m.frame?.samples[0].pending == true, m.project.activeGates.last == moved else {throw Failure("Edit")}
+        m.navigate(.umap)
+        try await Task.sleep(nanoseconds:300_000_000)
+        try capture("setup-pending",in:dir)
+        guard m.frame?.hasPendingSamples == true else {throw Failure("Expected pending gate counts")}
+        if ProcessInfo.processInfo.environment["CYTO_PENDING_FIT"] != nil {
+            let x = window.contentView!.bounds.width - 62
+            mouse(.leftMouseDown,x,86)
+            try await Task.sleep(nanoseconds:50_000_000)
+            mouse(.leftMouseUp,x,86)
+            for _ in 0..<450 {
+                try await Task.sleep(nanoseconds:100_000_000)
+                if let message = m.failure {throw Failure(message)}
+                if m.linked != nil {break}
+            }
+            guard let fit = m.project.embeddings?.last, m.linked != nil, fit.options.indices == [0,1],
+                  fit.options.parent == "First", m.frame?.hasPendingSamples == true else {
+                throw Failure("UMAP waited for background or omitted a pending tube")
+            }
+            print("UMAP completed while background was held",fit.details.count)
+        }
+        m.navigate(.gating)
         let viewport = m.viewport, current = m.project, points = m.frame?.pointToken
         hold.signal()
         try await waitUntilReady()
@@ -292,6 +315,103 @@ extension DesktopDelegate {
             throw Failure("Navigation or pending gate name lost")
         }
         print("Navigation accepted while counting, edited name preserved OK")
+    }
+    private func verifySpread(_ dir: URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.language = .chinese
+        m.navigate(.umap)
+        try await waitUntilReady()
+        var fit = FitOptions(indices:[0,1],features:["Blue-A","Red-A","Violet-A","Orange-A","Green-A","Yellow-A"],
+                             limit:4000,parent:"All",epochs:50,minDist:0.1,spread:0.1)
+        m.fitMap(fit); try await waitUntilReady()
+        guard let map = m.linked, map.filter.extent == .automatic else {throw Failure("Missing automatic view")}
+        let runs = m.project.embeddings
+        try capture("auto",in:dir)
+        m.filterMap{$0.extent = .full}; try await waitUntilReady()
+        try capture("full",in:dir)
+        guard m.linked?.outside == 0, m.linked?.totals == map.totals,
+              m.project.embeddings == runs else {throw Failure("Range changed events")}
+        fit.spread = 5
+        m.fitMap(fit); try await waitUntilReady()
+        guard m.project.embeddings?.count == 2, m.linked?.index == 1,
+              m.project.embeddings?.last?.keys == runs?.first?.keys else {throw Failure("Spread refit")}
+        try capture("spread-5",in:dir)
+        print("Automatic view offscreen",map.outside,"of",map.normalized.count)
+        m.navigate(.board); try await waitUntilReady()
+        try await click(891,85) // Select shown
+        try await click(450,583)
+        guard let editor = window.firstResponder as? NSTextView else {throw Failure("Workspace group name field")}
+        editor.insertText("Control",replacementRange:editor.selectedRange())
+        try await Task.sleep(nanoseconds:140_000_000)
+        try await click(782,583)
+        guard m.project.groupNames == ["Control","Control"], !m.calculations.active else {throw Failure("Batch grouping")}
+        let csv = try DataExport(doc:m.project,frame:m.frame!,linked:nil).csv(.board)
+        guard String(decoding:csv,as:UTF8.self).components(separatedBy:"Control").count == 3 else {throw Failure("Groups CSV")}
+        print("Workspace table selection, assignment and CSV OK")
+        m.assignSampleGroup("Model",to:[1]); try await waitUntilReady()
+        try capture("workspace-groups",in:dir)
+        m.navigate(.umap); try await waitUntilReady()
+        m.displayMap(1); try await waitUntilReady()
+        m.filterMap{$0.color = MapFilter.byGroup}; try await waitUntilReady()
+        try capture("umap-groups",in:dir)
+        m.displayMap(0); try await waitUntilReady()
+        m.navigate(.clusters); m.editingExploration = true
+        try await waitUntilReady()
+        try capture("setup-groups",in:dir)
+        let som = AnalysisOptions(kind:.clusters,indices:[0,1],features:fit.features,parent:"All",
+                                  k:10,algorithm:"flowsom",side:10,epochs:5,limit:12000)
+        m.runExplore(som,nil); try await waitUntilReady()
+        guard let original = m.population, original.outside == map.outside, original.mapped == 4000
+        else {throw Failure("FlowSOM automatic view")}
+        try capture("pop-auto",in:dir)
+        m.refreshPopulation{$0.extent = .full}; try await waitUntilReady()
+        guard m.population?.outside == 0, m.population?.scatter === original.scatter,
+              m.population?.preview == original.preview else {throw Failure("Reframe rebuilt full scatter")}
+        try capture("pop-full",in:dir)
+        m.refreshPopulation{$0.extent = .automatic; $0.bySampleGroup = true}
+        try await waitUntilReady()
+        try capture("pop-groups",in:dir)
+        try await click(46,502)
+        try await click(45,560,modifiers:.command)
+        guard m.population?.filter.groups == [0,2],
+              m.population?.highlighted == original.preview[0]+original.preview[2]
+        else {throw Failure("Command row click")}
+        try capture("pop-command",in:dir)
+        try await click(350,502,modifiers:.command)
+        guard m.population?.filter.groups == [2] else {throw Failure("Command heatmap deselect")}
+        try await click(150,502)
+        guard m.population?.filter.groups == [0] else {throw Failure("Event count single click")}
+        let order = Array(0..<10)
+        m.refreshPopulation{$0.select(2,order:order,shift:false)}
+        m.refreshPopulation{$0.select(5,order:order,shift:false,command:true)}
+        m.refreshPopulation{$0.select(7,order:order,shift:false,command:true)}
+        try await waitUntilReady()
+        guard m.population?.filter.groups == [2,5,7] else {throw Failure("Rapid command clicks")}
+        m.refreshPopulation{$0.select(5,order:order,shift:false,command:true)}
+        try await waitUntilReady()
+        guard m.population?.filter.groups == [2,7] else {throw Failure("Command deselect")}
+        m.refreshPopulation{$0.select(0,order:order,shift:false)}
+        try await waitUntilReady()
+        guard m.population?.filter.groups == [0] else {throw Failure("Single select")}
+        m.refreshPopulation{$0.sampleGroup = "Model"}
+        try await waitUntilReady()
+        guard m.population?.counts == m.project.cluster?.result.rows[1].sizes, m.population?.mapped == 2000
+        else {throw Failure("Group scope")}
+        try capture("pop-model",in:dir)
+        m.pinCurrentMap()
+        m.navigate(.layout); try await waitUntilReady()
+        let url = dir.appendingPathComponent("groups.cytorhytm")
+        try m.project.save(url)
+        guard try Project.open(url) == m.project, let figure = m.project.currentLayout.figures.last,
+              m.layouts[figure.id]?.count == 2000, figure.map?.filter.color == MapFilter.byGroup
+        else {throw Failure("Group layout persistence")}
+        m.openFigure(figure); try await waitUntilReady()
+        guard m.population?.filter.sampleGroup == "Model", m.population?.filter.bySampleGroup == true,
+              m.population?.filter.groups == [0], m.population?.filter.extent == .automatic
+        else {throw Failure("Group figure restore")}
+        print("Population view, group colors, group scope, multi-selection and saved layout OK")
     }
     private func verifyAnalysisProgress(_ dir: URL) async throws {
         let m = workspace
@@ -1136,7 +1256,7 @@ extension DesktopDelegate {
               m.project.embeddings![m.project.embeddingIndex!] == sourceMap else {
             throw Failure("Gate UMAP geometry: \(m.projectionError ?? "no view")")
         }
-        let coordinates = try LinkedMap.normalize(sourceMap,zoomed:false)
+        let coordinates = try LinkedMap.normalize(sourceMap,extent:.full)
         var expected = [UInt32:SIMD2<Float>]()
         let colors = LinkedMap.match(sourceMap,run.result.assignments)
         sourceMap.keys.withUnsafeBytes { raw in
@@ -1438,12 +1558,10 @@ extension DesktopDelegate {
         try dump(.gating)
         m.navigate(.board)
         try await waitUntilReady()
-        m.removeTile(1)
-        guard m.project.board == [0], m.project.paths.count == 2,
-              m.boardDrop([URL(fileURLWithPath:m.project.paths[1])]) else { throw Failure("Drop") }
-        try await waitUntilReady()
-        guard m.tiles.count == 2 else {throw Failure("Board")}
-        try dump(.board)
+        m.assignSampleGroup("Control",to:[0])
+        let csv = try DataExport(doc:m.project,frame:frame,linked:nil).csv(.board)
+        guard String(decoding:csv,as:UTF8.self).contains("Control"), !m.calculations.active else {throw Failure("Workspace groups")}
+        try capture("board",in:dir)
         m.popBoard()
         try await waitUntilReady()
         guard m.boardWindow?.isVisible == true, m.panel == .gating else { throw Failure("Floating board") }
