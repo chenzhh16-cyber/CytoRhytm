@@ -1,5 +1,7 @@
 """Invariants for the interactive engine. Time is deliberately not an assertion."""
 import copy
+import csv
+import io
 import json
 import mmap
 from pathlib import Path
@@ -15,7 +17,20 @@ from flowio import FlowData
 from engine.clustering import ClusterInput, flowsom
 from engine.desktop import Session
 from engine.fcs import AnalysisError, read_sample
+from engine.run import _export_masks, _write_events
 from examples.make_workbench import create
+
+
+class EventExportTests(unittest.TestCase):
+    def test_csv_matches_original_at_digit_and_block_boundaries(self):
+        for n in (0, 10, 101, 100001):
+            rows = np.arange(n)
+            masks = {"All": rows % 3 != 0, "B": rows % 7 == 0}
+            actual, expected = io.StringIO(newline=""), io.StringIO(newline="")
+            _write_events(actual, "s_123", masks, ["missing", "B", "last"])
+            csv.writer(expected).writerows(
+                ("s_123", j, int(masks["All"][j]), "", int(masks["B"][j]), "") for j in range(n))
+            self.assertEqual(actual.getvalue(), expected.getvalue())
 
 
 class IncrementalTests(unittest.TestCase):
@@ -126,6 +141,31 @@ class IncrementalTests(unittest.TestCase):
             self.s.execute("render",self.doc)
             self.assertEqual([a.args[0] for a in compute.call_args_list], [1,0])
         self.check_reference()
+
+    def test_export_reuses_only_matching_transforms_within_sample(self):
+        sample = self.s.prepared[0]
+        rules = [dict(self.s.rules[0][2], id=str(j), parent="All") for j in range(3)]
+        rules[1] = dict(rules[1], axis_transforms={"Red-A": {"kind": "log10"}})
+        rules[2] = dict(rules[2], parent="1")
+        expected = gates.populations(sample, rules)
+        with patch("engine.run.gate_column", wraps=gates.gate_column) as read:
+            actual = _export_masks(sample, rules, None)
+        for gate in expected:
+            np.testing.assert_array_equal(actual[gate], expected[gate])
+        self.assertEqual(read.call_count, 4)
+
+    def test_shared_histograms_match_individual_gates_and_only_transform_once(self):
+        opts = dict(indices=[0], features=["Blue-A", "Red-A"], parent="All", allGates=True)
+        scales = {"Blue-A": "logicle", "Red-A": "wide"}
+        self.doc["exclusions"] = {self.doc["fingerprints"][0]:dict(channel="Time",intervals=[[0,.5]])}
+        self.s.evaluate(self.doc)
+        with patch.object(statistics, "transform_axis", wraps=statistics.transform_axis) as transform:
+            together = statistics.summarize(self.s, opts, scales)
+        self.assertEqual(sum(len(call.args[0]) > 2 for call in transform.call_args_list), 2)
+        self.s.stat_cache[0].clear()
+        for row in together["rows"]:
+            single = dict(opts, allGates=False, parent=row["gate"])
+            self.assertEqual(statistics.summarize(self.s, single, scales)["rows"], [row])
 
     def test_stats_refresh_reference_and_ancestor(self):
         opts = dict(indices=[0,1],features=["Blue-A"],parent="Region A",allGates=True)

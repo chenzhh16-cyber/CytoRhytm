@@ -1,6 +1,9 @@
 """Batch population statistics. A missing gate is never counted as an empty one."""
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 
+from .cache import worker_budget
 from .desktop import transform_axis
 from .fcs import AnalysisError
 
@@ -15,7 +18,7 @@ def ratio(value, denominator):
     return float(100 * value / denominator) if denominator else None
 
 
-def channel_stats(raw, scale, bounds, percentile, methods):
+def channel_stats(raw, scale, bounds, percentile, methods, *, plotted=None):
     # Arithmetic and order statistics retain the actual corrected event values.
     item = {"mean": float(raw.mean(dtype=float)), "median": float(np.median(raw))}
     if methods.intersection({"p25", "p75", "percentile", "robustSD", "robustCV"}):
@@ -40,7 +43,9 @@ def channel_stats(raw, scale, bounds, percentile, methods):
             mode = geometric = float(raw[0])
         else:
             width = (right-left)/BINS
-            counts = np.histogram(transform_axis(raw,scale), bins=BINS, range=bounds)[0]
+            if plotted is None:
+                plotted = transform_axis(raw, scale)
+            counts = np.histogram(plotted, bins=BINS, range=bounds)[0]
             geo_bin = np.exp(np.average(np.log(np.arange(1, BINS+1)), weights=counts))
             centers = left + width * np.array([counts.argmax()+.5, geo_bin-.5])
             mode, geometric = transform_axis(centers,scale,inverse=True)
@@ -51,9 +56,65 @@ def channel_stats(raw, scale, bounds, percentile, methods):
 def extrema(session, i, col):
     cache = session.extrema[i]
     if col not in cache:
-        raw = session.prepared[i].corrected[:,col][session.masks[i]["All"]]
+        raw = session.prepared[i].corrected[:, col]
+        masks = session.masks[i]
+        if masks.records["All"].count != masks.n:
+            raw = raw[masks["All"]]
         cache[col] = float(raw.min()), float(raw.max())
     return cache[col]
+
+
+def _gate_metrics(data, columns, axes, masks, gate, percentile, methods):
+    """Share one read-only selection per gate. Preserve the requested channel order."""
+    n = masks.records[gate].count
+    rows = slice(None) if n == masks.n else masks[gate]
+
+    def calculate(col, axis):
+        values = np.ascontiguousarray(data[rows, col])
+        return channel_stats(values, axis["scale"], axis["bounds"], percentile, methods)
+
+    workers = worker_budget(n, len(columns))
+    if workers > 1 and n >= 50_000:
+        with ThreadPoolExecutor(workers, thread_name_prefix="stats") as pool:
+            return list(pool.map(calculate, columns, axes))
+    return list(map(calculate, columns, axes))
+
+
+def _tube_metrics(data, columns, axes, masks, gates, percentile, methods):
+    """Only batch uncached gates when they would transform more than a full column."""
+    if not columns:
+        for _ in gates:
+            yield ()
+        return
+
+    def expensive(scale):
+        return scale in ("logicle", "wide") or scale.startswith("wsp:logicle:")
+
+    if (not methods.intersection({"mode", "graphGeoMean"})
+            or not any(expensive(axis["scale"]) for axis in axes)
+            or sum(masks.records[g].count for g in gates) <= masks.n):
+        for gate in gates:
+            yield _gate_metrics(data, columns, axes, masks, gate, percentile, methods)
+        return
+
+    def calculate(col, axis):
+        scale, bounds = axis["scale"], axis["bounds"]
+        raw = np.ascontiguousarray(data[:, col])
+        plotted = transform_axis(raw, scale) if expensive(scale) and bounds[0] != bounds[1] else None
+        items = []
+        for gate in gates:
+            # Unpack just one mask at a time, regardless of the number of gates.
+            rows = slice(None) if masks.records[gate].count == masks.n else masks[gate]
+            items.append(channel_stats(raw[rows], scale, bounds, percentile, methods,
+                                       plotted=None if plotted is None else plotted[rows]))
+        return items
+
+    workers = worker_budget(masks.n, len(columns))
+    if workers > 1 and masks.n >= 50_000:
+        with ThreadPoolExecutor(workers, thread_name_prefix="stats") as pool:
+            yield from zip(*pool.map(calculate, columns, axes))
+    else:
+        yield from zip(*map(calculate, columns, axes))
 
 
 def summarize(session, opts, scales):
@@ -109,6 +170,7 @@ def summarize(session, opts, scales):
         def token(name):
             return masks.records[name].token if name in masks else None
         refs = tuple(token(ref) for ref in references)
+        pending = []
         for gate in gates:
             ancestor = summary[gate]["parent_id"] if gate in masks else None
             grand = summary[ancestor]["parent_id"] if ancestor else None
@@ -145,10 +207,13 @@ def summarize(session, opts, scales):
                        pctGrand=ratio(n,summary[grand]["count"]) if grand else None)
             if not n:
                 continue
-            mask = masks[gate] if names else None
-            for col, axis in zip(columns[i],axes):
-                values = data[i][mask,col]
-                item = channel_stats(values, axis["scale"], axis["bounds"], percentile, methods)
+            pending.append((key, row))
+        if not pending:
+            continue
+        wanted = [row["gate"] for _, row in pending]
+        metrics = _tube_metrics(data[i], columns[i], axes, masks, wanted, percentile, methods)
+        for (key, row), items in zip(pending, metrics, strict=True):
+            for item in items:
                 row["means"].append(item.pop("mean"))
                 row["medians"].append(item.pop("median"))
                 row["metrics"].append({key:v for key,v in item.items() if key in methods})

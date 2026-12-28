@@ -43,19 +43,35 @@ struct PopulationLink {
     let counts, hits, comparable: [Int]
     let totalReference: Int
     private let map: Embedding?
-    private let mapGroups: [Int]
+    let mapGroups: [Int]
+    private(set) var normalized = [SIMD2<Float>]()
     let sampleGroups:[String]
+    let groupPalette:[String:UInt32]
     private(set) var embedding: CGImage?
     private(set) var preview = [Int]()
     private(set) var mapped = 0, highlighted = 0, outside = 0
     let parentHistogram, histogram: [Int]
+
+    private func matchesRows(_ data:Data,in doc:Project,run:ClusterRun) -> Bool {
+        guard let old = doc.clusterRuns?.first(where:{$0.id == id}), old.current(doc), run.current(doc),
+              let prior = old.result.assignments, prior.count == data.count else {return false}
+        return data.withUnsafeBytes { a in
+            prior.withUnsafeBytes { b in
+                let lhs = a.bindMemory(to:UInt32.self), rhs = b.bindMemory(to:UInt32.self)
+                for j in stride(from:0,to:lhs.count,by:3) {
+                    if lhs[j] != rhs[j] || lhs[j+1] != rhs[j+1] {return false}
+                }
+                return true
+            }
+        }
+    }
 
     static func make(_ doc: Project, filter f: PopulationFilter, previous: PopulationLink?,
                      bridge: Bridge, token: Int) throws -> Self {
         guard let run = doc.cluster, let data = run.result.assignments else { throw Failure("Missing cluster data") }
         let names = doc.groupNames
         let allowed = names.indices.map {f.includes($0,names:names)}
-        let palette = LinkedMap.groupColors(names)
+        let palette = doc.groupPalette
         let tubeColors = names.map {palette[$0]!}
         let heatmap:PhenotypeHeatmap
         if let previous, previous.id == run.id {heatmap = previous.heatmap}
@@ -67,9 +83,14 @@ struct PopulationLink {
         plane.x = f.x; plane.y = f.y; plane.focus = f.gate ?? "All"
         plane.selected = run.options.indices[0]
         let source: Data
-        if run.residual != doc.residual {
-            source = Data()
-        } else if let p = previous, p.id == run.id, p.filter.x == f.x, p.filter.y == f.y,
+        // Membership comes from the saved row keys. Keep the parent path on
+        // the first link so the training worker can reuse its loaded samples.
+        plane.residual = run.residual
+        plane.exclusions = run.exclusions
+        // Different versions can share channel values only when the ordered
+        // sample and event keys match. Labels, colors and counts are rebuilt.
+        if let p = previous, p.id == run.id || p.matchesRows(data,in:doc,run:run),
+                  p.filter.x == f.x, p.filter.y == f.y,
                   p.filter.gate == f.gate, p.filter.marker == f.marker {
             source = p.source
         } else {
@@ -136,17 +157,20 @@ struct PopulationLink {
             }
         }
         let scatter = source.isEmpty ? nil : try LinkedMap.bitmap(pixels)
-        let map = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
-        let active = run.residual == doc.residual && map?.current(doc) == true ? map : nil
+        let active = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
         let groups: [Int]
-        if let previous, previous.id == run.id, previous.map == active, run.current(doc) {
+        if let previous, previous.id == run.id, previous.map?.keys == active?.keys {
             groups = previous.mapGroups
         } else {
-            groups = try active.map {try LinkedMap.currentLabels($0,doc,bridge:bridge,token:token)} ?? []
+            groups = active.map {LinkedMap.match($0,data)} ?? []
         }
         var link = Self(id:run.id,filter:f,heatmap:heatmap,source:source,scatter:scatter,
                         counts:counts,hits:hits,comparable:comparable,totalReference:totalReference,
-                        map:active,mapGroups:groups,sampleGroups:names,parentHistogram:background,histogram:bins)
+                        map:active,mapGroups:groups,sampleGroups:names,groupPalette:palette,parentHistogram:background,histogram:bins)
+        // A refit may keep the embedding ID. Compare coordinates, not just the ID.
+        if let previous, previous.filter.extent == f.extent, previous.map?.xy == active?.xy {
+            link.normalized = previous.normalized
+        }
         try link.reframe(f.extent)
         return link
     }
@@ -155,12 +179,13 @@ struct PopulationLink {
     // clustering. Count matched rows before clipping so UMAP N remains stable.
     mutating func reframe(_ extent:MapExtent) throws {
         guard let map else {return}
+        if normalized.isEmpty || filter.extent != extent {
+            normalized = try LinkedMap.normalize(map,extent:extent)
+        }
         filter.extent = extent
-        let coords = try LinkedMap.normalize(map,extent:extent)
         let colors = (1...counts.count).map(LinkedMap.clusterColor)
         let allowed = sampleGroups.indices.map {filter.includes($0,names:sampleGroups)}
-        let palette = LinkedMap.groupColors(sampleGroups)
-        let tubeColors = sampleGroups.map {palette[$0]!}
+        let tubeColors = sampleGroups.map {groupPalette[$0]!}
         var pixels = Array(repeating:UInt32(0xffffff),count:LinkedMap.size * LinkedMap.size)
         mapped = 0; highlighted = 0; outside = 0
         preview = Array(repeating:0,count:counts.count)
@@ -173,7 +198,7 @@ struct PopulationLink {
                 mapped += 1
                 preview[g] += 1
                 if selected {highlighted += 1}
-                let p = coords[i]
+                let p = normalized[i]
                 guard p.x >= 0, p.y >= 0, p.x <= 1, p.y <= 1 else {outside += 1; continue}
                 let dim = !filter.groups.isEmpty && !selected
                 let color = filter.bySampleGroup ? tubeColors[tube] : colors[g]

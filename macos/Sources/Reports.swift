@@ -16,8 +16,8 @@ struct ReportView: View {
         switch m.panel {
         case .statistics:
             if let table = m.project.currentTable, table.waiting == true {
-                return m.tr("A selected population is missing. Restore it to refresh this table, or choose another population and run again.",
-                            "原统计门已缺失。恢复该门后会自动更新，也可改选其他门重新运行。")
+                return m.tr("Restore the missing population or select another one, then run the analysis.",
+                            "请恢复原统计门或改选其他门，再运行统计。")
             }
             return m.tr("Compare intensity, spread, percentiles and population frequencies across tubes. Select one population or the entire gate tree.",
                         "选择一个群体或整棵门树，逐管比较荧光强度、离散度、百分位数和群体占比。")
@@ -33,7 +33,7 @@ struct ReportView: View {
         VStack(spacing:0) {
             if let report = m.report {
                 if settingsChanged(since:report.options) {
-                    Text(m.tr("Showing the last run. Run again to apply the new settings.","当前显示上次结果。重新运行可应用新设置。"))
+                    Text(m.tr("Showing the saved result. Run again to save a separate result.","正在查看已保存的结果。再次运行将另存一份。"))
                         .foregroundStyle(.orange).padding(.top,12)
                 }
                 if m.panel == .statistics {

@@ -1,7 +1,9 @@
 """High-dimensional grouping. The host owns identity, sampling, transforms and exports."""
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from threading import local
 from typing import Callable, Protocol
 
 import mmap
@@ -14,7 +16,8 @@ from scipy.spatial.distance import cdist
 from .analysis import _transform
 from .fcs import AnalysisError, backing_store, mapped_array
 from . import som
-from .reduction import SEED, gather, integer, select_rows
+from .cache import ram, worker_budget
+from .reduction import SEED, gather, integer, read_column, row_blocks, select_rows
 
 
 @dataclass(frozen=True)
@@ -262,71 +265,94 @@ def _scratch_column(n):
 
 
 def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None):
-    """One linear column at a time. All supported scales are monotone, so
+    """One linear column per worker. All supported scales are monotone, so
     transform the bracketing order statistics BEFORE interpolation. This also
     preserves the distinct float64 linear and float32 display median rules.
     """
     from .desktop import scale_rule
-    integer(k, 2, 64, "K")
+    # A manual merge may collapse every group. Fitting still requires K >= 2.
+    integer(k, 1, 64, "K")
     if (not len(keys) or len(labels) != len(keys) or labels.min() < 0 or labels.max() >= k
             or not markers or len(set(markers)) != len(markers)
             or transform not in (None, "logicle", "wide", "linear", "asinh")):
         raise AnalysisError("Invalid phenotype data")
     if progress:
         progress("medians", 0, len(markers))
-    signals = {c.detector for c in session.panel.samples[0].channels if c.role == "signal"}
+    channels = session.panel.samples[0].channels
+    if not set(markers) <= {c.detector for c in channels}:
+        raise AnalysisError("UMAP 通道或门无效")
+    signals = {c.detector for c in channels if c.role == "signal"}
     index_type = np.uint32 if len(keys) < 2**32 else np.intp
-    # Scatter each input block into contiguous populations. No second pooled
+    # Reuse the same scatter indices across markers. Each worker owns one
     # column, even when one cluster contains nearly every event.
     destination = np.empty(len(keys), dtype=index_type)
     offsets = np.r_[0, np.bincount(labels, minlength=k).cumsum()]
     members = [slice(lo, hi) for lo, hi in zip(offsets, offsets[1:])]
+    blocks = []
     for start in range(0, len(keys), BLOCK):
         if start and tuple(keys[start-1]) >= tuple(keys[start]):
             raise AnalysisError("UMAP 事件索引无效")
         part = labels[start:start+BLOCK]
-        for j in np.unique(part):
+        for j in np.flatnonzero(np.bincount(part, minlength=k)):
             indices = np.flatnonzero(part == j)
             destination[start + indices] = np.arange(offsets[j], offsets[j]+len(indices), dtype=index_type)
             offsets[j] += len(indices)
-    raw = _scratch_column(len(keys))
+        for block in row_blocks(session, keys[start:start+BLOCK]):
+            blocks.append((block, destination[start+block.start:start+block.stop]))
+
     medians = [[] for _ in members]
     heat = [[] for _ in members]
+    active = [j for j, sl in enumerate(members) if sl.start != sl.stop]
     ranks = np.array([.01, .99]) * (len(keys)-1)
     bounds = np.column_stack((np.floor(ranks), np.ceil(ranks))).astype(np.intp)
-    for column, name in enumerate(markers):
-        for start in range(0, len(keys), BLOCK):
-            sl = slice(start, start+BLOCK)
-            raw[destination[sl]] = gather(session, keys[sl], [name], transform="linear", dtype=np.float64)[:, 0]
+    scratch = local()
+
+    def compute(name):
+        if not hasattr(scratch, "column"):
+            scratch.column = _scratch_column(len(keys))
+        raw = scratch.column
+        for block, dest in blocks:
+            values = read_column(session, block, name, "linear")
+            if not np.isfinite(values).all():
+                raise AnalysisError("Nonfinite marker data")
+            raw[dest] = values
         pairs = []
-        for row, indices in zip(medians, members):
-            if indices.start == indices.stop:
-                continue
-            values = raw[indices]
+        for j in active:
+            values = raw[members[j]]
             mid = [(len(values)-1)//2, len(values)//2]
             values.partition(mid)
-            pair = values[mid]
-            row.append(float(pair.mean()))
-            pairs.append(pair)
-        if transform is not None:
-            raw.partition(bounds.ravel())
-            anchors = np.vstack((raw[bounds], pairs))
-            if name in signals and transform != "linear":
-                anchors = _transform(anchors.ravel(), scale_rule(transform)).reshape(-1, 2)
-            anchors = anchors.astype(np.float32)
-            if not np.isfinite(anchors).all():
-                raise AnalysisError("Nonfinite marker data")
-            # Match NumPy's linear quantile interpolation from the nearer end.
-            a, b = anchors[:2].T
-            t = ranks - bounds[:, 0]
-            low, high = np.where(t < .5, a + (b-a)*t, b - (b-a)*(1-t))
-            width = high-low if high > low else 1.
-            display = anchors[2:].mean(axis=1).astype(float)
-            active = (row for row, indices in zip(heat, members) if indices.start != indices.stop)
-            for row, value in zip(active, np.clip((display-low)/width, 0, 1)):
-                row.append(float(value))
-        if progress:
-            progress("medians", column+1, len(markers))
+            pairs.append(values[mid])
+        linear = np.asarray(pairs).mean(axis=1)
+        if transform is None:
+            return linear, None
+        raw.partition(bounds.ravel())
+        anchors = np.vstack((raw[bounds], pairs))
+        if name in signals and transform != "linear":
+            anchors = _transform(anchors.ravel(), scale_rule(transform)).reshape(-1, 2)
+        anchors = anchors.astype(np.float32)
+        if not np.isfinite(anchors).all():
+            raise AnalysisError("Nonfinite marker data")
+        # Match NumPy's linear quantile interpolation from the nearer end.
+        a, b = anchors[:2].T
+        t = ranks - bounds[:, 0]
+        low, high = np.where(t < .5, a + (b-a)*t, b - (b-a)*(1-t))
+        width = high-low if high > low else 1.
+        display = anchors[2:].mean(axis=1).astype(float)
+        return linear, np.clip((display-low)/width, 0, 1)
+
+    # Bound parallel float64 buffers to 256 MiB. Larger single columns use
+    # the mapped fallback. Only the caller appends results and reports progress.
+    workers = min(worker_budget(len(keys), len(markers)), max(1, (256 << 20) // (8*len(keys))))
+    parallel = workers > 1 and len(keys) >= 50_000
+    with (ThreadPoolExecutor(workers, thread_name_prefix="median") if parallel else nullcontext()) as pool:
+        results = pool.map(compute, markers) if pool else map(compute, markers)
+        for column, (linear, display) in enumerate(results, 1):
+            for i, j in enumerate(active):
+                medians[j].append(float(linear[i]))
+                if display is not None:
+                    heat[j].append(float(display[i]))
+            if progress:
+                progress("medians", column, len(markers))
     return medians, heat
 
 
@@ -376,6 +402,12 @@ def cluster(session, opts, *, progress=None):
         raise AnalysisError("分析通道无效")
     if progress:
         progress("sample")
+    cache = getattr(session, "cluster_cache", None) if hasattr(session, "slots") else None
+    if cache is not None:
+        identity = tuple((i, session.masks[i].records[opts["parent"]].token) for i in opts["indices"])
+        inputs = identity, tuple(features), transform, standardize
+        if cache.get("inputs") != inputs:
+            cache.clear()
     source = opts.get("prototype")
     if source is None:
         if opts.get("sourceID"):
@@ -386,15 +418,21 @@ def cluster(session, opts, *, progress=None):
         training = len(fit_keys)
         if training < (side*side if som else k):
             raise AnalysisError("Training N is smaller than the grid or K")
-        pool = gather(session, fit_keys, features, transform=transform, progress=progress)
-        if progress:
-            progress("scale")
-        sd = pool.std(axis=0,dtype=float)
-        if np.count_nonzero(sd) < 2:
-            raise AnalysisError("聚类至少需要两个有变化的通道")
-        offset = pool.mean(axis=0,dtype=float) if standardize else np.zeros(len(features))
-        scale = np.where(sd>0,sd,1) if standardize else np.ones(len(features))
-        _scale(pool, offset, scale)
+        # Full-parent training has deterministic row order even when the seed
+        # changes. A matrix scaled on a smaller training sample is not equivalent.
+        if training == n and cache and cache.get("full_fit") and cache["values"] is not None:
+            pool = cache["values"]
+            offset, scale = cache["full_fit"]
+        else:
+            pool = gather(session, fit_keys, features, transform=transform, progress=progress)
+            if progress:
+                progress("scale")
+            sd = pool.std(axis=0,dtype=float)
+            if np.count_nonzero(sd) < 2:
+                raise AnalysisError("聚类至少需要两个有变化的通道")
+            offset = pool.mean(axis=0,dtype=float) if standardize else np.zeros(len(features))
+            scale = np.where(sd>0,sd,1) if standardize else np.ones(len(features))
+            _scale(pool, offset, scale)
     else:
         if (not som or source["features"] != features or source["transform"] != transform
                 or source["standardize"] != standardize or source["side"] != side):
@@ -425,6 +463,28 @@ def cluster(session, opts, *, progress=None):
         if not n:
             raise AnalysisError("父门内没有事件")
     part = parts[0]
+    # Reuse only complete, ordered parent matrices from the desktop training
+    # session. A new mask, compensation or permutation invalidates the match.
+    cached_nodes = cached_distances = retained = None
+    reuse_nodes = False
+    if cache is not None:
+        matrix_key = offset.tobytes(), scale.tobytes()
+        if cache.get("key") != matrix_key:
+            cache.clear()
+        budget = min(384 << 20, ram() // 40)
+        code_key = part.codes.tobytes() if som else None
+        if som and n * 6 <= budget:
+            budget -= n * 6
+            if cache.get("codes") == code_key and cache.get("nodes") is not None:
+                cached_nodes, cached_distances = cache["nodes"]
+                reuse_nodes = True
+            else:
+                cached_nodes = np.empty(n, dtype="<u2")
+                cached_distances = np.empty(n, dtype="<f4")
+        if n * len(features) * 4 <= budget:
+            if pool is None:
+                pool = cache.get("values")
+            retained = pool if pool is not None else np.empty((n, len(features)), dtype="<f4")
     extra = dict(training=training, backend="cytorhytm-online-som-average-v1" if som else part.backend)
     sums = np.zeros((k, len(features)))
     counts = np.zeros(k, dtype=np.int64)
@@ -449,9 +509,16 @@ def cluster(session, opts, *, progress=None):
                 if pool is None:
                     x = gather(session, block, features, transform=transform)
                     _scale(x, offset, scale)
+                    if retained is not None:
+                        retained[lo:hi] = x
                 else:
                     x = pool[lo:hi]
-                nodes, distances = nearest(x, part.codes)
+                if reuse_nodes:
+                    nodes, distances = cached_nodes[lo:hi], cached_distances[lo:hi]
+                else:
+                    nodes, distances = nearest(x, part.codes)
+                    if cached_nodes is not None:
+                        cached_nodes[lo:hi], cached_distances[lo:hi] = nodes, distances
                 if som:
                     node_counts += np.bincount(nodes, minlength=side*side)
                     nodes.astype("<u2").tofile(nodes_file)
@@ -496,4 +563,9 @@ def cluster(session, opts, *, progress=None):
     extra["markerMedians"], heat = _phenotypes(session, keys, labels, profile, k, transform, progress)
     if progress:
         progress("write")
+    if cache is not None:
+        # Publish only after all blocks, the phenotype pass and callbacks succeed.
+        full_fit = (offset, scale) if source is None and training == n else cache.get("full_fit")
+        cache.update(inputs=inputs, key=matrix_key, full_fit=full_fit, values=retained, codes=code_key,
+                     nodes=None if cached_nodes is None else (cached_nodes, cached_distances))
     return dict(rows=rows, profiles=profiles, cycles=[], heat=heat, **extra)

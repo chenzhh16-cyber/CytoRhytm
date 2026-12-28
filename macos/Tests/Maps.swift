@@ -56,7 +56,40 @@ enum MapSmoke {
         m.filterMap{$0.color = MapFilter.byGroup}; try ready()
         guard m.linked?.groupCounts(for:"Control").fitted == 1200, m.linked?.rows.colorScale == nil
         else {throw Failure("Pooled legend")}
+        m.setGroupColor(0x9047C7,for:" Model "); try ready()
+        m.setGroupColor(0x008874,for:"Empty"); try ready()
         m.assignSampleGroup("Model",to:[1]); try ready()
+        func hasPixel(_ image:CGImage, _ rgb:UInt32) -> Bool {
+            (image.dataProvider!.data! as Data).withUnsafeBytes { $0.bindMemory(to:UInt32.self).contains(rgb) }
+        }
+        guard let all = m.linked, hasPixel(all.left,0x9047C7),hasPixel(all.right,0x9047C7),
+              all.groupPalette["Empty"] != nil,all.groupPalette["Control"] == LinkedMap.tubes[0]
+        else {throw Failure("Group palette or stability")}
+        m.setGroupColor(0xCA4521,for:"Model"); try ready()
+        m.filterMap{$0.toggleGroup("Model")}; try ready()
+        guard let focused = m.linked, hasPixel(focused.left,0xCA4521),hasPixel(focused.right,0xCA4521),
+              hasPixel(focused.left,0xdce2e4), hasPixel(focused.right,0xdce2e4),
+              !hasPixel(focused.left,LinkedMap.tubes[0]), focused.totals == all.totals,
+              !focused.highlighting, focused.counts.isEmpty, focused.normalized == all.normalized,
+              focused.brush(CGRect(x:0,y:0,width:1,height:1),original:false,run:run).allSatisfy({$0 == 1})
+        else {throw Failure("Emphasis changed membership or used stale colors")}
+        let encoded = try JSONEncoder().encode(m.mapFigure(run,filter:focused.filter))
+        guard try JSONDecoder().decode(Figure.self,from:encoded).map?.filter == focused.filter
+        else {throw Failure("Pinned emphasis lost")}
+        m.filterMap{$0.color = ""; $0.toggleSample(0)}
+        m.filterMap{$0.toggleSample(1)}; try ready()
+        guard m.linked?.filter.emphasizedSamples == [0,1] else {throw Failure("Rapid multi-select")}
+        m.filterMap{$0.toggleSample(0)}; try ready()
+        guard let sample = m.linked, hasPixel(sample.left,LinkedMap.tubes[1]),
+              !hasPixel(sample.left,LinkedMap.tubes[0]) else {throw Failure("Sample emphasis")}
+        m.filterMap{$0.color = "Green-A"}; try ready()
+        guard m.linked?.filter.emphasis == nil else {throw Failure("Stale sample emphasis")}
+        m.filterMap{$0.emphasis = .intensity(2)}; try ready()
+        guard let intensity = m.linked, hasPixel(intensity.left,0xdce2e4),
+              hasPixel(intensity.right,0xdce2e4),intensity.totals == all.totals,
+              m.project.embeddings == doc.embeddings else {throw Failure("Channel emphasis")}
+        m.filterMap{$0.color = MapFilter.byGroup}; try ready()
+        print("Empty groups, custom colors, multi-select, intensity and brush independence OK")
         m.filterMap{$0.group = "Model"; $0.zoomed = true}; try ready()
         m.selectMap(CGRect(x:0,y:0,width:1,height:1)); try ready()
         guard let map = m.linked, map.selectedTubes == [1], map.groupCounts(for:"Model").selected == 600,
@@ -100,7 +133,10 @@ enum MapSmoke {
         guard m.linked?.rows.colorScale?.channel == "Red-A", m.project.embeddings?[0].xy == run.xy,
               !m.training else {throw Failure("Historical recoloring")}
         m.assignSampleGroup("",to:[0,1]); try ready()
-        guard m.project.sampleGroups == nil, m.project.wspGroups == doc.wspGroups else {throw Failure("WSP groups")}
+        guard m.project.sampleGroups == nil, m.project.wspGroups == doc.wspGroups,
+              m.project.groupPalette["Model"] == 0xCA4521 else {throw Failure("Empty or WSP groups")}
+        m.setGroupColor(nil,for:"Empty"); try ready()
+        guard m.project.groupPalette["Empty"] == nil else {throw Failure("Delete empty group")}
         print("Legacy project, group edit, legend, brush, CSV, layout, cache, historical map and gate protection OK")
         m.navigate(.gating)
         let token = m.trainingBridge.ticket()
@@ -110,6 +146,35 @@ enum MapSmoke {
         guard let first = m.project.cluster, first.result.training == 400, first.result.agreement?.count == 2,
               first.result.rows.map(\.count) == m.frame?.samples.map({$0.stats[0].count})
         else {throw Failure("Full parent assignments")}
+        var linkedDoc = m.project
+        var currentMap = run
+        currentMap.exclusions = linkedDoc.exclusions
+        linkedDoc.embeddings = [currentMap]; linkedDoc.selectedEmbedding = currentMap.id
+        var filter = PopulationFilter(x:features[0],y:features[1],marker:features[0])
+        func population(_ prior:PopulationLink?) throws -> PopulationLink {
+            try PopulationLink.make(linkedDoc,filter:filter,previous:prior,bridge:m.trainingBridge,token:token)
+        }
+        let base = try population(nil)
+        filter.selectGroups([0])
+        let selected = try population(base)
+        let freshLink = try population(nil)
+        let reused = base.normalized.withUnsafeBufferPointer { original in
+            selected.normalized.withUnsafeBufferPointer { original.baseAddress == $0.baseAddress }
+        }
+        guard base.normalized.count == run.details.count, reused else {throw Failure("Coordinate reuse")}
+        guard selected.mapped > 0, selected.highlighted == freshLink.highlighted,
+              selected.preview == freshLink.preview, let a = selected.embedding?.dataProvider?.data,
+              let b = freshLink.embedding?.dataProvider?.data, (a as Data) == (b as Data)
+        else {throw Failure("Population selection did not refresh pixels")}
+        var refit = distant
+        refit.id = run.id
+        refit.exclusions = linkedDoc.exclusions
+        linkedDoc.embeddings = [refit]
+        var replacement = try population(selected)
+        guard replacement.normalized == auto else {throw Failure("Stale coordinates after refit")}
+        try replacement.reframe(.full)
+        guard replacement.normalized == full else {throw Failure("Stale coordinates after extent change")}
+        print("Population coordinate reuse, highlights, refit and extent changes OK")
         m.recut(4); try ready()
         guard m.trainingBridge.ticket() == token, m.project.cluster?.options.k == 4,
               m.project.cluster?.result.nodes == first.result.nodes,
@@ -117,7 +182,31 @@ enum MapSmoke {
         m.cancelTraining()
         guard m.trainingBridge.ticket() != token else {throw Failure("Idle worker release")}
         print("Bundled FlowSOM, full parent counts, stability, recut and worker reuse OK")
+        m.refreshPopulation { $0.tube = 1; $0.selectGroups([1]); $0.marker = "Green-A" }
+        try ready()
+        guard let recut = m.population, let plot = recut.scatter else {throw Failure("Missing population view")}
         m.navigate(.umap); try ready()
+        guard let before = m.linked else {throw Failure("Missing original map")}
+        m.selectClustering(first.id); try ready()
+        guard let changedMap = m.linked, m.project.cluster?.id == first.id,
+              changedMap.clusterIDs == LinkedMap.match(run,first.result.assignments),
+              changedMap.normalized.withUnsafeBufferPointer({ a in
+                  before.normalized.withUnsafeBufferPointer { $0.baseAddress == a.baseAddress }
+              }), changedMap.source.withUnsafeBytes({ a in
+                  before.source.withUnsafeBytes { $0.baseAddress == a.baseAddress }
+              }) else {throw Failure("Cluster change lost shared rows or reused the wrong labels")}
+        m.selectClustering(recut.id)
+        guard !m.calculations.active, m.linked?.left === before.left else {throw Failure("Cluster view cache")}
+        m.navigate(.clusters)
+        guard !m.calculations.active, m.population?.scatter === plot, m.population?.filter == recut.filter
+        else {throw Failure("Population navigation lost filter or image")}
+        m.selectClustering(first.id)
+        guard !m.calculations.active, m.population?.id == first.id else {throw Failure("First population cache")}
+        m.selectClustering(recut.id)
+        guard !m.calculations.active, m.population?.scatter === plot else {throw Failure("Recut population cache")}
+        m.navigate(.umap)
+        guard !m.calculations.active, m.linked?.left === before.left else {throw Failure("Returning to UMAP")}
+        print("Population filters, views and UMAP rows retained across tab and cluster changes")
         let prior = m.project, image = m.linked?.left
         var fit = FitOptions(indices:[1],features:features,limit:500,parent:"All",epochs:1,spread:5)
         m.editingExploration = true
@@ -142,6 +231,149 @@ enum MapSmoke {
             guard m.project.embeddings == fitted, m.linked?.outside == 0,
                   m.linked?.totals == [1:500] else {throw Failure("Viewport changed source selection")}
             print("Metal spread 5, selected tube, brush and range changes OK")
+            m.runExplore(settings,fit); try ready()
+            guard let joint = m.population, let active = m.project.embeddings?.last, joint.mapped == 500
+            else {throw Failure("Missing joint result")}
+            m.navigate(.umap)
+            guard !m.calculations.active, m.linked?.clusterIDs == joint.mapGroups,
+                  m.linked?.totals == [1:500], active.id == m.project.selectedEmbedding
+            else {throw Failure("Joint fit required another event lookup")}
+            m.selectMap(CGRect(x:0,y:0,width:0.5,height:1)); try ready()
+            m.navigate(.clusters)
+            guard !m.calculations.active, m.population?.embedding === joint.embedding
+            else {throw Failure("UMAP brush discarded population view")}
+            print("Joint fit retained both views and brushed selection")
         }
+        m.navigate(.clusters); try ready()
+        try checkChanges(m,settings,saved,ready)
+        m.navigate(.gating); try ready()
+        let statOptions = AnalysisOptions(kind:.statistics,indices:[0,1],features:[],parent:"Region A",
+                                          populations:["Region A"],methods:["count"])
+        let cycleOptions = AnalysisOptions(kind:.cycle,indices:[0,1],features:["DNA-A"],parent:"All",confirmed:true)
+        var adjustment = Adjustment(m.frame!.channels.filter{$0.role == "signal"}.map(\.name))
+        adjustment.matrix[0][1] = 0.01
+        var beforeFirstFit = m.project
+        beforeFirstFit.embeddings = nil
+        beforeFirstFit.residual = adjustment
+        beforeFirstFit.keepResults(from:m.project)
+        try beforeFirstFit.save(saved)
+        guard try Project.open(saved).embeddings == m.project.embeddings else {
+            throw Failure("Undo restored a different matrix into a saved map")
+        }
+        m.analyze(statOptions); try ready()
+        m.analyze(cycleOptions); try ready()
+        let stored = m.project
+        guard let table = stored.currentTable, let cycle = stored.reportFor(.cycle),
+              let maps = stored.embeddings, let originalCluster = stored.cluster else {throw Failure("Missing history")}
+        var edit = stored
+        edit.gates[0].bounds = [10000,35000,14000,46000]
+        m.load(edit,edit:true); try ready()
+        m.applyCleaning(stored.fingerprints[1],filter:AcquisitionFilter(channel:"Time",intervals:[[0,5]]))
+        try ready()
+        m.applyMatrix(adjustment); try ready()
+        guard m.project.currentTable == table, m.project.reportFor(.cycle) == cycle,
+              m.project.embeddings == maps, m.project.cluster == originalCluster,
+              !maps[0].current(m.project), !originalCluster.current(m.project)
+        else {throw Failure("Edits changed saved analyses")}
+        m.navigate(.clusters); try ready()
+        guard m.population?.scatter != nil, m.population?.embedding != nil else {throw Failure("Missing historical plots")}
+        m.navigate(.umap); try ready()
+        m.displayMap(0); try ready()
+        guard m.linked?.clusterIDs == LinkedMap.match(maps[0],originalCluster.result.assignments)
+        else {throw Failure("Changed historical labels")}
+        if CommandLine.arguments.contains("--metal") {
+            m.recomputeMap(maps[1].id); try ready()
+            guard let updated = m.project.embeddings, updated.count == maps.count + 1,
+                  updated.dropLast().elementsEqual(maps), updated.last?.current(m.project) == true,
+                  updated.last?.id != maps[1].id else {throw Failure("UMAP rerun replaced a saved map")}
+        }
+        m.navigate(.gating); try ready()
+        m.analyze(statOptions); try ready()
+        m.analyze(cycleOptions); try ready()
+        guard m.project.tables?.count == 2, m.project.tables?.first == table,
+              m.project.currentTable?.result != table.result, m.project.cycleResults.count == 2,
+              m.project.cycleResults.first == cycle else {throw Failure("Rerun did not append")}
+        m.selectTable(table.id); m.selectCycle(0)
+        m.undo(); try ready()
+        try m.project.save(saved)
+        let reopened = try Project.open(saved)
+        guard reopened == m.project, reopened.currentTable == table, reopened.reportFor(.cycle) == cycle,
+              reopened.cycleResults.count == 2, reopened.tables?.count == 2,
+              reopened.embeddings?.count == maps.count + (CommandLine.arguments.contains("--metal") ? 1 : 0)
+        else {throw Failure("History lost on undo or reopen")}
+        let priorCSV = try DataExport(doc:reopened,frame:m.frame!,linked:nil).csv(.statistics)
+        m.removeBranch("Region A"); try ready()
+        try m.project.save(saved)
+        let deleted = try Project.open(saved)
+        guard !deleted.hasPopulation("Region A"), deleted.currentTable == table,
+              try DataExport(doc:deleted,frame:m.frame!,linked:nil).csv(.statistics) == priorCSV
+        else {throw Failure("Removing a gate changed the saved statistics export")}
+        m.navigate(.umap); try ready()
+        m.displayMap(1); try ready()
+        guard m.linked?.index == 1, m.project.embeddings == reopened.embeddings else {
+            throw Failure("Removing a parent hid its saved UMAP")
+        }
+        print("Saved results preserved across gate edits and deletion, cleaning, compensation, reruns, undo, reopen and CSV export")
+    }
+
+    private static func checkChanges(_ m:Workspace,_ settings:AnalysisOptions,_ saved:URL,
+                                     _ ready:() throws -> Void) throws {
+        guard let initial = m.project.cluster else {throw Failure("No clustering")}
+        let maps = m.project.embeddings
+        let map = m.project.embeddingIndex.flatMap {maps?[$0]}
+        let original = m.project
+        var extra = initial.options
+        extra.sourceID = nil
+        m.runExplore(extra, map?.current(original) == true ? map?.options : nil, reuse:true)
+        guard !m.training, m.project == original else {throw Failure("Unchanged analysis repeated")}
+        extra.markers = ["DNA-A"] + extra.features
+        m.runExplore(extra,nil,reuse:true); try ready()
+        guard let updated = m.project.cluster, updated.id != initial.id,
+              updated.result.assignments == initial.result.assignments,
+              updated.result.markerMedians?.map({Array($0.dropFirst())}) == initial.result.markerMedians,
+              updated.result.heat?.map({Array($0.dropFirst())}) == initial.result.heat
+        else {throw Failure("Profile update changed existing results")}
+        var changed = extra
+        changed.seed = 110
+        guard ExplorePlan(m.project,changed,nil,reuse:true).clusters == .train,
+              ExplorePlan(m.project,extra,nil,reuse:false).clusters == .train
+        else {throw Failure("Unsafe reuse")}
+        m.refreshPopulation { $0.tube = 1; $0.selectGroups([0,2]) }; try ready()
+        m.mergeClusters(); try ready()
+        guard let merged = m.project.cluster, merged.options.sourceID == updated.id,
+              merged.options.mergedGroups == [0,2], merged.options.k == updated.options.k-1,
+              merged.result.agreement == nil, merged.result.nodes == updated.result.nodes,
+              merged.result.distances == updated.result.distances, merged.result.markerMedians != nil,
+              m.project.clusterRuns?.contains(updated) == true, m.population?.filter.groups == [0],
+              m.population?.filter.tube == 1, let prior = updated.result.assignments,
+              let output = merged.result.assignments, output.count == prior.count
+        else {throw Failure("Merge changed source, nodes or filters")}
+        let old = prior.withUnsafeBytes {Array($0.bindMemory(to:UInt32.self))}
+        let new = output.withUnsafeBytes {Array($0.bindMemory(to:UInt32.self))}
+        for i in old.indices {
+            let expected = i % 3 != 2 ? old[i] : old[i] == 2 ? 0 : old[i] > 2 ? old[i]-1 : old[i]
+            guard new[i] == expected else {throw Failure("Incorrect merged event")}
+        }
+        var recut = extra
+        recut.k = merged.options.k + 1; recut.stability = false
+        m.runExplore(recut,map?.current(original) == true ? map?.options : nil,reuse:true); try ready()
+        guard let cut = m.project.cluster, cut.options.sourceID == merged.id, cut.options.mergedGroups == nil,
+              cut.result.assignments == updated.result.assignments, cut.result.markerMedians == updated.result.markerMedians,
+              cut.result.heat == updated.result.heat, m.project.embeddings == maps
+        else {throw Failure("Changing K retrained the SOM or UMAP")}
+        var km = settings
+        km.algorithm = "kmeans"; km.stability = false
+        m.runExplore(km,nil); try ready()
+        m.refreshPopulation {$0.selectGroups([0,1,2])}; try ready()
+        m.mergeClusters(); try ready()
+        guard let single = m.project.cluster, single.options.k == 1,
+              single.result.rows.allSatisfy({$0.sizes == [$0.count]}),
+              single.result.markerMedians?.first?.count == settings.features.count
+        else {throw Failure("K-means merge to one group")}
+        try m.project.save(saved)
+        guard try Project.open(saved) == m.project else {throw Failure("Merged results lost on reopen")}
+        m.selectClustering(initial.id); try ready()
+        guard m.project.cluster == initial else {throw Failure("Original result was modified")}
+        print("Profile update, FlowSOM and K-means merges, automatic reuse, exact event IDs and reopen OK")
     }
 }

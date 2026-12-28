@@ -1,6 +1,21 @@
 import Foundation
 import CoreGraphics
 
+extension Project {
+    var groupPalette:[String:UInt32] {
+        var colors = LinkedMap.groupColors(groupNames)
+        if let saved = sampleGroupColors {colors.merge(saved) { _,new in new }}
+        return colors
+    }
+
+    var nextGroupColor:UInt32 {
+        let used = Set(groupPalette.values)
+        var i = 1
+        while used.contains(LinkedMap.clusterColor(i)) {i += 1}
+        return LinkedMap.clusterColor(i)
+    }
+}
+
 struct LinkedMap {
     static let tubes: [UInt32] = [0x008874,0xd77a29,0x4763b6,0xb45c92,0x80a32c,0x945ccd,0x2486bf,0xc45540]
     static let gradient: [UInt32] = [0x303563,0x3259a3,0x3685a2,0x189e90,0x25b57b,0x9ace56,0xf5d544,0xf18d2b,0xda5439]
@@ -12,6 +27,7 @@ struct LinkedMap {
     let left, right: CGImage
     let counts, totals: [Int:Int]
     let sampleGroups:[String]
+    let groupPalette:[String:UInt32]
     func includes(_ tube:Int) -> Bool {filter.includes(tube,names:sampleGroups)}
     static func groupColors(_ names:[String]) -> [String:UInt32] {
         var colors:[String:UInt32] = ["":0x89959e]
@@ -130,6 +146,7 @@ struct LinkedMap {
         }
         return bits
     }
+    static let dimColor:UInt32 = 0xdce2e4
     static let size = 900
     // Source keys are grouped by tube. Shuffle only the paint order so the last
     // tube does not always obscure the others in dense regions.
@@ -161,9 +178,24 @@ struct LinkedMap {
         }
     }
     static func render(index: Int, run: Embedding, filter: MapFilter, rows: LinkedRows, clusters: [Int],
-                       normalized: [SIMD2<Float>], groups:Set<Int>? = nil, sampleGroups:[String]) throws -> LinkedMap {
-        let colors = groupColors(sampleGroups)
-        let groupPalette = sampleGroups.map{colors[$0]!}
+                       normalized: [SIMD2<Float>], groups:Set<Int>? = nil, sampleGroups:[String],
+                       colors:[String:UInt32]) throws -> LinkedMap {
+        let tubeColors = sampleGroups.map{colors[$0]!}
+        // Emphasis changes paint only. Brush membership and gate statistics
+        // continue to use the full visible scope, including grey points.
+        var bright = Array(repeating:true,count:sampleGroups.count)
+        var brightClusters:Set<Int>?
+        var minimum:Float?
+        switch filter.emphasis {
+        case .groups(let selected): bright = sampleGroups.map(selected.contains)
+        case .samples(let selected): bright = sampleGroups.indices.map(selected.contains)
+        case .clusters(let selected): brightClusters = selected
+        case .intensity(let tick):
+            if let scale = rows.colorScale, scale.values.count == 5, (1...3).contains(tick) {
+                minimum = Float(scale.inset + (1-2*scale.inset)*Double(tick)/4)
+            }
+        case nil: break
+        }
         var a = [UInt32](repeating:0xffffff,count:size*size), b = a
         var counts = [Int:Int](), totals = [Int:Int]()
         var groupCounts = [Int:Int](), groupTotals = [Int:Int]()
@@ -185,11 +217,13 @@ struct LinkedMap {
                         groupTotals[clusters[i],default:0] += 1
                         if selected {groupCounts[clusters[i],default:0] += 1}
                     }
-                    let dim = highlight && !selected
+                    let dim = (highlight && !selected) || !bright[tube] ||
+                        (!clusters.isEmpty && brightClusters?.contains(clusters[i]) == false) ||
+                        (minimum.map {v[4*i+2] < $0} ?? false)
                     let color: UInt32
-                    if dim { color = 0xdce2e4 }
+                    if dim { color = dimColor }
                     else if filter.color == MapFilter.byCluster, !clusters.isEmpty {color = clusterColor(clusters[i])}
-                    else if filter.color == MapFilter.byGroup {color = groupPalette[tube]}
+                    else if filter.color == MapFilter.byGroup {color = tubeColors[tube]}
                     else if filter.color.isEmpty { color = tubes[tube % tubes.count] }
                     else { color = gradient[min(gradient.count-1,max(0,Int(v[4*i+2]*Float(gradient.count))))] }
                     let p = normalized[i]
@@ -202,35 +236,7 @@ struct LinkedMap {
         }
         return try LinkedMap(index:index,filter:filter,rows:rows,normalized:normalized,
                              left:bitmap(a),right:bitmap(b),counts:counts,totals:totals,
-                             sampleGroups:sampleGroups,highlighting:highlight,outside:outside,clusterIDs:clusters,
+                             sampleGroups:sampleGroups,groupPalette:colors,highlighting:highlight,outside:outside,clusterIDs:clusters,
                              groupCounts:groupCounts,groupTotals:groupTotals)
-    }
-}
-
-extension LinkedMap {
-    // Cluster identities belong to their original fit. A changed clustering
-    // parent can exclude labels, but newly admitted rows have no known label.
-    static func currentLabels(_ map:Embedding,_ doc:Project,bridge:Bridge,token:Int) throws -> [Int] {
-        guard let run = doc.cluster,run.residual == doc.residual,let labels = run.result.assignments else {return []}
-        var groups = match(map,labels)
-        if run.current(doc) {return groups}
-        var keys = Data()
-        let indices = groups.indices.filter{groups[$0] > 0}
-        guard !indices.isEmpty else {return groups}
-        var source = doc
-        source.focus = run.options.parent
-        source.selected = run.options.indices[0]
-        if !run.options.indices.allSatisfy({source.hasPopulation(source.focus,in:$0)}) {return []}
-        keys.reserveCapacity(indices.count*8)
-        map.keys.withUnsafeBytes { raw in
-            let start = raw.bindMemory(to:UInt8.self).baseAddress!
-            for i in indices {keys.append(start.advanced(by:8*i),count:8)}
-        }
-        let data = try bridge.linkRows(source,keys,"",token)
-        data.withUnsafeBytes { bytes in
-            let rows = bytes.bindMemory(to:Float.self)
-            for (j,i) in indices.enumerated() where rows[4*j+3] == 0 {groups[i] = 0}
-        }
-        return groups
     }
 }

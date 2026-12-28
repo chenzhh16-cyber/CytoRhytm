@@ -150,6 +150,11 @@ struct PopulationResults: View {
                     .disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || name.count>48)
             }
             Text("CytoRhytm · \(options.method) · K \(options.k)").sectionHeading()
+            if let groups = options.mergedGroups, let first = groups.first {
+                Text(m.tr("Merged across all samples","全部样本合并") + " · " +
+                     groups.map(options.group).joined(separator:" + ") + " → " + options.group(first))
+                    .fixedSize(horizontal:false,vertical:true)
+            }
             Text(summary + " · Seed \(options.seed ?? 42)")
             if let model = run.result.model {Text("\(model.side) × \(model.side) · " + m.tr("Average linkage","平均连接层次聚类"))}
             Text("\(options.epochs ?? 30) " + m.tr("epochs","轮") + " · " + (options.transform ?? "logicle") + (options.standardize == false ? "" : " · Z-score"))
@@ -213,18 +218,13 @@ struct PopulationResults: View {
                             }
                         }.lineLimit(1).minimumScaleFactor(0.8)
                     }.frame(height:26)
-                    if let map = m.project.embeddings?[index], !map.current(m.project) {
-                        VStack {
-                            Text(m.tr("Historical UMAP","历史 UMAP")).foregroundStyle(.orange)
-                            RecomputeMapButton(m:m,run:map)
-                        }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                    } else { bitmap(link.embedding,m.tr("No matched events","没有匹配的坐标")) }
+                    bitmap(link.embedding,m.tr("No matched events","没有匹配的坐标"))
                 }.frame(maxWidth:.infinity)
                 Divider()
             }
             VStack(spacing:7) {
                 HStack { axis("X",\.x); axis("Y",\.y) }.frame(height:26)
-                bitmap(link.scatter,m.tr("Compensation has changed","补偿已变化，原始图已停用"))
+                bitmap(link.scatter,m.tr("No matched events","没有匹配的事件"))
             }.frame(maxWidth:.infinity)
             Divider()
             VStack(spacing:7) {
@@ -320,6 +320,10 @@ struct PopulationResults: View {
             dataMenu(csv:false)
             dataMenu(csv:true)
             Divider().frame(height:17)
+            Button(m.tr("Merge clusters","合并分群")) {m.mergeClusters()}
+                .disabled(f.groups.count < 2 || m.training || !run.current(m.project) || tasks.contains(.population))
+                .help(m.tr("Merge selected clusters across all samples into a new result. Keep the original.",
+                           "在全部参与样本中合并选中的群体，新增一版结果，保留原分群。"))
             Button(m.tr("Pin as reference","固定为参照")) {m.refreshPopulation(pin:true)}
                 .disabled(f.groups.isEmpty || tasks.contains(.population))
             Button {save = true} label: {
@@ -518,7 +522,7 @@ struct PopulationResults: View {
         VStack(spacing:0) {
             controls
             if f.bySampleGroup, grouped {
-                let colors = LinkedMap.groupColors(link.sampleGroups)
+                let colors = link.groupPalette
                 ScrollView(.horizontal,showsIndicators:false) {
                     HStack(spacing:16) {
                         ForEach(sampleGroups,id:\.self) {name in

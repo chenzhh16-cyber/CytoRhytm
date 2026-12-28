@@ -8,6 +8,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 from engine.desktop import Session
+from engine import clustering
 from engine.fcs import AnalysisError
 from engine.reduction import gather, select_rows, fit
 from examples.make_workbench import create
@@ -55,6 +56,60 @@ class PopulationTests(unittest.TestCase):
         self.assertEqual(self.group(indices=[1],prototype=b)[1].tolist(),a[300:].tolist())
         with self.assertRaises(AnalysisError):
             self.group(features=self.features[::-1],prototype=b)
+
+    def test_cached_recut_matches_fresh_and_rechecks_inputs(self):
+        model = self.group()[0]["model"]
+        def recut(**updates):
+            report, ids = self.group(k=7, prototype=model, **updates)
+            return (report, ids.tobytes(), (self.folder/"nodes.u16").read_bytes(),
+                    (self.folder/"distance.f32").read_bytes())
+
+        with patch.object(clustering, "nearest", side_effect=AssertionError), \
+                patch.object(clustering, "gather", side_effect=AssertionError):
+            warm = recut()
+        self.s.cluster_cache.clear()
+        with patch.object(clustering, "ram", return_value=1):
+            self.assertEqual(recut(), warm)
+            self.assertIsNone(self.s.cluster_cache["nodes"])
+            self.assertIsNone(self.s.cluster_cache["values"])
+        self.assertEqual(recut(), warm)
+        model["codes"][0][0] += 1
+        with patch.object(clustering, "nearest", wraps=clustering.nearest) as assign:
+            recut()
+            self.assertTrue(assign.called)
+        with patch.object(clustering, "gather", wraps=gather) as read:
+            subset = recut(indices=[1])
+            self.assertTrue(read.called)
+        self.s.cluster_cache.clear()
+        self.assertEqual(recut(indices=[1]), subset)
+
+    def test_full_training_matrix_reuse_and_sampled_fit_isolation(self):
+        self.group(algorithm="kmeans", perTube=0)
+        with patch.object(clustering, "gather", side_effect=AssertionError):
+            warm, ids = self.group(algorithm="kmeans", perTube=0, k=5, seed=64)
+        self.s.cluster_cache.clear()
+        fresh, expected = self.group(algorithm="kmeans", perTube=0, k=5, seed=64)
+        self.assertEqual(warm, fresh)
+        np.testing.assert_array_equal(ids, expected)
+        self.group()
+        with patch.object(clustering, "gather", wraps=gather) as read:
+            self.group(perTube=0)
+            self.assertTrue(read.called)
+
+    def test_merged_labels_use_all_original_events(self):
+        _, ids = self.group()
+        for mapping in ([0, 1, 0, 2], [0, 0, 0, 0]):
+            merged = ids.copy()
+            merged[:, 2] = np.take(mapping, ids[:, 2])
+            merged.tofile(self.folder/"assignments.u32")
+            opts = dict(self.options, k=max(mapping)+1)
+            result = self.s.dispatch(dict(protocol=2, command="markerHeatmap", project=self.doc, analysis=opts))
+            values = gather(self.s, ids[:, :2], opts["markers"], transform="linear", dtype=float)
+            for j, row in enumerate(result["markerMedians"]):
+                members = values[merged[:, 2] == j]
+                np.testing.assert_array_equal(row, np.median(members, axis=0) if len(members) else [])
+        with self.assertRaises(AnalysisError):
+            self.group(k=1)
 
     def test_pooled_linear_medians_and_legacy_assignments(self):
         for algorithm in ("kmeans", "flowsom"):

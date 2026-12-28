@@ -10,8 +10,9 @@ import numpy as np
 
 from . import __version__
 from .analysis import fields, prepare
+from .cache import config_key
 from .fcs import AnalysisError, align, read_sample
-from .gates import populations, statistics
+from .gates import gate_column, populations, statistics
 
 
 def _unique_keys(items):
@@ -64,6 +65,70 @@ def _channels(panel, stream):
                              _safe_text(c.marker), c.role, _safe_text(c.unit)])
 
 
+def _export_masks(prepared, rules, exclusion):
+    # Recompute independently of the desktop session. Only keep transformed
+    # columns for this sample, bounded even for very wide panels.
+    cached = {}
+    budget = 128 << 20
+
+    def column(name, transform):
+        nonlocal budget
+        if not isinstance(transform, dict) or transform.get("kind") == "identity":
+            return gate_column(prepared, name, transform)
+        key = name, config_key(transform)
+        if key in cached:
+            return cached[key]
+        result = gate_column(prepared, name, transform)
+        size = sum(a.nbytes for a in result if a is not None)
+        if size <= budget:
+            cached[key] = result
+            budget -= size
+        return result
+
+    def subset(name, transform, rows):
+        result = cached.get((name, config_key(transform)))
+        if result is None:
+            return None
+        values, valid = result
+        return values[rows], None if valid is None else valid[rows]
+
+    return populations(prepared, rules, column=column, subset=subset, exclusion=exclusion)
+
+
+def _write_events(stream, sample_id, masks, columns):
+    # The header uses csv.writer for arbitrary gate names. Body fields are
+    # generated ASCII only: s_<hex>, decimal row number, and blank/0/1 flags.
+    prefix = np.frombuffer((sample_id + ",").encode("ascii"), dtype=np.uint8)
+    flags = [masks.get(name) for name in ("All", *columns)]
+    count = len(masks["All"])
+    start, digits = 0, 1
+    while start < count:
+        # Row lengths are constant between powers of ten. Missing gates have
+        # a separator but no digit, including at the end of a row.
+        offset = len(prefix) + digits
+        width = offset + len(flags) + sum(flag is not None for flag in flags) + 2
+        block = max(1, min(32768, (2 << 20) // width))
+        limit = min(count, 10 ** digits)
+        while start < limit:
+            stop = min(start + block, limit)
+            rows = np.full((stop-start, width), ord(","), dtype=np.uint8)
+            rows[:, :len(prefix)] = prefix
+            indices = np.arange(start, stop, dtype=np.int64)
+            for j in reversed(range(len(prefix), offset)):
+                rows[:, j] = indices % 10 + ord("0")
+                indices //= 10
+            pos = offset
+            for flag in flags:
+                pos += 1
+                if flag is not None:
+                    rows[:, pos] = flag[start:stop] + ord("0")
+                    pos += 1
+            rows[:, -2:] = [13, 10]
+            stream.write(rows.tobytes().decode("ascii"))
+            start = stop
+        digits += 1
+
+
 def _analyze(panel, manifest, plan, folder):
     fields(plan, {"compensation", "per_sample", "transforms", "gates", "sample_gates", "time_axes", "exclusions"}, "方案",
            ["compensation", "gates"])
@@ -90,7 +155,7 @@ def _analyze(panel, manifest, plan, folder):
         for i, sample in enumerate(panel.samples):
             config = overrides.get(sample.id, plan["compensation"])
             result = prepare(sample, config, plan.get("transforms", {}),time_axis=clocks.get(sample.id))
-            masks = populations(result, rules[i],exclusion=exclusions.get(sample.id))
+            masks = _export_masks(result, rules[i], exclusions.get(sample.id))
             record = manifest["samples"][i]
             record["compensation"] = result.compensation
             record["statistics"] = list(statistics(masks, rules[i]))
@@ -99,13 +164,7 @@ def _analyze(panel, manifest, plan, folder):
             if i == 0:
                 membership.writerow(["sample_id", "row_index", "All", *columns])
             # Write every original event, including those outside all user gates.
-            sid = sample.id
-            for start in range(0, len(sample.raw), 16384):
-                # Undefined gates are blank, distinct from nonmembers (0).
-                stop = min(start+16384, len(sample.raw))
-                block = [masks[k][start:stop].astype(np.uint8).tolist() if k in masks
-                         else [""]*(stop-start) for k in ("All", *columns)]
-                membership.writerows((sid, j, *flags) for j, flags in enumerate(zip(*block), start))
+            _write_events(events, sample.id, masks, columns)
             del result, masks
     return manifest
 

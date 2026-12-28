@@ -24,18 +24,18 @@ struct FigurePanel:View {
             if map.filter.color == MapFilter.byCluster, let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
                 return (tile?.mapCounts?.clusters ?? []).map { id in
                     let name = id == 0 ? m.tr("Unassigned","未分群") : cluster.options.group(id-1)
-                    return MapKey(label:name,color:LinkedMap.clusterColor(id))
+                    return MapKey(label:name,color:map.filter.legendColor(LinkedMap.clusterColor(id),cluster:id))
                 }
             }
             if map.gradient {return []}
             let names = m.project.groupNames
             let indices = run.options.indices.filter{map.filter.includes($0,names:names)}
             if map.filter.color == MapFilter.byGroup {
-                let colors = LinkedMap.groupColors(names)
-                return Set(indices.map{names[$0]}).sorted().map {MapKey(label:m.groupLabel($0),color:colors[$0]!)}
+                let colors = m.project.groupPalette
+                return Set(indices.map{names[$0]}).sorted().map {MapKey(label:m.groupLabel($0),color:map.filter.legendColor(colors[$0]!,group:$0))}
             }
             return indices.map { i in
-                MapKey(label:frame.samples[i].label,color:LinkedMap.tubes[i % LinkedMap.tubes.count])
+                MapKey(label:frame.samples[i].label,color:map.filter.legendColor(LinkedMap.tubes[i % LinkedMap.tubes.count],sample:i))
             }
         }
         return (item.overlay?.layers ?? []).map {layer in
@@ -172,6 +172,7 @@ struct FigurePanel:View {
             if !cluster.current(m.project) {parts.append(m.tr("Original labels","原分群标签"))}
         } else if let scale = tile.mapCounts?.colorScale {
             parts.append(m.label(scale.channel)+" · "+m.scaleName(scale.scale))
+            if let threshold = map.filter.intensityLabel(scale) {parts.append(threshold)}
         } else if map.gradient {parts.append(m.label(map.filter.color))}
         if let hits = tile.mapCounts?.selected {
             let kind = map.groups == nil ? m.tr("Selection","选区") : m.tr("Groups","所选群体")

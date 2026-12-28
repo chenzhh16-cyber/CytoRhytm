@@ -2,13 +2,14 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 from scipy.cluster.vq import vq
 
-from engine import clustering, reduction
+from engine import clustering, reduction, statistics
 from engine.desktop import Session
 from engine.fcs import AnalysisError
 from examples.make_workbench import create
@@ -119,3 +120,85 @@ class StreamingTests(unittest.TestCase):
         keys[100] = keys[99]
         with patch.object(clustering, "BLOCK", 100), self.assertRaises(AnalysisError):
             clustering.marker_medians(self.s, keys, labels, self.features, 4)
+
+
+class ParallelMarkerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.doc = json.loads(create(root/"tubes", (62001, 71000)).read_text())
+        self.doc["gates"][0]["bounds"] = [0, 85000, 0, 120000]
+        self.s = Session(root)
+        self.s.execute("render", self.doc)
+        self.names = ["Orange-A", "FSC-A", "Blue-A", "Red-A"]
+        self.opts = dict(indices=[0, 1], features=self.names, parent="All", limit=0)
+
+    def test_mixed_rows_empty_group_and_progress(self):
+        keys, _ = reduction.select_rows(self.s, dict(self.opts, tubeLimits=[62001, 30000]))
+        labels = np.arange(len(keys), dtype=np.uint32) % 3
+        args = self.s, keys, labels, self.names, 4
+        caller, updates = get_ident(), []
+
+        def report(*args):
+            self.assertEqual(get_ident(), caller)
+            updates.append(args)
+
+        raw = reduction.gather(self.s, keys, self.names, transform="linear", dtype=float)
+        expected = [np.median(raw[labels == j], axis=0).tolist() for j in range(3)] + [[]]
+        with patch.object(clustering, "worker_budget", return_value=3), \
+                patch.object(clustering, "BLOCK", 35000), \
+                patch.object(clustering, "row_blocks", wraps=reduction.row_blocks) as checks:
+            medians, heat = clustering._phenotypes(*args, "logicle", report)
+            self.assertEqual(checks.call_count, 3)
+        self.assertEqual(updates, [("medians", i, 4) for i in range(5)])
+        self.assertEqual(medians, expected)
+        self.assertEqual(heat[3], [])
+        with patch.object(clustering, "worker_budget", return_value=1):
+            self.assertEqual(clustering._phenotypes(*args, "logicle"), (medians, heat))
+        self.assertEqual(clustering.marker_medians(*args), expected)
+        keys[100] = keys[99]
+        with self.assertRaises(AnalysisError):
+            clustering.marker_medians(*args)
+
+    def test_failure_and_cancel_do_not_publish_completion_or_corrupt_retry(self):
+        keys, _ = reduction.select_rows(self.s, self.opts)
+        args = self.s, keys, np.arange(len(keys)) % 4, self.names, 4
+        expected = clustering.marker_medians(*args)
+        updates = []
+
+        def cancel(stage, done, total):
+            updates.append(done)
+            if done == 1:
+                raise InterruptedError
+
+        with patch.object(clustering, "worker_budget", return_value=2):
+            with self.assertRaises(InterruptedError):
+                clustering.marker_medians(*args, progress=cancel)
+            self.assertEqual(updates, [0, 1])
+            with patch.object(clustering, "read_column", side_effect=AnalysisError("failed")), \
+                    self.assertRaises(AnalysisError):
+                clustering.marker_medians(*args, progress=cancel)
+            self.assertEqual(updates, [0, 1, 0])
+            self.assertEqual(expected, clustering.marker_medians(*args))
+
+    def test_stats_all_and_partial_gates_match_serial_and_reuse_cache(self):
+        opts = dict(self.opts, allGates=True)
+        scales = dict(self.doc["scales"], **{"Orange-A": "wide"})
+        with patch.object(statistics, "worker_budget", return_value=1):
+            expected = statistics.summarize(self.s, opts, scales)
+        for cache in self.s.stat_cache:
+            cache.clear()
+        with patch.object(statistics, "worker_budget", return_value=3):
+            actual = statistics.summarize(self.s, opts, scales)
+        self.assertEqual(actual, expected)
+        for row in actual["rows"]:
+            i = row["index"]
+            sample = self.s.prepared[i]
+            mask = self.s.masks[i][row["gate"]]
+            for j, name in enumerate(self.names):
+                values = sample.corrected[mask, sample.sample.detectors.index(name)]
+                self.assertEqual(row["medians"][j], np.median(values))
+                self.assertEqual(row["metrics"][j]["p75"], np.percentile(values, 75))
+        with patch.object(statistics, "channel_stats", side_effect=AssertionError("cache miss")):
+            self.assertEqual(statistics.summarize(self.s, opts, scales), expected)

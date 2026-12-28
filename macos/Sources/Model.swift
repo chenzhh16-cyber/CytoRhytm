@@ -88,6 +88,7 @@ struct Embedding: Codable, Identifiable, Equatable {
     var selection: Data?
     var tubeGates: [String:TubeStrategy]?
     var exclusions:[String:AcquisitionFilter]?
+    var residual: Adjustment?
     private var validSampleSize:Bool {
         if let quotas = options.tubeLimits {
             return (options.perTube ?? 0) == 0 && quotas.count == options.indices.count && quotas.allSatisfy{(0...Int(Int32.max)).contains($0)}
@@ -99,7 +100,7 @@ struct Embedding: Codable, Identifiable, Equatable {
         return details.count == (options.limit == 0 ? details.available : min(options.limit,details.available))
     }
     func current(_ doc:Project) -> Bool {
-        guard fingerprints.allSatisfy({exclusions?[$0] == doc.exclusions?[$0]}) else {return false}
+        guard residual == doc.residual, fingerprints.allSatisfy({exclusions?[$0] == doc.exclusions?[$0]}) else {return false}
         guard options.parent != "All" else {return true}
         var original = doc
         original.gates = gates; original.tubeGates = tubeGates
@@ -108,25 +109,19 @@ struct Embedding: Codable, Identifiable, Equatable {
             doc.hasPopulation(options.parent,in:i)
         }
     }
-    // A refit can change both order and membership. Carry a brush across only
-    // for surviving (tube, original event) pairs, never by coordinate index.
-    mutating func inheritSelection(from prior:Embedding) {
-        id = prior.id
-        guard let mask = prior.selection else {return}
-        var matched = Data(count:details.count)
-        keys.withUnsafeBytes { raw in
-            prior.keys.withUnsafeBytes { previous in
-                let now = raw.bindMemory(to:UInt32.self), old = previous.bindMemory(to:UInt32.self)
-                var j = 0
-                for i in 0..<details.count {
-                    while j < prior.details.count && (old[2*j] < now[2*i] ||
-                          (old[2*j] == now[2*i] && old[2*j+1] < now[2*i+1])) {j += 1}
-                    if j == prior.details.count {break}
-                    if old[2*j] == now[2*i],old[2*j+1] == now[2*i+1] {matched[i] = mask[j]}
-                }
-            }
+    // Resolve saved gate highlights in the same coordinate system as the fit.
+    // A newly drawn gate can still be chosen explicitly as a live overlay.
+    func source(_ doc:Project, highlight:String?) -> Project {
+        var source = doc
+        source.residual = residual
+        source.gates = gates
+        source.tubeGates = tubeGates
+        source.exclusions = exclusions
+        if let highlight, !options.indices.allSatisfy({source.hasPopulation(highlight,in:$0)}) {
+            source.gates = doc.gates
+            source.tubeGates = doc.tubeGates
         }
-        selection = matched
+        return source
     }
     func validate(_ doc: Project) throws {
         let indices = options.indices
@@ -174,6 +169,7 @@ struct AnalysisOptions: Codable, Equatable {
     var standardize, stability: Bool?
     var markers: [String]?
     var sourceID: UUID?
+    var mergedGroups: [Int]?
     var tubeLimits: [Int]?
     var isSOM: Bool { algorithm == "flowsom" }
     var method: String { isSOM ? "FlowSOM" : "K-means" }
@@ -242,7 +238,7 @@ struct GateComparison: Codable, Equatable {
 struct SummaryRow: Codable, Equatable {
     let index, count: Int
     let means, medians: [Double]?
-    let sizes: [Int]?
+    var sizes: [Int]?
     let gate, parentGate, grandGate: String?
     let missing, refMissing: Bool?
     let intersection, refCount: Int?
@@ -265,7 +261,9 @@ struct DNAFit: Codable, Equatable {
     let fit, fractions, peaks: [Double]?
 }
 struct AnalysisResult: Codable, Equatable {
-    let rows: [SummaryRow], cycles: [DNAFit], profiles: [[Double]]
+    var rows: [SummaryRow]
+    let cycles: [DNAFit]
+    var profiles: [[Double]]
     var assignments: Data?
     var statAxes: [StatAxis]?
     var training: Int?
@@ -295,7 +293,13 @@ struct AnalysisResult: Codable, Equatable {
                 : (o.kind == .cycle ? cycles.map(\.index) : rows.map(\.index)) == o.indices)
         else { throw error }
         if o.kind == .clusters {
-            guard (2...(o.isSOM ? 64 : 32)).contains(o.k), profiles.count == o.k,
+            let maximum = o.isSOM ? 64 : 32
+            if let merged = o.mergedGroups {
+                guard o.sourceID != nil, (1...maximum).contains(o.k), merged.count >= 2,
+                      merged.count <= maximum - o.k + 1, merged == Set(merged).sorted(),
+                      merged.allSatisfy({ (0..<(o.k + merged.count - 1)).contains($0) }) else {throw error}
+            }
+            guard ((o.mergedGroups == nil ? 2 : 1)...maximum).contains(o.k), profiles.count == o.k,
                   o.indices == Set(o.indices).sorted(), Set(o.features).count == n,
                   profiles.allSatisfy({$0.count == n}), let assignments, assignments.count % 12 == 0,
                   rows.allSatisfy({ $0.sizes?.count == o.k && $0.count >= 0 && $0.count <= assignments.count/12 }),
@@ -420,7 +424,17 @@ struct MapFilter: Codable, Hashable {
     static let byCluster = "\u{0}cluster"
     static let byGroup = "\u{0}group"
     var x, y: String
-    var color = ""
+    enum Emphasis: Codable, Hashable {
+        case samples(Set<Int>)
+        case groups(Set<String>)
+        case clusters(Set<Int>)
+        // Index of a tick on the transformed color scale, not a percentile.
+        case intensity(Int)
+    }
+    var color = "" {
+        didSet { if color != oldValue { emphasis = nil } }
+    }
+    var emphasis: Emphasis?
     var tube: Int?
     // nil means all groups. An empty name selects only unassigned tubes.
     var group: String?
@@ -466,14 +480,11 @@ struct MapSource:Codable,Hashable {
             let names = doc.groupNames
             guard embedding.options.indices.contains(where:{names[$0] == group}) else {return false}
         }
-        guard embedding.options.indices.allSatisfy({ i in
-            doc.hasPopulation(embedding.options.parent,in:i) &&
-            (filter.gate.map{doc.hasPopulation($0,in:i)} ?? true)
-        }) else {return false}
-        if let cluster {
-            guard let run = doc.clusterRuns?.first(where:{$0.id == cluster}),run.residual == doc.residual,
-                  run.options.indices.allSatisfy({doc.hasPopulation(run.options.parent,in:$0)}) else {return false}
+        if let gate = filter.gate {
+            let source = embedding.source(doc,highlight:gate)
+            guard embedding.options.indices.allSatisfy({source.hasPopulation(gate,in:$0)}) else {return false}
         }
+        if let cluster, doc.clusterRuns?.contains(where:{$0.id == cluster}) != true {return false}
         return true
     }
 }
@@ -602,6 +613,9 @@ struct Project: Codable, Equatable {
     var wspScales: [String:String]?
     var wspGroups: [String:[String]]?
     var sampleGroups: [String:String]?
+    // Named groups survive when the last sample moves out. Legacy projects
+    // have only fingerprint assignments and keep their original palette.
+    var sampleGroupColors: [String:UInt32]?
     var groupNames:[String] { fingerprints.map { sampleGroups?[$0] ?? "" } }
     mutating func setGroup(_ name:String, for indices:Set<Int>) {
         let clean = name.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -684,10 +698,26 @@ struct Project: Codable, Equatable {
         if clusterRuns != nil { schema = max(schema,5) }
     }
     var reports: [String:Report]?
+    var cycleRuns: [Report]?
+    var selectedCycle: Int?
+    var cycleResults: [Report] { cycleRuns ?? reports?[Panel.cycle.rawValue].map { [$0] } ?? [] }
+    var cycleIndex: Int? {
+        if let selectedCycle, cycleResults.indices.contains(selectedCycle) { return selectedCycle }
+        return cycleResults.indices.last
+    }
+    mutating func keepResults(from doc:Project) {
+        keepExploration(from:doc)
+        tables = doc.tables; selectedTable = doc.selectedTable
+        reports = doc.reports; cycleRuns = doc.cycleRuns; selectedCycle = doc.selectedCycle
+        schema = max(schema,doc.schema)
+        // Undo can restore a matrix that predates the first fit.
+        if embeddings?.contains(where: { $0.residual != residual }) == true { schema = max(schema,7) }
+    }
     var tables: [StatTable]?
     var selectedTable: UUID?
     var currentTable: StatTable? { tables?.first { $0.id == selectedTable } ?? tables?.first }
     func reportFor(_ tab: Panel) -> Report? {
+        if tab == .cycle, let cycleIndex { return cycleResults[cycleIndex] }
         if tab == .clusters, let cluster { return cluster.report }
         if tab == .statistics, let table = currentTable { return table.report }
         return reports?[tab.rawValue]
@@ -808,7 +838,7 @@ struct Project: Codable, Equatable {
     }
     static func open(_ url: URL) throws -> Project {
         var doc = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url))
-        guard (2...6).contains(doc.schema), !doc.paths.isEmpty, doc.paths.count == doc.fingerprints.count,
+        guard (2...7).contains(doc.schema), !doc.paths.isEmpty, doc.paths.count == doc.fingerprints.count,
               doc.paths.indices.contains(doc.selected), doc.fingerprints.allSatisfy({ $0.count == 64 }),
               doc.paths.allSatisfy({ $0.hasPrefix("/") && $0.lowercased().hasSuffix(".fcs") })
         else { throw Failure("项目版本或样本记录无效") }
@@ -816,6 +846,9 @@ struct Project: Codable, Equatable {
             groups.values.contains(where:{$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}) {
             throw Failure("Invalid sample groups")
         }
+        if let colors = doc.sampleGroupColors, colors.contains(where:{
+            $0.key.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || $0.value > 0xffffff
+        }) {throw Failure("Invalid group palette")}
         if let filters = doc.exclusions, !Set(filters.keys).isSubset(of:doc.fingerprints) || !filters.values.allSatisfy(\.valid) {
             throw Failure("Invalid acquisition filter")
         }
@@ -825,7 +858,19 @@ struct Project: Codable, Equatable {
         if let clocks = doc.wspTime, !Set(clocks.keys).isSubset(of:doc.fingerprints) {
             throw Failure("Unknown WSP time axis sample")
         }
+        // Earlier projects cleared all fits on matrix changes, so the project
+        // matrix is the original one for every surviving legacy embedding.
+        if doc.schema < 7, doc.residual != nil, var maps = doc.embeddings {
+            for i in maps.indices { maps[i].residual = doc.residual }
+            doc.embeddings = maps
+        }
         for run in doc.embeddings ?? [] { try run.validate(doc) }
+        for report in doc.cycleRuns ?? [] {
+            guard report.options.kind == .cycle, report.options.features.count == 1 else {
+                throw Failure("Invalid cycle result")
+            }
+            try report.result.validate(report.options,doc)
+        }
         for (key,report) in doc.reports ?? [:] {
             guard key == report.options.kind.rawValue else {throw Failure("Invalid analysis type")}
             try report.result.validate(report.options,doc)

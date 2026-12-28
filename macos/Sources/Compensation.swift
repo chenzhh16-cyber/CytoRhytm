@@ -281,9 +281,9 @@ struct CompensationView: View {
                 }.tint(Theme.green).font(.system(size:12))
             }
             Divider()
-            if m.project.cluster != nil || m.project.reports?.isEmpty == false || m.project.embeddings?.isEmpty == false || m.project.tables?.contains(where:{$0.result != nil}) == true {
-                Text(m.tr("Statistics refresh. Clustering stays as history. Cycle and UMAP results clear. ⌘Z restores them.",
-                          "统计表自动更新。分群保留为历史结果，周期和 UMAP 需重算，可按 ⌘Z 恢复。")).font(.caption).foregroundStyle(.orange)
+            if m.project.cluster != nil || !m.project.cycleResults.isEmpty || m.project.embeddings?.isEmpty == false || m.project.tables?.contains(where:{$0.result != nil}) == true {
+                Text(m.tr("Gate counts will update. Saved analysis results will stay unchanged.",
+                          "门计数会更新，已完成的分析结果保持不变。")).font(.caption).foregroundStyle(.orange)
             }
             HStack {
                 Button { if let old = undo.popLast() { change(old,save:false) } } label: {

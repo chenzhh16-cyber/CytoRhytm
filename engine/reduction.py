@@ -4,6 +4,7 @@ from contextlib import nullcontext, redirect_stdout
 from functools import lru_cache
 import sys
 from time import perf_counter
+from typing import NamedTuple
 
 import numpy as np
 
@@ -71,6 +72,48 @@ def select_rows(session, options):
     return keys, available
 
 
+class RowBlock(NamedTuple):
+    slot: int
+    size: int
+    start: int
+    stop: int
+    rows: np.ndarray | slice
+
+
+def row_blocks(session, keys):
+    """Validate each tube once and resolve original IDs to loaded sample slots."""
+    if (not len(keys) or keys[0, 0] < 0 or keys[-1, 0] >= len(session.masks)
+            or np.any(keys[1:, 0] < keys[:-1, 0])):
+        raise AnalysisError("UMAP 样本索引无效")
+    boundaries = np.r_[0, np.flatnonzero(keys[1:, 0] != keys[:-1, 0]) + 1, len(keys)]
+    for lo, hi in zip(boundaries, boundaries[1:]):
+        i = int(keys[lo, 0])
+        mask = session.masks[i]
+        if mask is None:
+            raise AnalysisError("UMAP 样本索引无效")
+        slot = session.slots[i] if getattr(session, "slots", None) is not None else i
+        size = mask.n if isinstance(mask, Masks) else len(mask["All"])
+        rows = keys[lo:hi, 1]
+        if rows[0] < 0 or rows[-1] >= size or np.any(rows[1:] <= rows[:-1]):
+            raise AnalysisError("UMAP 事件索引无效")
+        # Only after checking strict order can a contiguous run use a view.
+        if int(rows[-1]) - int(rows[0]) + 1 == len(rows):
+            rows = slice(int(rows[0]), int(rows[-1]) + 1)
+        yield RowBlock(slot, size, lo, hi, rows)
+
+
+def read_column(session, block, name, scale):
+    """Read an aligned column or a subset. Callers must not mutate this view."""
+    i, size, lo, hi, rows = block
+    if hi - lo < .75 * size and isinstance(session.columns, ColumnCache):
+        subset = session.columns.subset(i, name, scale, rows)
+        if subset is None:
+            from .desktop import scale_rule
+            subset = gate_column(session.prepared[i], name, scale_rule(scale), rows=rows)
+        return subset[0]
+    return session.columns(i, name, scale)[0][rows]
+
+
 def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4", progress=None):
     """Aligned columns at immutable (sample index, original row) pairs."""
     if transform not in ("logicle", "asinh", "wide", "linear"):
@@ -79,52 +122,30 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4",
               for c in session.panel.samples[0].channels}
     if not set(names) <= scales.keys():
         raise AnalysisError("UMAP 通道或门无效")
+    blocks = list(row_blocks(session, keys))
     values = np.empty((len(keys), len(names) + int(gate is not None)), dtype=dtype)
-    if len(keys) == 0 or keys[-1, 0] >= len(session.masks) or np.any(keys[1:, 0] < keys[:-1, 0]):
-        raise AnalysisError("UMAP 样本索引无效")
-    boundaries = np.r_[0, np.flatnonzero(keys[1:, 0] != keys[:-1, 0]) + 1, len(keys)]
-    tubes = keys[boundaries[:-1], 0]
     if progress:
-        progress("features", 0, len(tubes) * len(names))
-    # Validate on the caller thread. Each task owns disjoint cells, including
-    # duplicate link columns, so scheduling cannot change the output order.
+        progress("features", 0, len(blocks) * len(names))
     destinations = {}
     for j, name in enumerate(names):
         destinations.setdefault(name, []).append(j)
     jobs = []
-    for tube, i in enumerate(tubes):
-        lo, hi = boundaries[tube:tube+2]
-        rows = keys[lo:hi, 1]
-        mask = session.masks[i]
-        if mask is None:
-            raise AnalysisError("UMAP 样本索引无效")
-        slot = session.slots[int(i)] if getattr(session, "slots", None) is not None else int(i)
-        size = mask.n if isinstance(mask, Masks) else len(mask["All"])
-        if rows[-1] >= size or np.any(rows[1:] <= rows[:-1]):
-            raise AnalysisError("UMAP 事件索引无效")
+    for block in blocks:
         if gate is not None:
+            mask = session.masks[keys[block.start, 0]]
             if gate not in mask:
                 raise AnalysisError("UMAP 通道或门无效")
-            values[lo:hi, -1] = mask[gate][rows]
-        jobs.extend((slot, lo, hi, size, name) for name in destinations)
+            values[block.start:block.stop, -1] = mask[gate][block.rows]
+        jobs.extend((block, name) for name in destinations)
 
     def fill(job):
-        i, lo, hi, size, name = job
-        rows = keys[lo:hi, 1]
-        scale = scales[name]
-        if len(rows) < .75 * size and isinstance(session.columns, ColumnCache):
-            subset = session.columns.subset(i, name, scale, rows)
-            if subset is None:
-                from .desktop import scale_rule
-                subset = gate_column(session.prepared[i], name, scale_rule(scale), rows=rows)
-            col = subset[0]
-        else:
-            col = session.columns(i, name, scale)[0][rows]
+        block, name = job
+        col = read_column(session, block, name, scales[name])
         for j in destinations[name]:
-            values[lo:hi, j] = col
+            values[block.start:block.stop, j] = col
         return len(destinations[name])
 
-    largest = int(np.diff(boundaries).max())
+    largest = max(block.stop - block.start for block in blocks)
     workers = min(len(jobs), worker_budget(largest))
     parallel = workers > 1 and largest >= 4096 and transform in ("logicle", "wide")
     with (ThreadPoolExecutor(workers, thread_name_prefix="feature") if parallel else nullcontext()) as pool:
@@ -132,7 +153,7 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4",
         for count in (pool.map(fill, jobs) if pool else map(fill, jobs)):
             done += count
             if progress:
-                progress("features", done, len(tubes) * len(names))
+                progress("features", done, len(blocks) * len(names))
     if not np.isfinite(values).all():
         raise AnalysisError("UMAP 通道具有非有限数值")
     return values

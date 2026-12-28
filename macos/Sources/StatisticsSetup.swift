@@ -175,20 +175,21 @@ struct StatisticsWorkbench: View {
                 Text(m.tr("Some gates are absent from all selected tubes.","所选样本中找不到部分门。")).font(.caption).foregroundStyle(.orange)
             }
             Button { m.analyze(options) } label: {
-                Text(m.tr("Run analysis","运行统计")).frame(maxWidth:.infinity)
+                Text(m.project.currentTable?.result == nil ? m.tr("Run analysis","运行统计") : m.tr("Run into a new table","计算并新建统计表")).frame(maxWidth:.infinity)
             }.buttonStyle(ActionStyle(primary:true)).disabled(!canRun).keyboardShortcut(.return,modifiers:.command)
         }.padding(18).tint(Theme.green).workbenchRail()
     }
     private func selectSignals() { channels = Set(frame.channels.filter{$0.role == "signal"}.map(\.name)) }
     var body: some View {
         HStack(spacing:0) {
-            setup
+            setup.disabled(frame.hasPendingSamples)
             VStack(spacing:0) {
-                TablesBar(m:m,options:options,canCreate:canRun)
+                TablesBar(m:m,options:options,canCreate:canRun && !frame.hasPendingSamples)
                 Divider()
                 ReportView(m:m,settings:options)
             }.canvasPane()
         }.onAppear { restore() }
+        .onChange(of:frame.hasPendingSamples) { _,pending in if !pending { restore() } }
         .onChange(of:m.project.currentTable?.id) { _,_ in restore() }
     }
     private func restore() {

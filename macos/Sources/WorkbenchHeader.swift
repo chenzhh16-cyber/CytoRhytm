@@ -7,7 +7,10 @@ struct WorkbenchHeader: View {
     private var projectTitle: String {
         m.savedURL?.deletingPathExtension().lastPathComponent ?? m.tr("Untitled","未命名项目")
     }
-    private var hasRail: Bool { ![Panel.compensation,.umap,.clusters].contains(m.panel) && (m.frame != nil || m.panel == .board) }
+    private var hasRail: Bool {
+        if m.mapOpen {return m.linked != nil && !m.editingExploration}
+        return ![Panel.compensation,.clusters].contains(m.panel) && (m.frame != nil || m.panel == .board)
+    }
     private var brand: some View {
         HStack(spacing:6) {
             Mark().foregroundStyle(Theme.brand).frame(width:24,height:24)

@@ -40,7 +40,16 @@ struct MapWorkbench: View {
                 Text("CPU").font(.system(size:11,weight:.semibold)).foregroundStyle(Theme.green)
                     .padding(.vertical,3)
             }
+            if let index = m.project.cycleIndex {
+                Picker(m.tr("Result","结果"), selection:Binding(get:{index},set:m.selectCycle)) {
+                    ForEach(m.project.cycleResults.indices,id:\.self) { i in
+                        let o = m.project.cycleResults[i].options
+                        Text("\(i+1) · \(m.gateLabel(o.parent)) · \(o.features.first ?? "")").tag(i)
+                    }
+                }
+            }
             Picker(m.tr("Population","群体"),selection:$parent) {
+                if !populations.contains(parent) {Text(m.gateLabel(parent)).tag(parent)}
                 ForEach(populations,id:\.self) { id in Text(m.gateLabel(id)).tag(id) }
             }
             if missing > 0 {
@@ -80,15 +89,15 @@ struct MapWorkbench: View {
             Divider()
             Text(m.tr("\(eligible.formatted()) eligible events","可用 \(eligible.formatted()) 个事件")).supporting()
             Button { m.analyze(settings) } label: {
-                Text(m.tr("Run analysis","运行分析")).frame(maxWidth:.infinity)
-            }.buttonStyle(ActionStyle(primary:true)).disabled(!canRun)
+                Text(m.report == nil ? m.tr("Run analysis","运行分析") : m.tr("Run as new result","计算并另存结果")).frame(maxWidth:.infinity)
+            }.buttonStyle(ActionStyle(primary:true)).disabled(!canRun || frame.hasPendingSamples)
         }.padding(16).workbenchRail()
     }
     var body: some View {
         HStack(spacing:0) {
             setup
             ReportView(m:m,settings:settings).canvasPane()
-        }.onAppear {
+        }.onChange(of:m.project.cycleIndex,initial:true) { _,_ in
             samples = Set(frame.samples.indices); parent = m.project.focus
             if let saved = m.report?.options {
                 samples = Set(saved.indices); parent = saved.parent
@@ -170,6 +179,16 @@ struct MapResults: View {
     let run: Embedding
     private var filter: MapFilter { map.filter }
     private var preview: Bool { run.details.count < run.details.available }
+    private var highlights:[String] {
+        let saved = run.source(m.project,highlight:nil)
+        let first = run.options.indices[0]
+        let names = ["All"] + saved.gatesFor(first).map(\.id) + m.project.gatesFor(first).map(\.id)
+        var seen = Set<String>()
+        return names.filter { name in
+            seen.insert(name).inserted && (run.options.indices.allSatisfy{saved.hasPopulation(name,in:$0)} ||
+                run.options.indices.allSatisfy{m.project.hasPopulation(name,in:$0)})
+        }
+    }
     private func channel(_ id: String) -> String {
         let c = frame.channels.first{$0.name == id}
         return c?.marker.isEmpty == false ? c!.marker : id
@@ -231,13 +250,13 @@ struct MapResults: View {
                 if !map.clusterIDs.isEmpty {
                     Text(m.tr("Cluster","聚类簇")).tag(MapFilter.byCluster)
                 }
-                ForEach(frame.channels) { c in Text(c.label).tag(c.name) }
+                Section(m.tr("By channel","按通道")) {
+                    ForEach(frame.channels) { c in Text(c.label).tag(c.name) }
+                }
             }
-            Picker(m.tr("Highlight","高亮"),selection:Binding(get:{filter.gate},set:{value in m.filterMap{$0.gate = value}})) {
+            Picker(m.tr("Gate / brush","门或选区"),selection:Binding(get:{filter.gate},set:{value in m.filterMap{$0.gate = value}})) {
                 Text(m.tr("Selection","当前选区")).tag(nil as String?)
-                ForEach(frame.samples[run.options.indices[0]].stats.filter { stat in
-                    run.options.indices.allSatisfy { i in frame.samples[i].stats.contains { $0.id == stat.id } }
-                }) { g in Text(m.gateLabel(g.id)).tag(Optional(g.id)) }
+                ForEach(highlights,id:\.self) { id in Text(m.gateLabel(id)).tag(Optional(id)) }
             }
             Button(m.tr("Clear","清除")) {
                 if filter.gate != nil { m.filterMap { $0.gate = nil } } else { m.selectMap(nil) }
@@ -287,7 +306,7 @@ struct MapResults: View {
         Color(.sRGB,red:Double(hex >> 16)/255,green:Double(hex >> 8 & 255)/255,blue:Double(hex & 255)/255)
     }
     private var groupChips:some View {
-        let palette = LinkedMap.groupColors(map.sampleGroups)
+        let palette = map.groupPalette
         return ForEach(names,id:\.self) { name in
             let count = map.groupCounts(for:name)
             Button {scope.wrappedValue = filter.group == name ? .all : .group(name)} label: {
@@ -327,15 +346,18 @@ struct MapResults: View {
             top
             Divider()
             controls
-            if filter.color == MapFilter.byCluster {
-                ScrollView(.horizontal) {
-                    ClusterLegend(m:m,map:map).padding(.horizontal,17)
-                }.frame(height:25)
-            } else if let scale = map.rows.colorScale {
-                MapChannelLegend(m:m,scale:scale).padding(.horizontal,22)
+            Divider()
+            HStack(spacing:0) {
+                MapHighlights(m:m,frame:frame,map:map,run:run)
+                    .id(filter.channel.isEmpty ? filter.color : "channel")
+                VStack(spacing:0) {
+                    if let scale = map.rows.colorScale {
+                        MapChannelLegend(m:m,scale:scale).padding(.horizontal,16)
+                    }
+                    HStack(spacing:16) { plot(original:false); plot(original:true) }
+                        .padding(.horizontal,14).padding(.vertical,10)
+                }
             }
-            HStack(spacing:20) { plot(original:false); plot(original:true) }
-                .padding(.horizontal,17).padding(.bottom,15)
             Divider()
             HStack {
                 Text(m.tr("Drag on either plot to select linked events","在任一图上拖动框选，联动高亮事件"))
@@ -420,7 +442,7 @@ struct ClusterLegend: View {
     var body: some View {
         HStack(spacing:13) {
             ForEach(Array(Set(map.clusterIDs)).sorted(),id:\.self) { i in
-                let c = LinkedMap.clusterColor(i)
+                let c = map.filter.legendColor(LinkedMap.clusterColor(i),cluster:i)
                 HStack(spacing:4) {
                     Circle().fill(Color(red:Double(c >> 16)/255,green:Double(c >> 8 & 255)/255,blue:Double(c & 255)/255)).frame(width:9,height:9)
                     Text(i == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.options.group(i-1) ?? "C\(i)")

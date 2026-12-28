@@ -132,7 +132,7 @@ struct Workbench: View {
             Group {
                 if m.panel == .board {
                     BoardView(m:m)
-                } else if ![Panel.gating,.umap,.clusters].contains(m.panel), m.frame?.hasPendingSamples == true {
+                } else if ![Panel.gating,.umap,.clusters,.statistics,.cycle].contains(m.panel), m.frame?.hasPendingSamples == true {
                     PendingTubeSummary(tasks:m.calculations,m:m)
                 } else if let f = m.frame, m.panel == .layout {
                     FigureLayout(m:m,frame:f)

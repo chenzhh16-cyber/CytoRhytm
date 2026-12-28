@@ -41,9 +41,9 @@ struct ExploreWorkbench: View {
                 if m.mapOpen, let map = m.linked, let run = m.project.embeddings?[map.index] {
                     if !run.current(m.project) {
                         HStack(spacing:10) {
-                            Label(m.tr("Historical coordinates · parent or cleaning changed","历史坐标（父门或清洗范围已变更）"),
+                            Label(m.tr("Saved coordinates · inputs changed","已保留原坐标，分析条件已变更"),
                                   systemImage:"clock.arrow.circlepath").foregroundStyle(.orange)
-                            Text(m.tr("Recompute before creating child gates.","创建子门前请先重算。")).supporting()
+                            Text(m.tr("Use a new fit to create child gates.","如需创建子门，请另算一份。")).supporting()
                             Spacer()
                             RecomputeMapButton(m:m,run:run)
                         }.padding(.horizontal,18).frame(height:38).background(Color.orange.opacity(0.08))
@@ -135,6 +135,7 @@ private struct ExploreSetup: View {
     @ObservedObject var m: Workspace
     let frame: Frame
     let canCancel: Bool
+    @State private var reuse = true
     @State private var mode = 2
     @State private var parent = "All"
     @State private var samples = Set<Int>()
@@ -227,8 +228,7 @@ private struct ExploreSetup: View {
         }
         return nil
     }
-    private func run() {
-        guard error == nil, !m.training else {return}
+    private func request() -> (AnalysisOptions?,FitOptions?) {
         let indices = samples.sorted()
         let opts = clustering ? AnalysisOptions(kind:.clusters,indices:indices,features:names.filter(cluster.contains),
              parent:parent,k:Int(k)!,algorithm:method,side:som ? Int(grid) : nil,epochs:Int(epochs),
@@ -239,7 +239,12 @@ private struct ExploreSetup: View {
              limit:preview.mode >= 2 ? (pending ? 0 : mapN) : preview.cap,parent:parent,perTube:preview.mode == 2 ? preview.cap : nil,
              neighbors:Int(neighbors),epochs:Int(iterations),seed:Int(seed),minDist:Double(minDist),transform:transform,standardize:zscore,
              tubeLimits:preview.limits(counts),spread:Double(spread),learningRate:Double(learningRate),negativeSampleRate:Int(negatives)) : nil
-        m.runExplore(opts,fit)
+        return (opts,fit)
+    }
+    private func run() {
+        guard error == nil, !m.training else {return}
+        let (options,fit) = request()
+        m.runExplore(options,fit,reuse:m.copyExploration && reuse)
     }
     private func check<T:Hashable>(_ item:T, _ set:Binding<Set<T>>) -> Binding<Bool> {
         Binding(get:{set.wrappedValue.contains(item)},set:{on in
@@ -265,10 +270,10 @@ private struct ExploreSetup: View {
             spread = String(o.spread ?? 1); learningRate = String(o.learningRate ?? 1); negatives = String(o.negativeSampleRate ?? 5)
             advanced = (o.spread ?? 1) != 1 || (o.learningRate ?? 1) != 1 || (o.negativeSampleRate ?? 5) != 5
             neighbors = String(o.neighbors ?? 15); minDist = String(o.minDist ?? 0.1); iterations = String(o.epochs ?? 200)
-            if m.mapOpen { restoreCommon(o.parent,o.indices,o.seed,o.transform,o.standardize); return }
+            if m.mapOpen { restoreCommon(o.parent,o.indices,o.seed,o.transform,o.standardize) }
         }
         if let o = m.project.cluster?.options {
-            restoreCommon(o.parent,o.indices,o.seed,o.transform,o.standardize)
+            if !m.mapOpen {restoreCommon(o.parent,o.indices,o.seed,o.transform,o.standardize)}
             cluster = Set(o.features); extra = Set(o.markers ?? []).subtracting(cluster)
             method = o.algorithm ?? "kmeans"; k = String(o.k)
             grid = String(o.side ?? 10); epochs = String(o.epochs ?? (o.isSOM ? 10 : 30))
@@ -496,6 +501,16 @@ private struct ExploreSetup: View {
                     .buttonStyle(ActionStyle(primary:true)).disabled(error != nil || m.training)
             }.padding(.horizontal,16).frame(height:Theme.bar).background(.white)
             Divider()
+            if m.copyExploration {
+                HStack(spacing:14) {
+                    Toggle(m.tr("Reuse matching results","复用相同结果"),isOn:$reuse)
+                    if error == nil {
+                        let (options,fit) = request()
+                        Text(ExplorePlan(m.project,options,fit,reuse:reuse).summary(m)).supporting()
+                    }
+                    Spacer()
+                }.padding(.horizontal,16).frame(height:34).background(Theme.background)
+            }
             if let issue = m.trainingIssue {
                 HStack(spacing:12) {
                     Label(issue,systemImage:"exclamationmark.triangle").lineLimit(2).help(issue)

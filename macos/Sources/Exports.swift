@@ -183,6 +183,7 @@ private struct Printable: View {
                     map.filter.color == MapFilter.byGroup ? m.tr("Group","分组") : m.tr("Sample","样本")
                 let details = [
                     map.rows.colorScale == nil ? m.tr("Color","着色")+" · "+color : nil,
+                    map.rows.colorScale.flatMap(map.filter.intensityLabel),
                     map.filter.gate.map(m.gateLabel),
                     map.filter.group.map(m.groupLabel),
                     run.current(m.project) ? nil : m.tr("Historical coordinates","历史坐标"),
@@ -203,11 +204,11 @@ private struct Printable: View {
                 }
                 if map.filter.color == MapFilter.byGroup {
                     let names = Set(run.options.indices.filter(map.includes).map{map.sampleGroups[$0]}).sorted()
-                    let colors = LinkedMap.groupColors(map.sampleGroups)
+                    let colors = map.groupPalette
                     ForEach(names,id:\.self) { name in
                         let count = map.groupCounts(for:name,visibleOnly:true)
                         HStack {
-                            Circle().fill(Color(plotRGB:colors[name]!)).frame(width:10,height:10)
+                            Circle().fill(Color(plotRGB:map.filter.legendColor(colors[name]!,group:name))).frame(width:10,height:10)
                             Text(m.groupLabel(name))
                             Text("\(count.selected) / \(count.fitted)")
                         }
@@ -215,7 +216,7 @@ private struct Printable: View {
                 } else {
                     ForEach(run.options.indices,id:\.self) { i in
                         if map.includes(i) {
-                            let c = LinkedMap.tubes[i % LinkedMap.tubes.count]
+                            let c = map.filter.legendColor(LinkedMap.tubes[i % LinkedMap.tubes.count],sample:i)
                             HStack {
                                 if map.filter.color.isEmpty {
                                     Circle().fill(Color(red:Double(c >> 16)/255,green:Double(c >> 8 & 255)/255,blue:Double(c & 255)/255)).frame(width:10,height:10)
@@ -237,7 +238,7 @@ private struct Printable: View {
 extension Workspace {
     var readyToExport: Bool {
         if importing { return false }
-        if panel != .gating && panel != .board && frame?.hasPendingSamples == true { return false }
+        if [Panel.compensation,.layout].contains(panel) && frame?.hasPendingSamples == true { return false }
         switch panel {
         case .layout: return !project.currentLayout.figures.isEmpty && project.currentLayout.figures.allSatisfy({layouts[$0.id] != nil})
         case .board: return frame != nil

@@ -17,7 +17,7 @@ import numpy as np
 from flowutils import transforms
 
 from .cache import ColumnCache, GateSnapshot, config_key as _config_key, ram, worker_budget
-from .analysis import prepare, _compensate, adjust
+from .analysis import prepare, _compensate, adjust, logicle_column
 from .fcs import AnalysisError, align, read_sample
 from .gates import gate_column, populations, statistics
 from .run import run, _unique_keys
@@ -115,8 +115,10 @@ def transform_axis(raw, scale, inverse=False):
         from .wsp_scales import transform
         return transform(raw,scale,inverse)
     if scale in ("logicle", "wide"):
-        fn = transforms.logicle_inverse if inverse else transforms.logicle
-        return fn(raw, None, **dict(LOGICLE, w=SCALES[scale]["w"]))
+        parameters = dict(LOGICLE, w=SCALES[scale]["w"])
+        if inverse:
+            return transforms.logicle_inverse(raw, None, **parameters)
+        return logicle_column(raw, **parameters)
     if scale == "asinh":
         return np.sinh(raw)*COFACTOR if inverse else np.arcsinh(raw/COFACTOR)
     if scale == "log10":
@@ -318,6 +320,7 @@ class AnalysisView:
     columns: ColumnCache
     masks: tuple
     slots: dict
+    cluster_cache: dict
 
 
 @dataclass
@@ -339,6 +342,7 @@ class Session:
     rule_keys: tuple = ()
     training_scope: tuple | None = None
     umap_cache: dict = field(default_factory=dict)
+    cluster_cache: dict = field(default_factory=dict)
     gate_store: Path | None = None
 
     def cache_columns(self):
@@ -347,6 +351,7 @@ class Session:
         session = weakref.proxy(self)
         self.views.clear()
         self.umap_cache.clear()
+        self.cluster_cache.clear()
 
         def lookup(index, name, scale):
             return gate_column(session.prepared[index], name, scale_rule(scale))
@@ -458,7 +463,8 @@ class Session:
         slots = dict(zip(indices, loaded))
         for i, slot in slots.items():
             masks[i] = self.masks[slot]
-        return AnalysisView(self.directory, self.panel, self.prepared, self.columns, tuple(masks), slots)
+        return AnalysisView(self.directory, self.panel, self.prepared, self.columns, tuple(masks), slots,
+                            self.cluster_cache)
 
     def _validated_plan(self, project):
         if project.get("schema") not in (2, 3):
@@ -767,8 +773,10 @@ class Session:
             return self.matrix_preview(project, message["adjustment"])
         if message["command"] in ("markerMedians", "markerHeatmap"):
             from .clustering import saved_medians
-            self.evaluate(project)
-            return saved_medians(self, message["analysis"], include_heat=message["command"] == "markerHeatmap")
+            opts = message["analysis"]
+            # Saved labels already carry sample and event IDs, even for deleted gates.
+            view = self.analysis_view(project, opts["indices"], "All", progress)
+            return saved_medians(view, opts, include_heat=message["command"] == "markerHeatmap")
         if message["command"] == "report":
             from .explore import analyze
             opts = message["analysis"]

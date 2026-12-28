@@ -124,6 +124,7 @@ final class Workspace: ObservableObject {
         pressure.setEventHandler { [weak self] in
             guard let self else {return}
             self.mapCache.removeAll()
+            self.populationCache.removeAll()
             if !self.training { self.cancelTraining() }
         }
         pressure.resume()
@@ -167,7 +168,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var projectionError: String?
     @Published private(set) var linked: LinkedMap?
     // Retain only the inputs used by link(), never a whole project with all
-    // assignment buffers. The same ID can acquire new keys/xy on explicit refit.
+    // assignment buffers. Selections can change without a new fit.
     private struct LinkInputs:Equatable {
         let run:Embedding
         let paths, fingerprints:[String]
@@ -177,30 +178,66 @@ final class Workspace: ObservableObject {
         let time:[String:WSPTimeAxis]?
         let cluster:UUID?
         let exclusions:[String:AcquisitionFilter]?
-        let gates:[[Gate]]
+        let highlight:[[Gate]]
         init(_ doc:Project,_ run:Embedding,_ filter:MapFilter) {
             self.run = run
             paths = doc.paths; fingerprints = doc.fingerprints; mode = doc.mode
-            residual = doc.residual; matrices = doc.wspMatrices; time = doc.wspTime
+            let source = run.source(doc,highlight:filter.gate)
+            residual = source.residual; matrices = source.wspMatrices; time = source.wspTime
             cluster = doc.cluster?.id
-            exclusions = filter.gate == nil && cluster == nil ? nil : doc.exclusions
-            var chains = [[Gate]]()
-            if let gate = filter.gate {chains = run.options.indices.map{doc.ancestry(gate,$0)}}
-            if let fit = doc.cluster {chains += fit.options.indices.map{doc.ancestry(fit.options.parent,$0)}}
-            gates = chains
+            exclusions = filter.gate == nil ? nil : source.exclusions
+            highlight = filter.gate.map { gate in run.options.indices.map{source.ancestry(gate,$0)} } ?? []
+        }
+        // The cluster picker changes labels, never the original channel plane.
+        func sameRows(as other:Self) -> Bool {
+            paths == other.paths && fingerprints == other.fingerprints && mode == other.mode &&
+            residual == other.residual && matrices == other.matrices && time == other.time &&
+            highlight == other.highlight && (highlight.isEmpty || exclusions == other.exclusions)
         }
     }
     private var mapCache = [(key:LinkInputs,view:LinkedMap)]()
     private var mapFilters = [UUID:MapFilter]()
     private var mapRequest = UUID()
+    private var pendingMap:(request:UUID,index:Int,filter:MapFilter)?
+    private var populationRequest = UUID()
+    private struct SavedPopulation {
+        let revision:UUID
+        let mapID:UUID?
+        let xy, keys:Data?
+        let reference:ClusterReference?
+        let view:PopulationLink
+        func matches(_ map:Embedding?) -> Bool {
+            // A UMAP brush does not change the events used in a population plot.
+            mapID == map?.id && xy == map?.xy && keys == map?.keys
+        }
+    }
+    private var populationCache = [SavedPopulation]()
+    private func showPopulation(_ result:PopulationLink) {
+        population = result
+        populationCache.removeAll { $0.view.id == result.id }
+        let map = project.embeddingIndex.flatMap { project.embeddings?[$0] }
+        populationCache.insert(SavedPopulation(revision:viewport,mapID:map?.id,xy:map?.xy,keys:map?.keys,
+                                               reference:project.clusterReference,view:result),at:0)
+        var bytes = 0
+        populationCache = Array(populationCache.prefix(3).prefix { entry in
+            bytes += entry.view.source.count + entry.view.normalized.count * 16 + 8*LinkedMap.size*LinkedMap.size
+            return bytes <= 96 << 20 || entry.view.id == result.id
+        })
+    }
     private func resetMaps() {
         mapCache.removeAll(); mapFilters.removeAll(); mapRequest = UUID()
+        populationCache.removeAll(); populationRequest = UUID()
         trainingIssue = nil
     }
     private func showMap(_ view:LinkedMap,_ run:Embedding) {
         linked = view
+        rememberMap(view,run)
+    }
+    private func rememberMap(_ view:LinkedMap,_ run:Embedding) {
         mapFilters[run.id] = view.filter
-        mapCache.removeAll{$0.key.run.id == run.id}
+        // Keep recent scopes and colorings, but never an old selection or refit.
+        mapCache.removeAll { $0.key.run.id == run.id &&
+            ($0.key.run != run || ($0.view.filter == view.filter && $0.key.cluster == project.cluster?.id)) }
         mapCache.insert((LinkInputs(project,run,view.filter),view),at:0)
         // Keep at most three views, or just the active one for a huge fit.
         var bytes = 0
@@ -528,9 +565,8 @@ final class Workspace: ObservableObject {
         source.density = project.density
         source.paths = project.paths; source.fingerprints = project.fingerprints
         source.sampleGroups = project.sampleGroups
-        source.keepExploration(from:project)
-        source.reports = project.reports
-        source.tables = project.tables; source.selectedTable = project.selectedTable
+        source.sampleGroupColors = project.sampleGroupColors
+        source.keepResults(from:project)
         source.keepLayouts(from:project)
         source.histogramMode = project.histogramMode
         source.board = project.board
@@ -564,7 +600,7 @@ final class Workspace: ObservableObject {
                 quadrantCounts = f.samples[doc.selected].stats.suffix(4).map(\.count)
             }
             if drawnOn != nil && creating?.quadrants != true && f.count == 0 { throw EmptySelection() }
-            var calculated = f.applying(to:doc)
+            let calculated = f.applying(to:doc)
             // The interactive engine may not own masks already counted by the
             // background worker. Preserve verified rows across view changes.
             if prioritize, let previousFrame, previousFrame.samples.count == f.samples.count {
@@ -573,9 +609,6 @@ final class Workspace: ObservableObject {
                     previousDoc.gatesFor(i) == calculated.gatesFor(i) {
                     f.samples[i] = previousFrame.samples[i]
                 }
-            }
-            if calculated.tables != nil && (edit || (calculated.paths == previousDoc.paths && calculated.tables == previousDoc.tables)) {
-                self.invalidateStatistics(&calculated,previous:previousDoc)
             }
             let parent = try self.makeParent(calculated,previous:cached,drawnOn:drawnOn,token:token)
             let bitmap = doc.isHistogram ? nil : self.raster.image(f, density: doc.density, pointSize:doc.dotSize)
@@ -586,7 +619,7 @@ final class Workspace: ObservableObject {
                     do {
                         if let fit = calculated.embeddings?[index], fit.current(calculated) {
                             projection = try GateProjection.render(calculated,figure:figure,run:fit,bridge:self.bridge,token:token)
-                        } else { problem = self.tr("Historical UMAP","历史 UMAP，父门或清洗范围已变") }
+                        } else { problem = self.tr("Historical UMAP","历史 UMAP，分析条件已变") }
                     } catch {
                         guard token == self.bridge.ticket() else {throw CancellationError()}
                         problem = error.localizedDescription
@@ -610,26 +643,7 @@ final class Workspace: ObservableObject {
             }
             if creating == nil { self.gateNaming = nil }
             self.clearDraft()
-            var next = calculated
-            if edit {
-                next.reports = next.reports?.filter { _, report in
-                    let opts = report.options
-                    for i in opts.indices {
-                        let old = self.project.gatesFor(i), current = next.gatesFor(i)
-                        let sha = next.fingerprints[i]
-                        if old == current && self.project.exclusions?[sha] == next.exclusions?[sha] { continue }
-                        if self.project.exclusions?[sha] != next.exclusions?[sha] {return false}
-                        if opts.kind == .statistics { return false }
-                        var id = opts.parent
-                        while id != "All" {
-                            let gate = current.first { $0.id == id }
-                            guard gate == old.first(where:{$0.id == id}) else { return false }
-                            id = gate?.parent ?? "All"
-                        }
-                    }
-                    return true
-                }
-            }
+            let next = calculated
             if self.project.residual != next.residual || self.project.paths.first != next.paths.first {
                 self.matrixDraft = nil
                 self.resetMaps()
@@ -643,7 +657,6 @@ final class Workspace: ObservableObject {
                 !self.calculations.contains(.gates) || !next.sameGateInputs(previousDoc)) {
                 self.refreshOtherTubes()
             }
-            self.refreshPendingTables(previous:previousDoc)
             done()
             guard self.busy == nil, self.gateNaming == nil else { return }
             if self.panel == .layout { self.refreshLayout() }
@@ -658,7 +671,7 @@ final class Workspace: ObservableObject {
         guard project.exclusions != d.exclusions else {return}
         d.schema = max(6,d.schema)
         load(d,edit:true) {
-            self.note = self.tr("Updated gates and statistics","已按清洗范围更新门和统计")
+            self.note = self.tr("Gate counts updated. Saved results kept.","已更新门计数，已有分析结果保持不变")
         }
     }
     func setHistogramMode(_ mode:HistogramMode) {
@@ -687,7 +700,7 @@ final class Workspace: ObservableObject {
         doc.residual = matrix.identity ? nil : matrix
         guard doc.residual != project.residual else { return }
         if doc.residual != nil { doc.schema = max(doc.schema,3) }
-        doc.reports = nil; doc.embeddings = nil; doc.selectedEmbedding = nil
+        if doc.embeddings?.isEmpty == false { doc.schema = max(7,doc.schema) }
         load(doc,edit:true) {
             self.note = self.tr("Updated gates in all tubes","已重算全部样本的门")
         }
@@ -697,24 +710,10 @@ final class Workspace: ObservableObject {
         if var previous = history.last {
             if previous.paths == project.paths {
                 previous.sampleGroups = project.sampleGroups
+                previous.sampleGroupColors = project.sampleGroupColors
                 previous.board = project.board
                 previous.keepLayouts(from:project)
-                previous.tables = project.tables; previous.selectedTable = project.selectedTable
-                if previous.tables != nil || previous.figures != nil {previous.schema = max(previous.schema,3)}
-                if previous.residual == project.residual {
-                    let savedFits = previous.embeddings ?? []
-                    previous.keepExploration(from:project)
-                    // Undo restores the original coordinates and brush if an
-                    // intervening refit removed some of the selected events.
-                    for (i,fit) in (project.embeddings ?? []).enumerated() where !fit.current(previous) {
-                        if let prior = savedFits.first(where:{$0.id == fit.id && $0.current(previous)}) {
-                            previous.embeddings?[i] = prior
-                        }
-                    }
-                    if previous.gates == project.gates && previous.tubeGates == project.tubeGates && previous.exclusions == project.exclusions {
-                        previous.reports = project.reports
-                    }
-                }
+                previous.keepResults(from:project)
             }
             load(previous) { _ = self.history.popLast() }
         }
@@ -883,9 +882,8 @@ final class Workspace: ObservableObject {
         next.activeGates.removeLast(added.count)
         if next.isHistogram { next.activeHistograms?.remove(added[0].id) }
         next.appendGates(updated)
-        // A pure leaf rename preserves the plane and every count. Refresh
-        // dependent analyses normally when they can reference a gate by ID.
-        if region == request.initialRegion, next.tables?.isEmpty != false,
+        // A leaf rename never changes a completed analysis.
+        if region == request.initialRegion,
            next.gateMapID == nil, project.gateMapID == nil, var current = frame {
             let ids = Dictionary(uniqueKeysWithValues:zip(added.map(\.id),updated.map(\.id)))
             for i in current.samples.indices where next.gatesFor(i) != project.gatesFor(i) {
@@ -934,8 +932,8 @@ final class Workspace: ObservableObject {
         let alert = NSAlert()
         alert.messageText = tr("Apply gates from \(sample.label) to all \(total) tubes?",
                                "将「\(sample.label)」的门应用到全部 \(total) 管？")
-        alert.informativeText = tr("All tubes will share these \(project.activeGates.count) gates. This replaces \(overrides) independent strategies. Tables and layouts will update.",
-                                   "全部样本将共用当前的 \(project.activeGates.count) 个门，替换 \(overrides) 套独立策略。统计和排图将随之更新。")
+        alert.informativeText = tr("All tubes will share these \(project.activeGates.count) gates. This replaces \(overrides) independent strategies. Live plots will update. Saved analyses will stay unchanged.",
+                                   "全部样本将共用当前的 \(project.activeGates.count) 个门，替换 \(overrides) 套独立策略。实时图形将更新，已有分析结果保持不变。")
         alert.addButton(withTitle:tr("Cancel","取消"))
         alert.addButton(withTitle:tr("Apply to all","应用到全部样本"))
         if alert.runModal() == .alertSecondButtonReturn { shareTree() }
@@ -1154,6 +1152,7 @@ final class Workspace: ObservableObject {
 extension Workspace {
     func closeMap() {
         mapRequest = UUID()
+        populationRequest = UUID()
         linked = nil; population = nil; editingExploration = false; copyExploration = false; panel = .gating
         pendingPopulation = nil
         trainingIssue = nil
@@ -1164,22 +1163,28 @@ extension Workspace {
         if let last = project.embeddingIndex { displayMap(last) }
     }
     private func makeMap(_ doc: Project, _ run: Embedding, _ index: Int, _ filter: MapFilter,
-                         _ previous: LinkedMap?, _ token: Int, groups:Set<Int>? = nil, worker:Bridge? = nil) throws -> LinkedMap {
+                         _ previous: LinkedMap?, _ token: Int, groups:Set<Int>? = nil, worker:Bridge? = nil,
+                         reuseRows:Bool = true, reuseLabels:Bool = true, population:PopulationLink? = nil) throws -> LinkedMap {
         let bridge = worker ?? self.bridge
-        var sourceDoc = doc
+        var sourceDoc = run.source(doc,highlight:filter.gate)
         sourceDoc.x = filter.x; sourceDoc.y = filter.y
         sourceDoc.focus = filter.gate ?? "All"
         sourceDoc.selected = run.options.indices[0]
         let rows: LinkedRows
-        if let previous, previous.filter.x == filter.x, previous.filter.y == filter.y,
+        if reuseRows, let previous, previous.filter.x == filter.x, previous.filter.y == filter.y,
            previous.filter.channel == filter.channel, previous.filter.gate == filter.gate {
             rows = previous.rows
         } else { rows = try bridge.link(sourceDoc,run.keys,filter.channel,token) }
         let normalized: [SIMD2<Float>]
         if let previous, previous.filter.extent == filter.extent { normalized = previous.normalized }
+        else if let population, population.filter.extent == filter.extent, !population.normalized.isEmpty {
+            normalized = population.normalized
+        }
         else { normalized = try LinkedMap.normalize(run,extent:filter.extent) }
-        let clusters = try previous?.clusterIDs ?? LinkedMap.currentLabels(run,doc,bridge:bridge,token:token)
-        return try LinkedMap.render(index:index,run:run,filter:filter,rows:rows,clusters:clusters,normalized:normalized,groups:groups,sampleGroups:doc.groupNames)
+        let labels = (reuseLabels ? previous?.clusterIDs : nil) ?? population?.mapGroups
+        let clusters = labels ?? LinkedMap.match(run,doc.cluster?.result.assignments)
+        return try LinkedMap.render(index:index,run:run,filter:filter,rows:rows,clusters:clusters,normalized:normalized,groups:groups,
+                                    sampleGroups:doc.groupNames,colors:doc.groupPalette)
     }
     func fitMap(_ options: FitOptions) {
         let doc = project
@@ -1205,67 +1210,67 @@ extension Workspace {
             self.note = self.tr("UMAP added to project","UMAP 已加入项目")
         }
     }
-    // Only an explicit action may replace coordinates. Keep the run ID for
-    // pinned figures and transfer selection by original event identity.
+    // A new fit gets its own ID. Selections, gates and pinned figures stay
+    // attached to the exact event keys and coordinates on which they were drawn.
     func recomputeMap(_ id:UUID) {
-        let doc = project
-        guard let old = doc.embeddings?.first(where:{$0.id == id}), !old.current(doc),
-              old.options.indices.allSatisfy({doc.hasPopulation(old.options.parent,in:$0)}) else {return}
-        train(tr("Recompute UMAP","重算 UMAP")) { worker,token in
-            var fresh = try worker.fit(doc,old.options,token,progress:self.analysisProgress("UMAP",token,worker:worker))
-            fresh.inheritSelection(from:old)
-            return fresh
-        } apply: { fresh,_ in
-            guard let index = self.project.embeddings?.firstIndex(of:old),
-                  fresh.current(self.project) else { self.staleTraining(); return }
-            self.project.embeddings?[index] = fresh
-            for item in self.project.pages.flatMap(\.figures) where item.map?.run == id {
-                self.layouts[item.id] = nil
-                self.layoutIssues[item.id] = nil
-            }
-            self.note = self.tr("UMAP updated","UMAP 已更新")
-            switch self.panel {
-            case .umap:
-                if self.project.embeddingIndex == index { self.displayMap(index) }
-            case .layout: self.refreshLayout()
-            case .clusters:
-                if self.project.embeddingIndex == index { self.refreshPopulation() }
-            case .gating:
-                if self.project.gateMapID == id && self.draft == nil && self.polygon.isEmpty {
-                    self.load(self.project)
-                }
-            default: break
-            }
-        }
+        guard let old = project.embeddings?.first(where:{$0.id == id}),
+              old.options.indices.allSatisfy({project.hasPopulation(old.options.parent,in:$0)}) else {return}
+        fitMap(old.options)
     }
-    func displayMap(_ index: Int, filter: MapFilter? = nil) {
+    func displayMap(_ index: Int, filter: MapFilter? = nil, cluster:UUID? = nil) {
         guard let runs = project.embeddings, runs.indices.contains(index) else { return }
-        let doc = project, run = runs[index]
+        let initialCluster = project.cluster?.id
+        var target = project
+        if let cluster {target.selectedCluster = cluster}
+        let doc = target, run = runs[index]
         mapRequest = UUID()
         let request = mapRequest
         let names = doc.groupNames
         var next = filter ?? mapFilters[run.id] ?? MapFilter(x:doc.x,y:doc.y,zoomed:true,framing:.automatic)
         if let group = next.group, !run.options.indices.contains(where:{names[$0] == group}) {next.group = nil}
         if next.color == MapFilter.byGroup && !run.options.indices.contains(where:{!names[$0].isEmpty}) {next.color = ""}
-        if let gate = next.gate, !run.options.indices.allSatisfy({doc.hasPopulation(gate,in:$0)}) {next.gate = nil}
+        if let gate = next.gate {
+            let source = run.source(doc,highlight:gate)
+            if !run.options.indices.allSatisfy({source.hasPopulation(gate,in:$0)}) {next.gate = nil}
+        }
         if next.color == MapFilter.byCluster && doc.cluster == nil {next.color = ""}
+        if case .groups(let groups) = next.emphasis {
+            let valid = groups.intersection(run.options.indices.map{names[$0]})
+            next.emphasis = valid.isEmpty ? nil : .groups(valid)
+        }
+        if case .clusters = next.emphasis, let cluster, cluster != initialCluster {next.emphasis = nil}
         let key = LinkInputs(doc,run,next)
-        let previous = mapCache.first{$0.view.index == index && $0.key == key}?.view
-        if let previous, previous.filter == next, previous.sampleGroups == names {
+        let cached = mapCache.filter{$0.view.index == index && $0.key.run == run}
+        if let previous = cached.first(where:{$0.key == key && $0.view.filter == next && $0.view.sampleGroups == names && $0.view.groupPalette == doc.groupPalette})?.view {
+            if let cluster {project.selectedCluster = cluster}
             if project.selectedEmbedding != run.id {project.selectedEmbedding = run.id}
             showMap(previous,run)
             return
         }
+        let match = cached.first { entry in
+            let f = entry.view.filter
+            return entry.key.sameRows(as:key) && f.x == next.x && f.y == next.y &&
+                f.channel == next.channel && f.gate == next.gate
+        }
+        let previous = match ?? cached.first(where:{$0.key == key}) ?? cached.first
+        let reuseLabels = previous?.key == key
+        let linkedPopulation = populationCache.first {
+            $0.revision == viewport && $0.view.id == doc.cluster?.id && $0.matches(run) && !$0.view.normalized.isEmpty
+        }?.view
         // Keep the current image and selection together until the replacement is
         // ready. A refit under the same ID must never use the prior row keys.
-        if linked?.index == index && !mapCache.contains(where:{$0.key.run == run}) {linked = nil}
+        if linked?.index == index && cached.isEmpty {linked = nil}
         let revision = viewport, origin = panel
-        calculate(.map,tr("Linking events","正在回查事件")) { worker,token in
-            try self.makeMap(doc,run,index,next,previous,token,worker:worker)
+        let status = match == nil ? tr("Linking events","正在回查事件") : tr("Updating plot","正在更新图形")
+        pendingMap = (request,index,next)
+        calculate(.map,status) { worker,token in
+            try self.makeMap(doc,run,index,next,previous?.view,token,worker:worker,
+                             reuseRows:match != nil,reuseLabels:reuseLabels,population:linkedPopulation)
         } apply: { view in
             guard self.mapRequest == request, self.panel == origin, self.viewport == revision,
                   self.project.selectedEmbedding == doc.selectedEmbedding, self.project.embeddings?.firstIndex(of:run) == index,
-                  self.project.sampleGroups == doc.sampleGroups, self.project.cluster?.id == doc.cluster?.id else {return}
+                  self.project.sampleGroups == doc.sampleGroups, self.project.sampleGroupColors == doc.sampleGroupColors, self.project.cluster?.id == initialCluster else {return}
+            if let cluster {self.project.selectedCluster = cluster}
             self.project.selectedEmbedding = run.id
             self.showMap(view,run)
         }
@@ -1275,6 +1280,27 @@ extension Workspace {
         var doc = project
         doc.setGroup(name,for:indices)
         guard doc.sampleGroups != project.sampleGroups else {return}
+        var palette = project.groupPalette
+        let clean = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        if palette[clean] == nil {palette[clean] = project.nextGroupColor}
+        palette[""] = nil
+        doc.sampleGroupColors = palette
+        applySampleGroups(doc)
+    }
+    func setGroupColor(_ color:UInt32?, for name:String) {
+        let key = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !key.isEmpty, !importing, busy == nil,
+              color != nil || !project.groupNames.contains(key) else {return}
+        var palette = project.groupPalette
+        guard palette[key] != color else {return}
+        palette[""] = nil
+        palette[key] = color
+        var doc = project
+        doc.sampleGroupColors = palette.isEmpty ? nil : palette
+        applySampleGroups(doc)
+    }
+    private func applySampleGroups(_ updated:Project) {
+        var doc = updated
         var pages = doc.pages, changed = false
         for p in pages.indices {
             for f in pages[p].figures.indices {
@@ -1297,9 +1323,14 @@ extension Workspace {
     }
     func filterMap(_ update: (inout MapFilter) -> Void) {
         guard let map = linked else { return }
-        var filter = map.filter
+        // A second click can arrive while the first highlight is still painting.
+        var base = map.filter
+        if let pendingMap, pendingMap.request == mapRequest, pendingMap.index == map.index,
+           calculations.contains(.map) {base = pendingMap.filter}
+        var filter = base
         update(&filter)
-        if filter != map.filter { displayMap(map.index,filter:filter) }
+        if filter.group != base.group || filter.tube != base.tube {filter.emphasis = nil}
+        if filter != base {displayMap(map.index,filter:filter)}
     }
     func selectMap(_ rect: CGRect?, original: Bool = false) {
         guard let map = linked, let run = project.embeddings?[map.index] else { return }
@@ -1363,46 +1394,21 @@ extension Workspace {
             self.frame = current
         }
     }
-    private func invalidateStatistics(_ doc: inout Project, previous: Project) {
-        guard var tables = doc.tables else { return }
-        for i in tables.indices where tables[i].result != nil || tables[i].waiting != nil {
-            let o = tables[i].options
-            let graph = (o.methods ?? ["graphGeoMean"]).contains { ["mode","graphGeoMean"].contains($0) }
-            let changed = previous.residual != doc.residual ||
-                o.indices.contains { i in
-                    let sha = doc.fingerprints[i]
-                    return previous.gatesFor(i) != doc.gatesFor(i) || previous.exclusions?[sha] != doc.exclusions?[sha]
-                } ||
-                (graph && o.features.contains { previous.scales[$0] != doc.scales[$0] })
-            guard changed else { continue }
-            let required = (o.allGates == true ? [] : o.populations ?? [o.parent]) + o.references
-            if required.contains(where:{ name in !o.indices.contains { doc.hasPopulation(name,in:$0) } }) {
-                tables[i].waiting = true; tables[i].result = nil
-            } else {
-                // Hide the old numbers before the new gate becomes visible.
-                tables[i].result = nil
-                tables[i].waiting = false
-            }
-        }
-        doc.tables = tables
-    }
-    private func refreshPendingTables(previous:Project) {
-        for table in project.tables ?? [] where table.waiting == false && table.result == nil {
-            if calculations.contains(.table(table.id)) && project.matchesAnalysis(previous,table.options) {continue}
-            runReport(table.options,tableID:table.id)
-        }
+    func selectCycle(_ index:Int) {
+        guard busy == nil, project.cycleResults.indices.contains(index) else {return}
+        project.selectedCycle = index
     }
     func selectTable(_ id: UUID) {
         guard busy == nil, project.tables?.contains(where:{$0.id == id}) == true else { return }
         project.selectedTable = id
     }
-    func newTable(_ options: AnalysisOptions) {
+    func newTable(_ options: AnalysisOptions, result:AnalysisResult? = nil, select:Bool = true) {
         let existing = project.tables ?? []
         var n = existing.count+1
         while existing.contains(where:{$0.name == tr("Table \(n)","统计表 \(n)")}) { n += 1 }
-        let item = StatTable(name:tr("Table \(n)","统计表 \(n)"),options:options)
+        let item = StatTable(name:tr("Table \(n)","统计表 \(n)"),options:options,result:result)
         project.tables = existing + [item]
-        project.selectedTable = item.id
+        if select { project.selectedTable = item.id }
         project.schema = max(project.schema,options.additionalReferences == nil ? 3 : 6)
     }
     func renameTable(_ name: String) {
@@ -1435,14 +1441,23 @@ extension Workspace {
             guard self.project.matchesAnalysis(doc,options) else { self.staleTraining(); return }
             if let id = tableID {
                 guard let i = self.project.tables?.firstIndex(where:{$0.id == id}) else {return}
-                self.project.tables?[i].options = report.options
-                self.project.tables?[i].result = report.result
-                self.project.tables?[i].waiting = nil
-                self.project.schema = max(self.project.schema,options.additionalReferences == nil ? 3 : 6)
+                if self.project.tables?[i].result != nil {
+                    // Publish only on success, without stealing a newer selection.
+                    self.newTable(report.options,result:report.result,select:self.project.currentTable?.id == id)
+                } else {
+                    self.project.tables?[i].options = report.options
+                    self.project.tables?[i].result = report.result
+                    self.project.tables?[i].waiting = nil
+                    self.project.schema = max(self.project.schema,options.additionalReferences == nil ? 3 : 6)
+                }
             } else {
-                var results = self.project.reports ?? [:]
-                results[options.kind.rawValue] = report
-                self.project.reports = results
+                let runs = self.project.cycleResults + [report]
+                self.project.reports?[Panel.cycle.rawValue] = nil
+                self.project.cycleRuns = runs
+                if self.project.selectedCycle == doc.selectedCycle {
+                    self.project.selectedCycle = runs.count - 1
+                }
+                self.project.schema = max(7,self.project.schema)
             }
             self.note = self.tr("Results added to project","结果已加入项目")
         }
@@ -1614,8 +1629,8 @@ extension Workspace {
             for item in pending {
                 if let map = item.map,let index = doc.embeddings?.firstIndex(where:{$0.id == map.run}),
                    let fit = doc.embeddings?[index] {
-                    guard fit.current(doc) else {
-                        errors[item.id] = self.tr("Historical UMAP · parent or cleaning changed","历史 UMAP · 父门或清洗范围已变")
+                    guard map.gateOnly != true || fit.current(doc) else {
+                        errors[item.id] = self.tr("Historical UMAP · inputs changed","历史 UMAP · 分析条件已变")
                         continue
                     }
                     do {
@@ -1637,7 +1652,7 @@ extension Workspace {
             }
             return (result,errors)
         } apply: { result,errors in
-            guard self.viewport == view, self.project.sampleGroups == doc.sampleGroups else {return}
+            guard self.viewport == view, self.project.sampleGroups == doc.sampleGroups, self.project.sampleGroupColors == doc.sampleGroupColors else {return}
             for item in pending where self.project.currentLayout.figures.contains(item) {
                 if let id = item.map?.run,
                    self.project.embeddings?.first(where:{$0.id == id}) != doc.embeddings?.first(where:{$0.id == id}) {continue}
@@ -1763,16 +1778,54 @@ extension Workspace {
         return PopulationFilter(x:names.first ?? doc.x,y:names.dropFirst().first ?? doc.y,marker:names.first ?? doc.x)
     }
 
-    func runExplore(_ options:AnalysisOptions?, _ fit:FitOptions?) {
-        guard let options else { if let fit { fitMap(fit) }; return }
+    func runExplore(_ requested:AnalysisOptions?, _ requestedFit:FitOptions?,
+                    reuse:Bool = false, merging:Set<Int>? = nil) {
         let before = project
-        let title = options.method + (fit == nil ? "" : " + UMAP")
+        let plan = ExplorePlan(before,requested,requestedFit,reuse:reuse && merging == nil)
+        let fit = plan.map == .train ? requestedFit : nil
+        guard var settings = requested, plan.clusters != .reuse else {
+            if let fit {fitMap(fit); return}
+            guard plan.map == .reuse || plan.clusters == .reuse else {return}
+            editingExploration = false; trainingIssue = nil
+            let destination:Panel = plan.clusters == .reuse ? .clusters : .umap
+            if panel != destination {navigate(destination)}
+            else if mapOpen, let index = project.embeddingIndex {displayMap(index)}
+            else {refreshPopulation()}
+            note = tr("Using saved results","已沿用保存的分析结果")
+            return
+        }
+        if plan.clusters == .recut {settings.sourceID = before.cluster?.id}
+        let options = settings
+        let markersOnly = plan.clusters == .markers
+        let related = merging != nil || markersOnly || (options.sourceID != nil && options.sourceID == before.cluster?.id)
+        let prior = related && population?.id == before.cluster?.id ? population : nil
+        let action = merging != nil ? tr("Merge clusters","合并分群") :
+            markersOnly ? tr("Update markers","更新表型") : options.method
+        let title = action + (fit == nil ? "" : " + UMAP")
         train(title) { worker,token in
             var doc = before
             let method = fit == nil ? options.method : "1/2 · " + options.method
-            let report = try worker.analyze(doc,options,token,progress:self.analysisProgress(method,token,worker:worker))
-            let name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k)"
-            let run = ClusterRun(report,doc,name:name)
+            let report:Report
+            let name:String
+            if let merging, let source = before.cluster {
+                report = try worker.merge(doc,run:source,groups:merging,token:token,
+                                          progress:self.analysisProgress(title,token,worker:worker))
+                let groups = merging.sorted().map(options.group).joined(separator:"+")
+                name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · \(groups) · K \(report.options.k)"
+            } else if markersOnly, let source = before.cluster {
+                self.analysisProgress(title,token,worker:worker)(AnalysisProgress(stage:"medians"))
+                report = try worker.updateMarkers(doc,run:source,markers:options.markers ?? options.features,token:token)
+                name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k) · " + self.tr("Markers","表型")
+            } else {
+                report = try worker.analyze(doc,options,token,progress:self.analysisProgress(method,token,worker:worker))
+                name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k)"
+            }
+            var run = ClusterRun(report,doc,name:name)
+            if related, var heat = before.cluster?.heatmapSettings {
+                let names = Set(run.options.markers ?? run.options.features)
+                heat.thresholds = heat.thresholds.filter {names.contains($0.key)}
+                run.heatmapSettings = heat
+            }
             doc.clusterRuns = (doc.clusterRuns ?? []) + [run]
             doc.selectedCluster = run.id; doc.schema = max(5,doc.schema)
             if let fit {
@@ -1780,17 +1833,28 @@ extension Workspace {
                 doc.embeddings = (doc.embeddings ?? []) + [map]
                 doc.selectedEmbedding = map.id
             }
-            let filter = self.initialFilter(doc,run)
-            return try (doc,PopulationLink.make(doc,filter:filter,previous:nil,bridge:worker,token:token))
+            var filter = prior?.filter ?? self.initialFilter(doc,run)
+            if !markersOnly {filter.selectGroups(merging?.min().map {[$0]} ?? [])}
+            let link = try PopulationLink.make(doc,filter:filter,previous:prior,bridge:worker,token:token)
+            // For a joint fit the training worker already has the source samples.
+            // Share its coordinates and labels instead of starting another worker
+            // and reopening every FCS on the first switch to the UMAP tab.
+            var view:LinkedMap?
+            if fit != nil, let index = doc.embeddingIndex, let map = doc.embeddings?[index] {
+                let settings = MapFilter(x:doc.x,y:doc.y,zoomed:true,framing:.automatic)
+                view = try? self.makeMap(doc,map,index,settings,nil,token,worker:worker,population:link)
+            }
+            return (doc,link,view)
         } apply: { result, present in
-            let (doc,link) = result
+            let (doc,link,view) = result
             guard let run = doc.cluster, run.current(self.project),
                   fit == nil || doc.embeddings?.last?.current(self.project) == true else {
                 self.staleTraining()
                 return
             }
             if present {
-                self.project = doc; self.population = link; self.linked = nil
+                self.project = doc; self.showPopulation(link); self.linked = nil
+                if let view, let map = doc.embeddings?[view.index] {self.rememberMap(view,map)}
                 self.panel = .clusters; self.editingExploration = false
             } else {
                 // Append only the new results. Never replace intervening edits,
@@ -1816,7 +1880,11 @@ extension Workspace {
         if let id { next.selectedCluster = id }
         if let map { next.selectedEmbedding = map }
         guard let run = next.cluster else { return }
-        let previous = population?.id == run.id ? population : nil
+        populationRequest = UUID()
+        let request = populationRequest
+        let embedding = next.embeddingIndex.flatMap {next.embeddings?[$0]}
+        let saved = populationCache.first { $0.view.id == run.id && $0.revision == viewport }
+        let previous = population?.id == run.id ? population : saved?.view
         var filter = previous.map(requestedFilter) ?? initialFilter(next,run)
         change(&filter)
         let names = next.groupNames
@@ -1829,11 +1897,20 @@ extension Workspace {
             filter.gate = nil
         }
         let doc = next, target = filter
+        if let saved, saved.view.filter == target, saved.view.sampleGroups == names, saved.view.groupPalette == doc.groupPalette,
+           saved.reference == doc.clusterReference, saved.matches(embedding) {
+            pendingPopulation = nil
+            project.selectedCluster = doc.selectedCluster
+            project.selectedEmbedding = doc.selectedEmbedding
+            project.clusterReference = doc.clusterReference
+            showPopulation(saved.view)
+            return
+        }
         pendingPopulation = (run.id,target)
         let revision = viewport, origin = panel
         calculate(.population,tr("Linking populations","正在回查群体")) { worker,token in
             if var link = previous, id == nil, map == nil, pin == nil,
-               link.sampleGroups == names, link.filter.extent != target.extent {
+               link.sampleGroups == names, link.groupPalette == doc.groupPalette, link.filter.extent != target.extent {
                 var prior = target
                 prior.extent = link.filter.extent
                 if link.filter == prior {
@@ -1843,38 +1920,33 @@ extension Workspace {
             }
             return try PopulationLink.make(doc,filter:target,previous:previous,bridge:worker,token:token)
         } apply: { result in
-            guard self.panel == origin, self.viewport == revision,
-                  self.project.sampleGroups == doc.sampleGroups,
+            guard self.populationRequest == request, self.panel == origin, self.viewport == revision,
+                  self.project.sampleGroups == doc.sampleGroups, self.project.sampleGroupColors == doc.sampleGroupColors,
                   self.project.clusterRuns?.contains(where:{$0.id == run.id}) == true else {return}
             self.pendingPopulation = nil
             self.project.selectedCluster = doc.selectedCluster
             self.project.selectedEmbedding = doc.selectedEmbedding
             self.project.clusterReference = doc.clusterReference
-            self.population = result
+            self.showPopulation(result)
         }
     }
 
     func selectClustering(_ id:UUID) {
         guard mapOpen else {refreshPopulation(run:id); return}
-        guard let map = linked, let embedding = project.embeddings?[map.index] else {return}
-        var doc = project
-        doc.selectedCluster = id
-        mapRequest = UUID()
-        let request = mapRequest, revision = viewport
-        calculate(.map,tr("Linking events","正在回查事件")) { worker,token in
-            try self.makeMap(doc,embedding,map.index,map.filter,nil,token,worker:worker)
-        } apply: { result in
-            guard self.mapRequest == request, self.mapOpen, self.viewport == revision, self.project.selectedEmbedding == embedding.id,
-                  self.project.embeddings?.firstIndex(of:embedding) == map.index else {return}
-            self.project.selectedCluster = id
-            self.showMap(result,embedding)
-        }
+        guard let map = linked else {return}
+        displayMap(map.index,filter:map.filter,cluster:id)
+    }
+
+    func mergeClusters() {
+        guard let run = project.cluster, run.current(project), let link = population,
+              link.id == run.id, link.filter.groups.count > 1, !calculations.contains(.population) else {return}
+        runExplore(run.options,nil,merging:link.filter.groups)
     }
 
     func recut(_ k:Int) {
         guard let run = project.cluster, run.current(project), run.options.isSOM else {return}
         var opts = run.options
-        opts.k = k; opts.sourceID = run.id; opts.stability = false
+        opts.k = k; opts.sourceID = run.id; opts.stability = false; opts.mergedGroups = nil
         runExplore(opts,nil)
     }
 

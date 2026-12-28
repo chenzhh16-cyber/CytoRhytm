@@ -159,11 +159,11 @@ final class Bridge {
         inputDoc.clusterRuns = nil; inputDoc.clusterReference = nil; inputDoc.selectedCluster = nil
         inputDoc.selectedEmbedding = nil
         inputDoc.embeddings = nil
-        inputDoc.reports = nil
+        inputDoc.reports = nil; inputDoc.cycleRuns = nil; inputDoc.selectedCycle = nil
         inputDoc.tables = nil
         inputDoc.figures = nil
         inputDoc.layoutPages = nil; inputDoc.selectedLayout = nil
-        inputDoc.sampleGroups = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
+        inputDoc.sampleGroups = nil; inputDoc.sampleGroupColors = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
         // Layouts and run history live in the document. Send only the active gate definitions.
         if inputDoc.schema >= 4 { inputDoc.schema = 3 }
         let prototype = analysis?.sourceID.flatMap { id in doc.clusterRuns?.first{$0.id == id}?.result.model }
@@ -292,7 +292,7 @@ final class Bridge {
         let details = try JSONDecoder().decode(FitDetails.self,from:reply)
         let run = try Embedding(id:UUID(),options:opts,details:details,
             fingerprints:opts.indices.map{doc.fingerprints[$0]},gates:doc.gates,
-            xy:take("umap.f32"),keys:take("keys.u32"),tubeGates:doc.tubeGates,exclusions:doc.exclusions)
+            xy:take("umap.f32"),keys:take("keys.u32"),tubeGates:doc.tubeGates,exclusions:doc.exclusions,residual:doc.residual)
         try run.validate(doc)
         return run
     }

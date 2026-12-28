@@ -109,7 +109,11 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if ProcessInfo.processInfo.environment["CYTO_TUBE_PRIORITY"] != nil {
+                if ProcessInfo.processInfo.environment["CYTO_GROUPS"] != nil {
+                    try await verifyGroupHighlights(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_SAMPLE_SORT"] != nil {
+                    try await verifySampleSort(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_TUBE_PRIORITY"] != nil {
                     try await verifyTubePriority(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_CONCURRENCY"] != nil {
                     try await verifyConcurrency()
@@ -149,6 +153,161 @@ extension DesktopDelegate {
                 exit(3)
             }
         }
+    }
+    private func verifyGroupHighlights(_ dir:URL) async throws {
+        try await waitUntilReady()
+        let m = workspace
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.language = .chinese
+        m.navigate(.board)
+        m.setGroupColor(0x9047C7,for:"Control")
+        m.setGroupColor(0x008874,for:"Model")
+        m.setGroupColor(0xD77A29,for:"Treatment")
+        m.assignSampleGroup("Control",to:[0])
+        m.assignSampleGroup("Model",to:[1])
+        try await waitUntilReady()
+        try capture("groups",in:dir)
+        func findTable(_ view:NSView) -> NSTableView? {
+            if let table = view as? NSTableView {return table}
+            for v in view.subviews {if let table = findTable(v) {return table}}
+            return nil
+        }
+        guard let table = findTable(window.contentView!), table.numberOfRows == 2,
+              let source = table.dataSource else {throw Failure("Missing table")}
+        let board = NSPasteboard.withUniqueName()
+        defer {board.releaseGlobally()}
+        var writers = [NSPasteboardWriting]()
+        for row in 0...1 {
+            let writer:NSPasteboardWriting?
+            if let outline = table as? NSOutlineView, let item = outline.item(atRow:row) {
+                writer = outline.dataSource?.outlineView?(outline,pasteboardWriterForItem:item)
+            } else {writer = source.tableView?(table,pasteboardWriterForRow:row)}
+            guard let writer else {throw Failure("Missing sample drag writer for \(type(of:table))")}
+            writers.append(writer)
+        }
+        guard board.writeObjects(writers), let payloads = board.pasteboardItems, payloads.count == 2 else {
+            throw Failure("Missing native drag data")
+        }
+        let items = try payloads.map { item -> SampleDrag in
+            guard let data = item.data(forType:.init("org.cytorhytm.sample")) else {
+                throw Failure("Missing sample data: \(item.types)")
+            }
+            return try JSONDecoder().decode(SampleDrag.self,from:data)
+        }.sorted { $0.fingerprint == m.project.fingerprints[1] && $1.fingerprint != $0.fingerprint }
+        guard m.moveSamples(items,to:"Treatment"), m.project.groupNames == ["Treatment","Treatment"],
+              !m.moveSamples(items+[SampleDrag(fingerprint:"missing")],to:"Control"),
+              m.moveSamples([items[0]],to:""), m.project.groupNames == ["Treatment",""],
+              m.moveSamples([items[1]],to:"Control"),m.moveSamples([items[0]],to:"Model") else {
+            throw Failure("Moving rows by fingerprint")
+        }
+        try await waitUntilReady()
+        m.navigate(.umap)
+        let fit = FitOptions(indices:[0,1],features:["Blue-A","Green-A","Red-A"],limit:4000,parent:"All",epochs:50)
+        m.fitMap(fit)
+        try await waitUntilReady()
+        m.filterMap{$0.color = MapFilter.byGroup}
+        try await waitUntilReady()
+        try await click(115,312)
+        guard m.linked?.filter.emphasizedGroups == ["Control"] else {throw Failure("Clicking group highlight")}
+        try capture("umap-groups",in:dir)
+        m.filterMap{$0.color = "Green-A"}
+        try await waitUntilReady()
+        m.filterMap{$0.emphasis = .intensity(2)}
+        try await waitUntilReady()
+        try capture("umap-channel",in:dir)
+        m.language = .english
+        m.filterMap{$0.color = ""; $0.toggleSample(1)}
+        try await waitUntilReady()
+        try capture("umap-samples",in:dir)
+    }
+    private func verifySampleSort(_ dir:URL) async throws {
+        func row(_ i:Int,_ label:String,_ group:String,_ count:Int) -> SampleTableRow {
+            let sample = Sample(file:label+".fcs",sha:String(i),version:"3.1",acquired:count,pending:i == 2,stats:[])
+            return SampleTableRow(id:i,sample:sample,group:group,color:0,independent:i == 0,readWell:true)
+        }
+        let rows = [row(0,"Tube 10_A2","Group 10",200),row(1,"Tube 2_B01","Group 2",30),
+                    row(2,"Tube 1_A10","Group 2",200),row(3,"Tube 3_A1_B3","",101)]
+        func ids(_ field:SampleTableSort.Field,_ order:SortOrder = .forward) -> [Int] {
+            rows.sorted(using:SampleTableSort(field:field,order:order)).map(\.id)
+        }
+        guard ids(.name) == [2,1,3,0], ids(.group) == [2,1,0,3], ids(.group,.reverse) == [0,2,1,3],
+              ids(.acquired) == [1,3,2,0], ids(.gating) == [1,3,0,2], ids(.imported) == [0,1,2,3],
+              ids(.well) == [0,2,1,3], ids(.well,.reverse) == [1,2,0,3] else {throw Failure("Sample order")}
+
+        try await waitUntilReady()
+        let m = workspace, defaults = UserDefaults.standard
+        let keys = ["workspaceSampleSort","workspaceSampleDescending"]
+        let saved = keys.map {defaults.object(forKey:$0)}
+        defer {for (key,value) in zip(keys,saved) {defaults.set(value,forKey:key)}}
+        defaults.set("name",forKey:keys[0])
+        defaults.set(false,forKey:keys[1])
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.language = .chinese
+        m.navigate(.board)
+        try await waitUntilReady()
+        func findTable(_ view:NSView) -> NSTableView? {
+            if let table = view as? NSTableView {return table}
+            for v in view.subviews {if let table = findTable(v) {return table}}
+            return nil
+        }
+        func currentTable() throws -> NSTableView {
+            guard let table = findTable(window.contentView!), table.numberOfRows >= 2 else {throw Failure("Missing sample table")}
+            return table
+        }
+        var table = try currentTable()
+        guard let descriptor = table.tableColumns.first?.sortDescriptorPrototype?.reversedSortDescriptor as? NSSortDescriptor else {throw Failure("No sortable table")}
+        let project = m.project
+        table.selectRowIndexes([0],byExtendingSelection:false)
+        try await waitUntilReady()
+        try capture("samples-name",in:dir)
+        table.sortDescriptors = [descriptor]
+        try await waitUntilReady()
+        try capture("samples-reversed",in:dir)
+        table = try currentTable()
+        guard table.selectedRow == table.numberOfRows - 1, m.project == project, defaults.bool(forKey:keys[1])
+        else {throw Failure("Sample selection changed after sorting: \(table.selectedRow)")}
+        defaults.set(false,forKey:keys[1])
+        for key in ["group","acquired","gating","well","imported"] {
+            defaults.set(key,forKey:keys[0])
+            try await waitUntilReady()
+            guard try currentTable().numberOfSelectedRows == 1 else {throw Failure("Selection lost sorting by \(key)")}
+            try capture("samples-"+key,in:dir)
+        }
+        m.language = .english
+        try await waitUntilReady()
+        try capture("samples-en",in:dir)
+        guard m.project == project else {throw Failure("Sorting modified project")}
+        m.language = .chinese
+        defaults.set(true,forKey:keys[1])
+        try await waitUntilReady()
+        table = try currentTable()
+        table.selectRowIndexes([0,1],byExtendingSelection:false)
+        try await waitUntilReady()
+        try await click(450,583)
+        guard let editor = window.firstResponder as? NSTextView else {throw Failure("Missing group field")}
+        editor.insertText("Sorted",replacementRange:editor.selectedRange())
+        try await Task.sleep(nanoseconds:140_000_000)
+        try await click(782,583)
+        let last = table.numberOfRows - 1
+        var expected = project
+        expected.setGroup("Sorted",for:[last-1,last])
+        guard m.project.groupNames == expected.groupNames else {throw Failure("Grouping sorted selection")}
+        try capture("samples-grouped",in:dir)
+        // Send an actual double click to the first visible row (last imported tube).
+        let cell = table.convert(table.frameOfCell(atColumn:0,row:0),to:nil)
+        let point = NSPoint(x:cell.midX,y:cell.midY)
+        for clicks in 1...2 {
+            for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                let event = NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                                               windowNumber:window.windowNumber,context:nil,eventNumber:0,clickCount:clicks,pressure:1)!
+                NSApp.postEvent(event,atStart:false)
+            }
+        }
+        try await waitUntilReady()
+        guard m.panel == .gating, m.project.selected == last else {
+            throw Failure("Open sorted sample: \(m.panel) \(m.project.selected) vs \(last)")
+        }
+        print("Sample sorting, selection, project order and gating OK")
     }
     private func verifyTubePriority(_ dir:URL) async throws {
         let m = workspace
@@ -283,14 +442,13 @@ extension DesktopDelegate {
         for _ in 0..<400 where m.busy != nil {try await Task.sleep(nanoseconds:10_000_000)}
         guard m.calculations.active, m.busy == nil, m.project.selected == 0,
               m.project.x == "Blue-A", m.project.y == "Red-A", m.project.activeGates.first == gate,
-              m.project.currentTable?.result == nil else {throw Failure("Edit behind background report")}
+              m.project.currentTable == first else {throw Failure("Edit changed completed report")}
         m.newTable(stats)
         let second = m.project.currentTable?.id
         hold.signal()
         try await waitUntilReady()
         guard m.project.currentTable?.id == second, m.project.currentTable?.result == nil,
-              let refreshed = m.project.tables?.first(where:{$0.id == first.id})?.result,
-              refreshed != first.result, refreshed.rows.first?.count == m.sample?.stats.last?.count,
+              m.project.tables?.first == first, m.project.tables?.count == 2,
               m.project.selected == 0, m.project.x == "Blue-A", m.project.y == "Red-A" else {
             throw Failure("Late report overwrote current table or sample")
         }
@@ -873,7 +1031,7 @@ extension DesktopDelegate {
         m.navigate(.gating); m.choose(sample:1); try await waitUntilReady()
         m.shareTree(); try await waitUntilReady()
         guard m.project.tubeGates == nil, m.frame!.samples.allSatisfy({$0.stats.contains(where:{$0.id == "Q2"})}),
-              m.project.tables?[1].result?.rows.allSatisfy({$0.missing != true}) == true else {throw Failure("Share all tree")}
+              m.project.tables == tables else {throw Failure("Share all tree")}
         m.undo(); try await waitUntilReady()
         guard m.project.independent, m.project.tables == tables else {throw Failure("Undo share")}
         m.selectedOutline = "Q2"
@@ -886,13 +1044,11 @@ extension DesktopDelegate {
         guard let modal = window.attachedSheet, let root = modal.contentView, let confirm = deleteButton(root)
             else {throw Failure("Delete confirmation")}
         confirm.performClick(nil); try await waitUntilReady()
-        guard m.project.tables?[1].waiting == true, m.project.currentLayout.figures.count == 4 else {throw Failure("Remove gate")}
+        guard m.project.tables == tables, m.project.currentLayout.figures.count == 4 else {throw Failure("Remove gate")}
         m.undo(); try await waitUntilReady()
         m.toggleStrategy(); try await waitUntilReady()
-        guard !m.project.independent, m.project.activeGates == shared, m.project.tables?[1].waiting == true,
-              m.project.tables?[1].result == nil, m.project.reportFor(.statistics) != report
-            else {throw Failure("Rejoin or invalidate")}
-        if files.count > 2 && m.project.reportFor(.statistics)?.result.rows.count != files.count * 2 {throw Failure("Recompute tables")}
+        guard !m.project.independent, m.project.activeGates == shared, m.project.tables == tables,
+              m.project.reportFor(.statistics) == report else {throw Failure("Rejoin changed saved statistics")}
         m.navigate(.layout); try await waitUntilReady()
         guard m.layouts.count == 2, !m.readyToExport else {throw Failure("Missing layout gate")}
         m.navigate(.gating); m.undo(); try await waitUntilReady()
@@ -901,14 +1057,14 @@ extension DesktopDelegate {
         guard m.project.currentLayout.figures.count == 4, m.readyToExport else {throw Failure("Restore layout")}
         m.openFigure(m.project.currentLayout.figures[0]); try await waitUntilReady()
         moved.cuts = [29000,27000]; m.moveGate(moved); try await waitUntilReady()
-        guard m.project.tables?[1].result != tables[1].result else {throw Failure("Stale tables")}
+        guard m.project.tables == tables else {throw Failure("Moved gate changed saved tables")}
         m.navigate(.layout); try await waitUntilReady()
-        guard m.layouts[m.project.currentLayout.figures[2].id]?.count == m.project.tables?[1].result?.rows[1].count else {throw Failure("Stale plot")}
+        guard m.layouts[m.project.currentLayout.figures[2].id]?.count == m.frame?.samples[1].stats.first(where:{$0.id == "Q2"})?.count else {throw Failure("Stale plot")}
         m.openFigure(m.project.currentLayout.figures.last!); try await waitUntilReady()
         guard m.project.focus == "Q2", m.project.isHistogram else {throw Failure("Histogram source")}
         let beforeChange = m.project.tables
         m.applyMatrix(Adjustment(signals)); try await waitUntilReady()
-        guard m.project.tables?[0].result != beforeChange?[0].result else {throw Failure("Matrix did not refresh")}
+        guard m.project.tables == beforeChange else {throw Failure("Matrix changed saved tables")}
         m.undo(); try await waitUntilReady()
         guard m.project.tables == beforeChange else {throw Failure("Undo matrix linked statistics")}
         print("Linked layout, tables, Excel, missing gates, undo OK")
@@ -991,7 +1147,7 @@ extension DesktopDelegate {
         m.applyCleaning(sha,filter:AcquisitionFilter(channel:"Time",intervals:[[19,29]]))
         try await waitUntilReady()
         let expected = 52000 - profile.hits([19,29])
-        guard m.frame?.count == expected,m.project.currentTable?.result?.rows[0].count == expected,
+        guard m.frame?.count == expected,m.project.currentTable?.result?.rows[0].count == 52000,
               m.frame?.samples[1].stats == frame.samples[1].stats else {throw Failure("Time filter")}
         try capture("filtered",in:dir)
         m.undo(); try await waitUntilReady()
@@ -1024,7 +1180,7 @@ extension DesktopDelegate {
         gate.bounds = [20000,33000,30000,50000]
         m.moveGate(gate);try await waitUntilReady()
         m.navigate(.layout);try await waitUntilReady()
-        guard !m.readyToExport, m.project.embeddings == initial, m.layouts[figures[1].id] == nil,
+        guard m.readyToExport, m.project.embeddings == initial, m.layouts[figures[1].id] != nil,
               !initial[1].current(m.project), !m.training else {throw Failure("Implicit layout refit")}
         m.navigate(.umap); try await waitUntilReady()
         m.displayMap(1); try await waitUntilReady()
@@ -1035,25 +1191,28 @@ extension DesktopDelegate {
         m.navigate(.layout); try await waitUntilReady()
         m.recomputeMap(initial[1].id); try await waitUntilReady()
         let fits = m.project.embeddings!
-        guard m.readyToExport, fits[0] == initial[0],fits[1].id == initial[1].id,fits[1].keys != initial[1].keys,
-              fits[1].details.available < initial[1].details.available,
-              m.layouts[figures[0].id]!.mapCounts!.selected! < oldHighlight,
+        m.navigate(.layout); try await waitUntilReady()
+        guard m.readyToExport, fits.count == 3, fits.dropLast().elementsEqual(initial),
+              fits[2].id != initial[1].id, fits[2].details.available < initial[1].details.available,
+              m.layouts[figures[0].id]!.mapCounts!.selected! == oldHighlight,
               m.layouts[figures[2].id]!.count < oldLayer,
-              m.layouts[figures[2].id]!.count == m.project.currentTable?.result?.rows[1].count
-        else {throw Failure("Live gate linkage")}
+              m.project.currentTable?.result?.rows[1].count == oldLayer
+        else {throw Failure("Saved maps or statistics changed with a live overlay")}
         try m.png(.layout).write(to:dir.appendingPathComponent("After.png"))
         print("Gate edited · highlighted",oldHighlight,m.layouts[figures[0].id]!.mapCounts!.selected!,
-              "UMAP parent",initial[1].details.available,fits[1].details.available,
+              "UMAP parent",initial[1].details.available,fits[2].details.available,
               "overlay",oldLayer,m.layouts[figures[2].id]!.count)
         m.navigate(.gating)
         m.applyCleaning(sha,filter:AcquisitionFilter(channel:"Time",intervals:[[19,29]]))
         try await waitUntilReady()
         m.navigate(.layout);try await waitUntilReady()
-        guard !m.readyToExport, m.project.embeddings == fits else {throw Failure("Implicit cleaning refit")}
+        guard m.readyToExport, m.project.embeddings == fits else {throw Failure("Implicit cleaning refit")}
         for fit in fits {
             m.recomputeMap(fit.id); try await waitUntilReady()
         }
-        guard m.readyToExport,m.project.embeddings![0].details.available == expected+64000 else {throw Failure("Cleaned refit")}
+        m.navigate(.layout);try await waitUntilReady()
+        guard m.readyToExport,m.project.embeddings?.prefix(3).elementsEqual(fits) == true,
+              m.project.embeddings?[3].details.available == expected+64000 else {throw Failure("Cleaned refit")}
         let url = dir.appendingPathComponent("Live.cytorhytm")
         try m.project.save(url)
         guard try Project.open(url) == m.project else {throw Failure("Round trip")}
@@ -1061,13 +1220,13 @@ extension DesktopDelegate {
         gate.bounds = [1,2,1,2];m.moveGate(gate)
         try await waitUntilReady()
         m.navigate(.layout);try await waitUntilReady()
-        guard !m.readyToExport,m.layouts[figures[1].id] == nil,m.layoutIssues[figures[1].id] != nil,
-              m.layouts[figures[0].id]?.mapCounts?.selected == 0 else {throw Failure("Stale UMAP")}
+        guard m.readyToExport, m.layouts[figures[1].id] != nil,
+              m.layouts[figures[0].id]?.mapCounts?.selected == oldHighlight else {throw Failure("Frozen UMAP")}
         m.navigate(.gating);m.undo();try await waitUntilReady()
         m.navigate(.layout);try await waitUntilReady()
         guard m.readyToExport else {throw Failure("Undo invalid fit")}
         m.navigate(.umap);try await waitUntilReady()
-        m.displayMap(0);try await waitUntilReady()
+        m.displayMap(3);try await waitUntilReady()
         m.selectMap(CGRect(x:0,y:0,width:0.8,height:1));try await waitUntilReady()
         guard let map = m.linked,map.selectedTubes == [0,1] else {throw Failure("Map selection")}
         try capture("umap-selection",in:dir)
@@ -1083,7 +1242,7 @@ extension DesktopDelegate {
         m.navigate(.gating)
         m.choose(focus:"All");try await waitUntilReady()
         m.choose(focus:"UMAP region");try await waitUntilReady()
-        guard savedMap == m.project.embeddings?.first?.id,m.gateProjection?.figure.map?.run == savedMap,
+        guard savedMap == m.project.embeddings?[3].id,m.gateProjection?.figure.map?.run == savedMap,
               m.project.selectedEmbedding != savedMap else {throw Failure("UMAP gate followed wrong run")}
         try capture("umap-selection-gate",in:dir)
         print("Time X/Y, cleaning, undo, UMAP refit, missing source protection, linked tables and two-run UMAP selection OK")
