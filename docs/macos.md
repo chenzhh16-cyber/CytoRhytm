@@ -1,4 +1,4 @@
-# CytoRhytm v0.3.8 Mac 工作台
+# CytoRhytm v0.3.9 Mac 工作台
 
 [本地构建](../README.md#build-for-macos)使用 Apple Silicon、Python 3.11 和 Xcode 工具链。应用目标为 macOS 14 及以上，目前只验证了本机的 macOS 27.0。构建产物位于 `build/CytoRhytm.app`，使用本机临时签名，尚未公证。内置分析进程独立运行，无需启动 Streamlit 或本地网络服务。
 
@@ -7,6 +7,10 @@
 构建脚本固定使用 macOS 14 版 MLX 与 mlx-metal。复用旧环境时，先执行 `.cytorhytm/bundle-env/bin/python -m pip install --force-reinstall --no-deps -r macos/requirements-mlx.txt`，再执行 `bash macos/build.sh`。构建过程会检查所有内置原生组件的 arm64 最低系统版本和 Metal 着色器文件。也可以单独执行 `python3 macos/check-compatibility.py build/CytoRhytm.app`。
 
 ## 多管分析
+
+内存不超过 8 GB、一次加载的样本文件合计至少 256 MiB 时，桌面端可在同一工作区内复用已校验的大型浮点 FCS 快照。符合条件的数据区至少为 32 MiB。优先使用文件系统的写时复制，跨卷或不支持克隆时可能需要顺序写入临时数据。正常退出时清理工作区快照。
+
+导入时保留事件原有的排列顺序。多标记分群会按需准备连续的通道数据，首次单独重算已有分群的中位数也可能需要这一步。小项目、普通圈门和单独运行 UMAP 无需在导入时做这项准备。训练可抽样，门内全部归群事件仍参与各群中位数计算。
 
 新建或移动共享门后，工作台先更新当前管的图、事件数和占比。当前管出图并确认门名后就能继续圈子门。其他管在后台并行计算，样本名旁的小钟表示统计尚未更新。点选带小钟的样本会优先计算该管。
 

@@ -277,7 +277,10 @@ def import_workspace(session,path,folder=None, *, progress=None):
             warnings.append(f"{filename} · skipped sample ({exc})")
     if progress:
         progress("read", 0, len(sources))
-    verified = read_keys((item[-1] for item in candidates), previous, read_sample, progress=progress)
+    keys = [item[-1] for item in candidates]
+    store = session.column_store(keys)
+    reader = (lambda path: read_sample(path, workspace=store)) if store else read_sample
+    verified = read_keys(keys, previous, reader, progress=progress)
     for source, node, dataset, filename, key in candidates:
         try:
             sample = verified[key]

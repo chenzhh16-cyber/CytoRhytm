@@ -11,10 +11,13 @@ from contextlib import nullcontext
 from threading import Lock
 import os
 import mmap
+import sys
 import shutil
 import tempfile
 import struct
 import warnings
+import weakref
+from uuid import uuid4
 
 from flowio import FlowData
 from flowio.exceptions import FCSParsingError, FlowIOException, MultipleDataSetsError
@@ -95,22 +98,130 @@ MAP_BYTES = 32 << 20
 LAZY_BYTES = 8 << 20
 
 
-def backing_store(size):
+def backing_store(size, *, snapshot=None):
     if size < MAP_BYTES:
         return None
     try:
-        path = tempfile.gettempdir()
+        path = snapshot.directory if snapshot else tempfile.gettempdir()
         if shutil.disk_usage(path).free > size + (2 << 30):
+            if snapshot:
+                return snapshot.create()
             return tempfile.TemporaryFile(dir=path)
     except OSError:
-        pass
+        if snapshot:
+            return backing_store(size)
     return None
 
 
-def mapped_array(stream, shape, *, order="C", access=mmap.ACCESS_READ):
+def mapped_array(stream, shape, *, order="C", access=mmap.ACCESS_READ, dtype=np.float64, offset=0):
     stream.flush()
     view = mmap.mmap(stream.fileno(), 0, access=access)
-    return np.ndarray(shape, dtype=np.float64, buffer=view, order=order)
+    return np.ndarray(shape, dtype=dtype, buffer=view, order=order, offset=offset)
+
+
+def _identity(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _clone_file(stream, path):
+    """APFS copy-on-write from the open descriptor. Never map the user's file."""
+    if sys.platform != "darwin":
+        return False
+    import ctypes as ct
+    try:
+        clone = ct.CDLL(None).fclonefileat
+        clone.argtypes = (ct.c_int, ct.c_int, ct.c_char_p, ct.c_uint32)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # CLONE_NOOWNERCOPY keeps the private clone owned by this user.
+            return clone(stream.fileno(), fd, os.fsencode(path.name), 0x0002) == 0
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError):
+        return False
+
+
+class _WorkspaceColumns:
+    """Share a validated event-major snapshot with this workspace's workers."""
+    def __init__(self, directory, path, before, expected):
+        self.directory = directory
+        self.identity = "events-v1", str(path), _identity(before)
+        self.file_size = before.st_size
+        self.expected = expected
+        self.path = None
+        self.hit = False
+
+    def _index(self, fingerprint):
+        # Same source identity as Session.loaded_samples, plus the project's SHA.
+        key = sha256(repr((self.identity, fingerprint)).encode()).hexdigest()
+        return self.directory / (key + ".columns")
+
+    def load(self, shape, dtype, start):
+        if not self.expected:
+            return None
+        try:
+            with self._index(self.expected).open("rb") as index:
+                record = index.read(257)
+            if not re.fullmatch(rb"[0-9a-f]{32} [0-9a-f]{64}", record):
+                return None
+            token, signature = record.decode().split()
+            with (self.directory / (token + ".f32")).open("rb") as stream:
+                st = os.fstat(stream.fileno())
+                if (st.st_size not in (self.file_size, shape[0] * shape[1] * dtype.itemsize) or
+                        self._signature(st, self.expected) != signature):
+                    return None
+                offset = start if st.st_size == self.file_size else 0
+                source = mapped_array(stream, shape, dtype=dtype, offset=offset)
+                self.hit = True
+                return source
+        except (OSError, ValueError):
+            return None
+
+    def _signature(self, st, fingerprint):
+        return sha256(repr((self.identity, fingerprint, _identity(st))).encode()).hexdigest()
+
+    def clone(self, stream, shape, dtype, start):
+        path = self.directory / (uuid4().hex + ".f32")
+        if not _clone_file(stream, path):
+            return None
+        try:
+            path.chmod(0o400)
+            with path.open("rb") as copy:
+                if os.fstat(copy.fileno()).st_size != self.file_size:
+                    raise ValueError("incomplete snapshot")
+                source = mapped_array(copy, shape, dtype=dtype, offset=start)
+        except (OSError, ValueError):
+            path.unlink(missing_ok=True)
+            return None
+        self.path = path
+        self.cleanup = weakref.finalize(self, path.unlink, missing_ok=True)
+        return source
+
+    def create(self):
+        path = self.directory / (uuid4().hex + ".f32")
+        stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "w+b")
+        self.path = path
+        self.cleanup = weakref.finalize(self, path.unlink, missing_ok=True)
+        return stream
+
+    def publish(self, source, fingerprint):
+        if self.path is None:
+            return
+        # A reader with an open map remains valid after the owner closes.
+        # Never rewrite a published DATA file, even during concurrent imports.
+        weakref.finalize(source, self.path.unlink, missing_ok=True)
+        self.cleanup.detach()
+        temp = self.path.with_suffix(".pending")
+        try:
+            self.path.chmod(0o400)
+            signature = self._signature(self.path.stat(), fingerprint)
+            temp.write_text(self.path.stem + " " + signature, encoding="ascii")
+            temp.replace(self._index(fingerprint))
+        except OSError:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # FlowIO 1.4 closes its input. Share the open file description, then rewind
@@ -139,13 +250,14 @@ def _scaled(col, channel, step):
 
 
 class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
-    """Read-only float64 facade over a validated event-major float32 snapshot."""
+    """Read-only float64 facade over a validated float32 snapshot."""
     dtype = np.dtype(np.float64)
     itemsize = dtype.itemsize
     ndim = 2
 
     def __init__(self, source, scales, cached=None):
         self._source = source
+        self._marker_source = source
         self.base = source.base
         self._scales = scales
         self.shape = source.shape
@@ -153,10 +265,40 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
         self.nbytes = self.size * self.dtype.itemsize
         self.flags = source.flags
         self._columns = OrderedDict(cached or ())
+        # Session.ColumnCache already budgets decoded axes across all tubes.
+        # Don't also pin up to 128 MiB per sample on an 8 GiB machine.
+        column_bytes = max(1, len(source) * self.itemsize)
+        self._cache_limit = ((8 << 20) // column_bytes if ram() <= 8 << 30
+                             else max(2, (128 << 20) // column_bytes))
         self._lock = Lock()
 
     def __len__(self):
         return len(self._source)
+
+    def unscaled_column(self, i):
+        """Lossless storage view only when decoding would just widen float32."""
+        if i not in self._scales and self._source.dtype.kind == "f" and self._source.itemsize == 4:
+            return self._marker_source[:, i]
+        return None
+
+    def prepare_markers(self):
+        """Build a reusable column view only for a multi-marker analysis."""
+        source = self._source
+        if self._marker_source.flags.f_contiguous:
+            return
+        store = backing_store(source.nbytes)
+        if store is None:
+            return
+        try:
+            with store:
+                rows = max(1, (4 << 20) // (source.shape[1] * source.itemsize))
+                writer = _ChannelWriter(store, source.shape, source.dtype, rows)
+                for first in range(0, len(source), rows):
+                    writer.append(first, source[first:first + rows])
+                self._marker_source = mapped_array(store, source.shape, dtype=source.dtype, order="F")
+        except OSError:
+            # A full temp volume must not invalidate the original snapshot.
+            return
 
     def _column(self, i, rows):
         if not -self.shape[1] <= i < self.shape[1]:
@@ -170,7 +312,7 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
         if cached is not None:
             return cached if full else cached[rows]
         # Subset gates, UMAP and initial_scale need only the requested rows.
-        col = self._source[:, i][rows]
+        col = self._marker_source[:, i][rows]
         values = np.asarray(col, dtype=float, order="C")
         if i in self._scales:
             _scaled(values.reshape(-1), *self._scales[i])
@@ -178,11 +320,11 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
             return values[()]
         if isinstance(rows, slice):
             values.setflags(write=False)
-        if full:
+        if full and self._cache_limit:
             # Compute outside the lock so independent axis workers can overlap.
             with self._lock:
                 values = self._columns.setdefault(i, values)
-                if len(self._columns) > max(2, (128 << 20) // values.nbytes):
+                while len(self._columns) > self._cache_limit:
                     self._columns.popitem(last=False)
         return values
 
@@ -264,11 +406,34 @@ def _hash_bytes(stream, digest, count):
         count -= len(block)
 
 
-def _lazy_matrices(stream, f, layout, scales, digest, preload):
+class _ChannelWriter:
+    """Transpose bounded chunks and flush long consecutive runs per channel."""
+    def __init__(self, store, shape, dtype, rows):
+        self.store = store
+        self.events, channels = shape
+        self.tile = np.empty((channels, min(8 * rows, self.events)), dtype=dtype)
+
+    def append(self, first, block):
+        capacity = self.tile.shape[1]
+        offset = first % capacity
+        stop = offset + len(block)
+        self.tile[:, offset:stop] = block.T
+        if stop == capacity or first + len(block) == self.events:
+            for j, column in enumerate(self.tile[:, :stop]):
+                self.store.seek((j * self.events + first - offset) * self.tile.itemsize)
+                self.store.write(memoryview(column).cast("B"))
+
+
+def _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot):
     start, dtype = layout
     shape = f.event_count, f.channel_count
     width = 4 * f.channel_count
     size = width * f.event_count
+    if snapshot:
+        source = snapshot.load(shape, dtype, start)
+        if source is not None:
+            raw = ColumnMatrix(source, {})
+            return raw, ColumnMatrix(source, scales) if scales else raw
     rows = max(1, (4 << 20) // width)
     # Bound each linear operation by sqrt(DBL_MAX / FLT_MAX). Validate
     # nonlinear or potentially overflowing columns even if never requested.
@@ -279,16 +444,17 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload):
               if name in preload and i not in scales}
     stream.seek(0)
     _hash_bytes(stream, digest, start)
-    # Copy DATA once. A mapping of the user's file could change under a live
-    # gate, or SIGBUS after truncation. Spill large snapshots to a private file.
-    store = backing_store(size) if size > ram() // 16 else None
+    # Keep the original layout on import. Validate and hash the original
+    # sequentially, without faulting the entire private clone into memory.
+    clone = snapshot.clone(stream, shape, dtype, start) if snapshot and size >= MAP_BYTES else None
+    store = (backing_store(size, snapshot=snapshot)
+             if clone is None and (snapshot or size > ram() // 16) else None)
     with store or nullcontext(), ThreadPoolExecutor(1, thread_name_prefix="sha256") as pool:
-        if store is None:
-            buffer = memoryview(mmap.mmap(-1, size))
+        buffer = memoryview(mmap.mmap(-1, size)) if store is None and clone is None else None
         pending = deque()
         for first in range(0, f.event_count, rows):
             n = min(rows, f.event_count - first)
-            if store is None:
+            if buffer is not None:
                 block = buffer[first * width:(first + n) * width]
                 if stream.readinto(block) != len(block):
                     raise EOFError()
@@ -296,7 +462,6 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload):
                 block = stream.read(n * width)
                 if len(block) != n * width:
                     raise EOFError()
-                store.write(block)
             # One worker preserves byte order. Keep a bounded read-ahead
             # window so short read stalls don't starve the hash.
             pending.append(pool.submit(digest.update, block))
@@ -305,6 +470,8 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload):
             events = np.frombuffer(block, dtype).reshape(n, f.channel_count)
             if not np.isfinite(events).all():
                 raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+            if store is not None:
+                store.write(block)
             for i, rule in check.items():
                 _scaled(events[:, i].astype(float), *rule)
             for i, col in cached.items():
@@ -312,12 +479,12 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload):
         for task in pending:
             task.result()
         _hash_bytes(stream, digest, f.file_size - start - size)
-        if store is not None:
-            store.flush()
-            view = mmap.mmap(store.fileno(), 0, access=mmap.ACCESS_READ)
-            source = np.ndarray(shape, dtype=dtype, buffer=view)
+        if clone is not None:
+            source = clone
+        elif store is not None:
+            source = mapped_array(store, shape, dtype=dtype)
         else:
-            # frombuffer retains the read-only export of the anonymous map.
+            # frombuffer retains the read-only export of the private map.
             source = np.frombuffer(buffer.toreadonly(), dtype).reshape(shape)
     for col in cached.values():
         col.setflags(write=False)
@@ -352,7 +519,7 @@ def _blocks(stream, f, digest, layout):
         digest.update(block)
 
 
-def event_matrices(stream, f, channels, step, digest, preload=()):
+def event_matrices(stream, f, channels, step, digest, preload=(), snapshot=None):
     shape = (f.event_count, f.channel_count)
     changed = [i for i, c in enumerate(channels) if c.gain not in (0, 1) or
                c.amplification[0] > 0 or (i == f.time_index and step not in (None, 1))]
@@ -362,7 +529,7 @@ def event_matrices(stream, f, channels, step, digest, preload=()):
     layout = _float_layout(f)
     if layout is not None and size // 2 >= LAZY_BYTES:
         scales = {i: (channels[i], step if i == f.time_index else None) for i in changed}
-        return _lazy_matrices(stream, f, layout, scales, digest, preload)
+        return _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot)
     # A column-major snapshot keeps private copy-on-write pages confined to
     # scaled columns. Never map the source, or write a second acquired file.
     with backing_store(size) or nullcontext() as store:
@@ -409,7 +576,7 @@ def freeze_correction(data):
     return data
 
 
-def _read(path: Path, preload):
+def _read(path: Path, preload, workspace, expected):
     with path.open("rb", buffering=0) as stream:
         header = stream.read(58)
         if len(header) < 58 or header[:6] not in (b"FCS3.0", b"FCS3.1"):
@@ -428,20 +595,24 @@ def _read(path: Path, preload):
         if step is not None and (not np.isfinite(step) or step <= 0):
             raise AnalysisError("$TIMESTEP 必须为正数")
         digest = sha256()
-        raw, acquired = event_matrices(stream, f, channels, step, digest, preload)
+        snapshot = (_WorkspaceColumns(workspace, path, before, expected)
+                    if workspace is not None and ram() <= 8 << 30 else None)
+        raw, acquired = event_matrices(stream, f, channels, step, digest, preload, snapshot)
         after = path.stat()
-        if (not os.path.samestat(before, after) or before.st_size != after.st_size or
-                before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+        if _identity(before) != _identity(after):
             raise AnalysisError("导入期间原始 FCS 已改变，请重新导入")
+        fingerprint = expected if snapshot and snapshot.hit else digest.hexdigest()
+        if snapshot and snapshot.path is not None:
+            snapshot.publish(raw._source, fingerprint)
     spill = {k: f.text[k] for k in ("spillover", "spill") if k in f.text}
-    return Sample(path.name, digest.hexdigest(), f.version, channels, step, spill, raw, acquired)
+    return Sample(path.name, fingerprint, f.version, channels, step, spill, raw, acquired)
 
 
-def read_sample(path, *, preload=()):
-    """Validate and fingerprint the whole file. Optionally warm the first display axes."""
+def read_sample(path, *, preload=(), workspace=None, expected=None):
+    """Validate the full file or reuse its verified snapshot within the same workspace."""
     path = Path(path)
     try:
-        return _read(path, preload)
+        return _read(path, preload, workspace, expected)
     except MultipleDataSetsError as exc:
         raise AnalysisError(f"{path.name} 含多个数据集，暂不支持") from exc
     except FCSParsingError as exc:

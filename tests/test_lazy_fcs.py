@@ -1,5 +1,6 @@
 """Bitwise checks on the lazy path, including unrequested channels."""
 from hashlib import sha256
+import gc
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,7 +9,7 @@ from unittest.mock import patch
 from flowio import FlowData
 import numpy as np
 
-from engine import fcs
+from engine import clustering, fcs, reduction
 from engine.analysis import prepare
 from engine.desktop import Session
 from examples.make_samples import create
@@ -98,6 +99,148 @@ class LazyFCSTests(unittest.TestCase):
         with patch.object(fcs, "LAZY_BYTES", 1 << 30):
             self.assertEqual(Session(self.root).execute("render", doc), lazy)
         self.assertEqual((self.root / "points.f32").read_bytes(), points)
+
+    @patch.object(fcs, "ram", return_value=8 << 30)
+    @patch.object(fcs, "MAP_BYTES", 1)
+    @patch("engine.desktop.SHARED_PANEL_BYTES", 1)
+    @patch("engine.desktop.ram", lambda: 8 << 30)
+    def test_shared_columns_require_verified_source_and_intact_snapshot(self, _ram):
+        store = self.root / "shared"
+        store.mkdir()
+        doc = dict(schema=3, paths=[str(self.path)], fingerprints=[], selected=0, mode="already",
+                   gates=[], focus="All", scales={}, x="FSC-A", y="SSC-A")
+        owner = Session(self.root, gate_store=store)
+        frame = owner.execute("render", doc)
+        doc["fingerprints"] = [frame["samples"][0]["sha"]]
+        original = np.asarray(owner.prepared[0].corrected)
+        path = next(store.glob("*.f32"))
+        self.assertIn(path.stat().st_size, (original.size * 4, self.path.stat().st_size))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+
+        def reopen():
+            return Session(self.root, gate_store=store).analysis_view(doc, [0], "All")
+
+        with patch.object(fcs, "_hash_bytes", side_effect=AssertionError("second DATA scan")):
+            view = reopen()
+        self.assertEqual(np.asarray(view.prepared[0].corrected).tobytes(), original.tobytes())
+        self.assertFalse(view.prepared[0].corrected.flags.writeable)
+        # A changed cache identity, even at identical length, forces revalidation.
+        path.chmod(0o600)
+        with patch.object(fcs, "_hash_bytes", wraps=fcs._hash_bytes) as scan:
+            fresh = reopen()
+            self.assertTrue(scan.called)
+        self.assertEqual(np.asarray(fresh.prepared[0].corrected).tobytes(), original.tobytes())
+        del owner
+        gc.collect()
+        self.assertFalse(path.exists())
+        self.assertEqual(np.asarray(view.prepared[0].corrected).tobytes(), original.tobytes())
+        data = self.path.read_bytes()
+        self.path.write_bytes(data[:-4] + np.float32(999).tobytes())
+        with self.assertRaisesRegex(fcs.AnalysisError, "指纹"):
+            reopen()
+
+    @patch.object(fcs, "ram", return_value=8 << 30)
+    @patch.object(fcs, "MAP_BYTES", 1)
+    def test_transpose_partial_tiles_and_disk_fallback(self, _ram):
+        # Two whole tiles followed by both a short tile and a short read.
+        values = np.arange(53 * 5, dtype=float).reshape(53, 5)
+        values += 2.**-35
+        for dtype in (np.dtype(">f4"), np.dtype("<f8")):
+            expected = values.astype(dtype)
+            with fcs.backing_store(expected.nbytes) as store:
+                writer = fcs._ChannelWriter(store, expected.shape, dtype, 3)
+                for i in range(0, len(expected), 3):
+                    writer.append(i, expected[i:i+3])
+                actual = fcs.mapped_array(store, expected.shape, order="F", dtype=dtype)
+            self.assertTrue(actual.flags.f_contiguous)
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+        with patch.object(fcs.shutil, "disk_usage", side_effect=OSError), \
+                patch.object(fcs, "_clone_file", return_value=False):
+            sample = fcs.read_sample(self.path, workspace=self.root)
+        self.assertEqual(np.asarray(sample.acquired).tobytes(), FlowData(self.path).as_array(True).tobytes())
+        self.assertFalse(list(self.root.glob("*.f32")))
+
+    @patch.object(fcs, "ram", return_value=8 << 30)
+    @patch.object(fcs, "MAP_BYTES", 1)
+    def test_import_defers_marker_copy_for_clone_and_sequential_fallback(self, _ram):
+        def copy_file(stream, target):
+            target.write_bytes(self.path.read_bytes())
+            return True
+
+        for clone in (copy_file, lambda *_: False):
+            with self.subTest(clone=clone), TemporaryDirectory() as tmp, \
+                    patch.object(fcs, "_clone_file", side_effect=clone):
+                workspace = Path(tmp)
+                data = self.write(self.header, self.values.astype("<f4").tobytes())
+                expected = FlowData(self.path).as_array(True)
+                with patch.object(fcs, "_ChannelWriter", side_effect=AssertionError("transposed on import")):
+                    owner = fcs.read_sample(self.path, workspace=workspace)
+                    self.assertEqual(owner.fingerprint, sha256(data).hexdigest())
+                    with patch.object(fcs, "_hash_bytes", side_effect=AssertionError("second scan")):
+                        reader = fcs.read_sample(self.path, workspace=workspace, expected=owner.fingerprint)
+                    self.assertTrue(reader.raw._source.flags.c_contiguous)
+                    self.assertEqual(reader.acquired[:, 2].tobytes(), expected[:, 2].tobytes())
+                self.path.write_bytes(b"truncated after import")
+                matrix = reader.acquired
+                with patch.object(fcs, "backing_store", wraps=fcs.backing_store) as create_store:
+                    matrix.prepare_markers()
+                    matrix.prepare_markers()
+                    self.assertEqual(create_store.call_count, 1)
+                self.assertTrue(matrix._marker_source.flags.f_contiguous)
+                self.assertFalse(matrix._marker_source.flags.writeable)
+                for i in range(5):
+                    self.assertEqual(matrix[:, i].tobytes(), expected[:, i].tobytes())
+
+    @patch.object(fcs, "MAP_BYTES", 1)
+    def test_regular_reads_do_not_build_marker_storage(self):
+        session = Session(self.root, gate_store=self.root)
+        with patch("engine.desktop.ram", return_value=8 << 30):
+            self.assertIsNone(session.column_store([(None, 0, 0, 80 << 20)] * 3))
+            self.assertEqual(session.column_store([(None, 0, 0, 80 << 20)] * 4), self.root)
+        with patch("engine.desktop.ram", return_value=16 << 30):
+            self.assertIsNone(session.column_store([(None, 0, 0, 80 << 20)] * 30))
+        with patch.object(fcs, "_ChannelWriter", side_effect=AssertionError("transposed on import")), \
+                patch.object(fcs, "_clone_file", side_effect=AssertionError("unexpected clone")):
+            with patch.object(fcs, "ram", return_value=16 << 30):
+                fcs.read_sample(self.path, workspace=self.root)
+            with patch.object(fcs, "ram", return_value=8 << 30):
+                sample = fcs.read_sample(self.path)
+                prepare(sample, {"state": "uncompensated", "source": "embedded"}, {})
+                with patch.object(fcs, "MAP_BYTES", 32 << 20):
+                    fcs.read_sample(self.path, workspace=self.root)
+
+    @patch.object(fcs, "ram", return_value=8 << 30)
+    @patch.object(fcs, "MAP_BYTES", 1)
+    def test_compact_medians_match_double_with_permutations_and_scaled_tubes(self, _ram):
+        # The mean of adjacent floats is not representable in float32.
+        self.values[:2, 3] = [1, np.nextafter(np.float32(1), np.float32(2))]
+        header = self.header.replace(b"$P3G/1.0", b"$P3G/2.5").replace(b"1,2,3,4", b"4,3,2,1")
+        self.write(header, self.values.astype(">f4").tobytes())
+        paths = [str(self.path), str(self.path.with_name("b.fcs"))]
+        doc = dict(schema=3, paths=paths, fingerprints=[], selected=0, mode="already",
+                   gates=[], focus="All", scales={}, x="FSC-A", y="SSC-A")
+        session = Session(self.root)
+        session.execute("render", doc)
+        keys = np.array([[0,0],[0,1],[0,3],[0,5],[1,0],[1,2],[1,3]], dtype="<u4")
+        labels = np.array([0,0,1,1,1,1,1], dtype=np.uint8)
+        names = ["PE-A", "Time", "FITC-A", "FSC-A"]
+        args = session, keys, labels, names, 3
+        with patch.object(clustering, "BLOCK", 3):
+            for scale in (None, "linear", "asinh", "logicle", "wide"):
+                with patch.object(clustering, "_unscaled_columns", return_value=None):
+                    expected = clustering._phenotypes(*args, scale)
+                with patch.object(clustering, "_scratch_column", wraps=clustering._scratch_column) as scratch:
+                    result = clustering._phenotypes(*args, scale)
+                    self.assertEqual({call.args[1] for call in scratch.call_args_list}, {np.float32, np.float64})
+                self.assertEqual(result, expected)
+                self.assertEqual(result[0][0][0], 1 + 2.**-24)
+                self.assertEqual(result[0][2], [])
+        # A software correction precludes using the original FCS values.
+        session.execute("render", dict(doc, mode="embedded"))
+        values = reduction.gather(session, keys, names, transform="linear", dtype=float)
+        with patch.object(fcs.ColumnMatrix, "unscaled_column", side_effect=AssertionError("used raw")):
+            medians = clustering.marker_medians(*args)
+        self.assertEqual(medians, [np.median(values[labels == j], axis=0).tolist() for j in (0,1)] + [[]])
 
     def test_unused_nonfinite_and_overflow_rejected_on_read(self):
         for value, exponent in [(np.nan, b"0,0"), (np.inf, b"0,0"), (1e30, b"4,1")]:

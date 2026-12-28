@@ -23,6 +23,8 @@ from .gates import gate_column, populations, statistics
 from .run import run, _unique_keys
 
 PROTOCOL = 2
+# Keep the ordinary importer for small projects, including WSP and appends.
+SHARED_PANEL_BYTES = 256 << 20
 COMPENSATION = {
     "unmixed": {"state": "compensated"},
     "already": {"state": "compensated"},
@@ -390,6 +392,12 @@ class Session:
     def loaded_samples(self):
         return dict(zip(self.key, self.panel.samples)) if self.key else {}
 
+    def column_store(self, keys):
+        if (self.gate_store is not None and ram() <= 8 << 30
+                and sum(key[3] for key in keys) >= SHARED_PANEL_BYTES):
+            return self.gate_store
+        return None
+
     def _loaded_slots(self, subset):
         """Resolve original tubes without shrinking or renumbering a warm panel."""
         if not self.masks or len(self.masks) != len(self.panel.samples):
@@ -490,11 +498,14 @@ class Session:
             # Keep already verified files in memory when appending a batch. Never
             # reuse prepared columns across a reorder or a changed file.
             previous = self.loaded_samples() if loaded is None else loaded
+            fingerprints = dict(zip(paths, project["fingerprints"]))
+            store = self.column_store(key)
+
             def read(path):
-                if path == paths[selected]:
-                    axes = (project["x"] or "FSC-A", project["y"] or "SSC-A")
-                    return read_sample(path, preload=axes)
-                return read_sample(path)
+                axes = (project["x"] or "FSC-A", project["y"] or "SSC-A") if path == paths[selected] else ()
+                if store is None:
+                    return read_sample(path, preload=axes) if axes else read_sample(path)
+                return read_sample(path, preload=axes, workspace=store, expected=fingerprints.get(path))
 
             verified = read_keys(key, previous, read, progress=progress)
             for k in key:

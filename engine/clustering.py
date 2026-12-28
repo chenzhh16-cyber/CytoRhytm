@@ -14,10 +14,10 @@ from scipy.cluster.vq import ClusterError, kmeans2, vq
 from scipy.spatial.distance import cdist
 
 from .analysis import _transform
-from .fcs import AnalysisError, backing_store, mapped_array
+from .fcs import AnalysisError, ColumnMatrix, backing_store, mapped_array
 from . import som
 from .som import accumulate
-from .cache import ram, worker_budget
+from .cache import ColumnCache, ram, worker_budget
 from .reduction import SEED, gather, integer, read_column, row_blocks, select_rows
 
 
@@ -255,14 +255,39 @@ def _tree(codes):
     return edges
 
 
-def _scratch_column(n):
+def _scratch_column(n, dtype):
     # Above 128 MiB allow the OS to reclaim dirty pages without anonymous swap.
-    store = backing_store(n*8) if n*8 > 128 << 20 else None
+    size = n * np.dtype(dtype).itemsize
+    store = backing_store(size) if size > 128 << 20 else None
     if store is None:
-        return np.empty(n, dtype=np.float64)
+        return np.empty(n, dtype=dtype)
     with store:
-        store.truncate(n*8)
-        return mapped_array(store, (n,), access=mmap.ACCESS_WRITE)
+        store.truncate(size)
+        return mapped_array(store, (n,), access=mmap.ACCESS_WRITE, dtype=dtype)
+
+
+def _unscaled_columns(session, slots, name):
+    # Never use the original FCS in place of a software-corrected matrix.
+    # Every contributing tube must agree that widening involves no arithmetic.
+    if not isinstance(session.columns, ColumnCache):
+        return None
+    columns = {}
+    for slot in slots:
+        prepared = session.prepared[slot]
+        if not isinstance(prepared.corrected, ColumnMatrix):
+            return None
+        column = prepared.corrected.unscaled_column(prepared.sample.detectors.index(name))
+        if column is None:
+            return None
+        columns[slot] = column
+    return columns
+
+
+def _prepare_marker_views(session, n, markers):
+    # Ordinary imports, one-axis statistics and small selections keep the
+    # input layout. Multiple full marker scans benefit from consecutive reads.
+    return (ram() <= 8 << 30 and n >= 100_000 and len(markers) >= 6
+            and isinstance(session.columns, ColumnCache))
 
 
 def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None):
@@ -287,7 +312,12 @@ def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None
     # Reuse the same scatter indices across markers. Each worker owns one
     # column, even when one cluster contains nearly every event.
     destination = np.empty(len(keys), dtype=index_type)
-    offsets = np.r_[0, np.bincount(labels, minlength=k).cumsum()]
+    # bincount widens uint8 assignments to platform integers. Bound that
+    # temporary to a block rather than allocating 8 bytes per parent event.
+    counts = np.zeros(k, dtype=np.int64)
+    for start in range(0, len(labels), BLOCK):
+        counts += np.bincount(labels[start:start+BLOCK], minlength=k)
+    offsets = np.r_[0, counts.cumsum()]
     members = [slice(lo, hi) for lo, hi in zip(offsets, offsets[1:])]
     blocks = []
     for start in range(0, len(keys), BLOCK):
@@ -307,15 +337,30 @@ def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None
     ranks = np.array([.01, .99]) * (len(keys)-1)
     bounds = np.column_stack((np.floor(ranks), np.ceil(ranks))).astype(np.intp)
     scratch = local()
+    slots = {block.slot for block, _ in blocks}
+    # Saved assignments can reach this point without running cluster().
+    if _prepare_marker_views(session, len(keys), markers):
+        for slot in slots:
+            matrix = session.prepared[slot].corrected
+            if isinstance(matrix, ColumnMatrix):
+                matrix.prepare_markers()
+    sources = {name: _unscaled_columns(session, slots, name) for name in markers}
 
     def compute(name):
-        if not hasattr(scratch, "column"):
-            scratch.column = _scratch_column(len(keys))
+        columns = sources[name]
+        dtype = np.float32 if columns is not None else np.float64
+        if not hasattr(scratch, "column") or scratch.column.dtype != dtype:
+            scratch.column = None
+            scratch.column = _scratch_column(len(keys), dtype)
         raw = scratch.column
         for block, dest in blocks:
-            values = read_column(session, block, name, "linear")
-            if not np.isfinite(values).all():
-                raise AnalysisError("Nonfinite marker data")
+            if columns is not None:
+                # The immutable DATA snapshot was checked for finiteness on read.
+                values = columns[block.slot][block.rows]
+            else:
+                values = read_column(session, block, name, "linear")
+                if not np.isfinite(values).all():
+                    raise AnalysisError("Nonfinite marker data")
             raw[dest] = values
         pairs = []
         for j in active:
@@ -323,7 +368,10 @@ def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None
             mid = [(len(values)-1)//2, len(values)//2]
             values.partition(mid)
             pairs.append(values[mid])
-        linear = np.asarray(pairs).mean(axis=1)
+        # Only the order selection can operate on original float32 values.
+        # Widen both middle values BEFORE averaging or applying transforms.
+        pairs = np.asarray(pairs, dtype=np.float64)
+        linear = pairs.mean(axis=1)
         if transform is None:
             return linear, None
         raw.partition(bounds.ravel())
@@ -341,9 +389,16 @@ def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None
         display = anchors[2:].mean(axis=1).astype(float)
         return linear, np.clip((display-low)/width, 0, 1)
 
-    # Bound parallel float64 buffers to 256 MiB. Larger single columns use
-    # the mapped fallback. Only the caller appends results and reports progress.
-    workers = min(worker_budget(len(keys), len(markers)), max(1, (256 << 20) // (8*len(keys))))
+    # Two sequential column scans can overlap on a large, transposed panel.
+    # Keep both scratch buffers within 1/32 of RAM, at most 256 MiB total.
+    workers = worker_budget(len(keys), len(markers))
+    contiguous = all(cols and all(col.flags.c_contiguous for col in cols.values())
+                     for cols in sources.values())
+    if contiguous:
+        workers = max(workers, worker_budget(1, min(2, len(markers))))
+    budget = min(256 << 20, ram() // 32)
+    width = 4 if contiguous else 8
+    workers = min(workers, max(1, budget // (width * len(keys))))
     parallel = workers > 1 and len(keys) >= 50_000
     with (ThreadPoolExecutor(workers, thread_name_prefix="median") if parallel else nullcontext()) as pool:
         results = pool.map(compute, markers) if pool else map(compute, markers)
@@ -501,8 +556,18 @@ def cluster(session, opts, *, progress=None):
         assignments = output("clusters.u32")
         if som:
             nodes_file, distance_file = output("nodes.u16"), output("distance.f32")
+        # Prepare just the current tube while assignment is already reading
+        # those pages. Only one bounded write buffer can be live at a time.
+        writer = (stack.enter_context(ThreadPoolExecutor(1, thread_name_prefix="columns"))
+                  if _prepare_marker_views(session, n, profile) else None)
         boundaries = keys[:, 0].searchsorted([*opts["indices"], opts["indices"][-1]+1])
         for i, start, end in zip(opts["indices"], boundaries, boundaries[1:]):
+            pending = None
+            if writer and end > start:
+                slot = session.slots[i] if getattr(session, "slots", None) is not None else i
+                matrix = session.prepared[slot].corrected
+                if isinstance(matrix, ColumnMatrix):
+                    pending = writer.submit(matrix.prepare_markers)
             sizes = np.zeros(k, dtype=np.int64)
             for lo in range(start, end, BLOCK):
                 hi = min(lo+BLOCK, end)
@@ -544,6 +609,8 @@ def cluster(session, opts, *, progress=None):
                 np.column_stack((block, labels[lo:hi])).astype("<u4", copy=False).tofile(assignments)
                 if progress:
                     progress("assign", int(hi), n)
+            if pending is not None:
+                pending.result()
             counts += sizes
             rows.append(dict(index=i, count=int(end-start), sizes=sizes.tolist()))
     del pool, x
