@@ -1,16 +1,22 @@
 ![CytoRhytm · Flow cytometry on Apple silicon. Joint UMAP of two synthetic samples.](docs/screenshots/cytorhytm.svg)
 
-[简体中文](#简体中文) · [Try the demo](#build-for-macos) · [Benchmarks](#benchmarks) · [Validation](#validation) · [Contribute](#join-the-project) · [LabRhytm](#plan-a-flow-experiment-with-labrhytm) · [Command line](#command-line) · [License](#license)
+[简体中文](#简体中文) · [Features](#what-it-does) · [Try the demo](#build-for-macos) · [Benchmarks](#benchmarks) · [Validation](#validation) · [Architecture](docs/architecture.md) · [Roadmap](ROADMAP.md) · [Command line](#command-line) · [Contribute](#join-the-project) · [License](#license)
 
-**CytoRhytm is a native macOS app for flow cytometry.** Open FCS files, gate populations and run a joint UMAP on the Apple silicon GPU. The data and the computation stay on your Mac.
+**CytoRhytm is a native macOS app for flow cytometry.** Open FCS files, gate populations, run FlowSOM or K-means clustering, and compute joint UMAPs on the Apple silicon GPU. All data and computation stay offline on your Mac.
 
 **Free and open source, forever.** Every feature in the official app is free for everyone. We’ll publish the source for every release under [GNU GPLv3](#license). No subscriptions or paid editions.
 
-[Download CytoRhytm for Mac on GitHub Releases](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest)
+[Download CytoRhytm for Mac on GitHub Releases](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest) *(Apple silicon, macOS 14+ starting with v0.3.4; v0.3.3 requires macOS 27)*
 
-Starting with 0.3.4, one Apple silicon ZIP targets macOS 14 and later, including GPU-accelerated UMAP. The 0.3.3 archive requires macOS 27. Unzip the archive and move CytoRhytm to Applications. **CytoRhytm → Download on GitHub…** opens the latest release in your browser.
+Unzip the archive and move CytoRhytm to Applications. **CytoRhytm → Download on GitHub…** opens the latest release in your browser.
 
-In 0.3.3 you can name a gate as soon as you finish drawing it. Once the current tube is ready, draw the next gate while the other tubes update in the background. Select a tube with a clock icon to calculate it next.
+## What it does
+
+- **Native macOS workbench (Swift + Metal)** — Hardware-accelerated scatter and density plots built for Apple silicon without Rosetta. Name gates immediately after drawing while other tubes recalculate in the background (click a tube with a clock icon to prioritize it).
+- **Multi-tube gating & compensation** — Open FCS 3.0/3.1 files, align detectors across tubes with different channel orders, draw shared or per-tube gates, and adjust compensation matrices.
+- **GPU-accelerated joint UMAP & clustering (MLX)** — Fit a joint UMAP across multiple tubes on the Apple silicon GPU, run **FlowSOM** or **K-means**, and brush any cluster or region to inspect the exact same events in original scatter/fluorescence channels.
+- **Statistics, layouts & cell cycle** — Live frequency, mean, and median tables exported to multi-sheet **Excel (`.xlsx`)** or **CSV**, publication-ready **PNG** layouts, and exploratory DNA cell-cycle fitting.
+- **FlowJo `.wsp` import & Python CLI** — Read-only FlowJo workspace import (reporting unmatched files, unsupported gates, and count differences) plus a standalone [Python CLI](#command-line) sharing the same gating engine for scripted verification.
 
 ## Why we built CytoRhytm
 
@@ -156,11 +162,21 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 ## 简体中文
 
-[本地构建](#build-for-macos) · [计算对比](#计算对比) · [一起参与](#一起参与) · [LabRhytm](#用-labrhytm-设计流式实验) · [工作台指南](docs/macos.md) · [技术架构](docs/architecture.md) · [开发计划](ROADMAP.md)
+[主要功能](#主要功能) · [本地构建](#build-for-macos) · [计算对比](#计算对比) · [一起参与](#一起参与) · [LabRhytm](#用-labrhytm-设计流式实验) · [工作台指南](docs/macos.md) · [技术架构](docs/architecture.md) · [开发计划](ROADMAP.md)
 
-**CytoRhytm 是一款为 Apple 芯片 Mac 开发的原生流式细胞术分析软件。** 从读取 FCS、圈门、分群到用 GPU 做多管联合 UMAP，数据和计算都留在本机。
+**CytoRhytm 是一款为 Apple 芯片 Mac 开发的原生流式细胞术分析软件。** 从读取 FCS、圈门、FlowSOM/K-means 分群到用 GPU 做多管联合 UMAP，数据和计算都离线留在本机。
 
 **永久免费，永久开源。** 官方版的所有功能对每个人免费开放，无需订阅，不设付费版。每次发布，我们都会按 [GNU GPLv3](#license) 公开对应版本的源码。
+
+[在 GitHub Releases 下载 Mac 版](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest) *（Apple 芯片，v0.3.4 起支持 macOS 14 及以上；v0.3.3 需 macOS 27）*
+
+### 主要功能
+
+- **Apple 芯片原生工作台（Swift + Metal）** — 使用 Metal 绘制散点图与密度图，无需 Rosetta。画完门即可命名，当前管出图后可继续圈子门，其余样本在后台计算（点选带小钟的样本可优先计算）。
+- **多管圈门与补偿** — 读取 FCS 3.0/3.1 文件，按检测器名称自动对齐通道顺序，支持共用或单管独立门树，以及补偿矩阵微调。
+- **GPU 加速联合 UMAP 与分群（MLX）** — 在本机 Apple 芯片 GPU 上对多管样本联合拟合 UMAP，支持 **FlowSOM** 与 **K-means** 分群，框选群体可联动回查原始通道表型。
+- **统计、排图与细胞周期** — 改门后同步更新统计表与排图，支持导出多表 **Excel（`.xlsx`）**、**CSV** 与 **PNG**，内置探索性 DNA 细胞周期拟合。
+- **FlowJo `.wsp` 导入与 Python 命令行** — 支持只读导入 FlowJo 工作区（自动列出未匹配样本、不支持的门及计数差异），并提供共用同一圈门引擎的 [Python CLI](#command-line) 方便批量复核。
 
 ### 为什么做 CytoRhytm
 
@@ -190,11 +206,7 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 ### v0.3.4 原生工作台
 
-[在 GitHub Releases 下载 Mac 版](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest)
-
-从 0.3.4 起，配备 Apple 芯片的 Mac 使用同一个安装包，最低系统为 macOS 14，保留 GPU 加速。0.3.3 的安装包仍要求 macOS 27。解压后把 CytoRhytm 移到「应用程序」。选择「CytoRhytm → 前往 GitHub 下载…」可在浏览器中打开最新发布页。
-
-在 0.3.3 中，画完门即可命名。当前管出图后就能接着圈子门，其他管在后台计算。点选带小钟的样本可优先计算该管。
+解压下载的 ZIP 后把 CytoRhytm 移到「应用程序」。选择「CytoRhytm → 前往 GitHub 下载…」可在浏览器中打开最新发布页。
 
 按[构建步骤](#build-for-macos)在仓库根目录运行命令，即可打开两管合成样本。需要 Apple 芯片 Mac、arm64 Python 3.11 和 Xcode 命令行工具。构建时固定使用 macOS 14 版 MLX 和 Metal 着色器，目前仅在 macOS 27 上实测。首次启动按本机偏好选择简体中文或英文，在空白页或右上角 **⋯** 切换后，本机会记住选择。
 
