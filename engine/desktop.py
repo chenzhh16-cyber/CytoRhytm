@@ -137,6 +137,45 @@ def initial_scale(sample, index):
     return "logicle"
 
 
+def panel_limits(sample, name, scale):
+    """Stable channel-unit viewport anchored to the reference tube, even on append."""
+    channel = sample.channels[sample.detectors.index(name)]
+    if channel.role == "time" and scale == "log10":
+        duration = channel.value_range * (sample.timestep or 1.)
+        return [1., max(10., duration)]
+    if channel.role == "time" or scale.startswith("wsp:"):
+        return None  # acquisition duration and imported scales have their own domains
+    top = channel.value_range
+    if channel.amplification[0] > 0:
+        decades, base = channel.amplification
+        top = base * 10. ** decades if decades < 100 else LOGICLE["t"]
+    if channel.gain > 0:
+        top /= channel.gain
+    if not 1 < top <= 2**32:
+        top = LOGICLE["t"]
+    if scale == "log10":
+        return [1., max(10., top)]
+    if scale in ("logicle", "wide"):
+        # Anchor the negative region in transform space. A rare negative tail
+        # must not move zero, and Wide already reserves more space below zero.
+        lower = transform_axis(np.array([0. if scale == "wide" else -.05]), scale, inverse=True)[0]
+        return [float(lower), max(top, 1e4)]
+    if scale == "asinh":
+        return [-min(1000., top * .1), top]
+    return [0. if channel.role in ("fsc", "ssc") else -top * .02, top]
+
+
+_SUPER = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def decade_label(value):
+    if value:
+        exponent = round(np.log10(abs(value)))
+        if np.isclose(abs(value), 10. ** exponent, rtol=1e-12, atol=0):
+            return ("−" if value < 0 else "") + "10" + str(exponent).translate(_SUPER)
+    return f"{value:g}" if value else "0"
+
+
 def axis_info(values, scale, limits=None, *, fit=False):
     """Tick labels and manual ranges are in channel units, gate geometry in transformed units."""
     if limits is None:
@@ -157,6 +196,7 @@ def axis_info(values, scale, limits=None, *, fit=False):
         low, high = transform_axis(raw_limits, scale)
     if not np.isfinite([low, high, high-low]).all() or high <= low:
         raise AnalysisError("坐标范围无效")
+    minor = []
     if scale == "linear":
         step = (high - low) / 6
         unit = 10.0 ** np.floor(np.log10(step))
@@ -170,6 +210,13 @@ def axis_info(values, scale, limits=None, *, fit=False):
         else:
             raw = np.concatenate((-positive[::-1], [0], positive))
         pos = transform_axis(raw, scale)
+        multiples = (positive[:, None] * np.arange(2, 10)).ravel()
+        if scale != "log10":
+            multiples = np.concatenate((-multiples[::-1], multiples))
+        # Thin the crowded linear region near zero, particularly in Logicle.
+        for u in (transform_axis(multiples, scale) - low) / (high - low):
+            if 0 < u < 1 and (not minor or u - minor[-1] >= .006):
+                minor.append(float(u))
         if np.count_nonzero((pos >= low) & (pos <= high)) < 2:
             pos = np.linspace(low,high,6)
             raw = transform_axis(pos, scale, inverse=True)
@@ -179,8 +226,10 @@ def axis_info(values, scale, limits=None, *, fit=False):
         if 0 <= u <= 1 and all(abs(t["position"]-u) > .085 for t in ticks):
             n = float(raw[i])
             label = f"{n/1e6:g}M" if abs(n) >= 1e6 else f"{n/1e3:g}k" if abs(n) >= 1e3 else f"{n:g}"
-            ticks.append(dict(position=float(u), label=label if n else "0"))
-    return dict(low=float(low), high=float(high), minimum=float(raw_limits[0]), maximum=float(raw_limits[1]), ticks=ticks)
+            ticks.append(dict(position=float(u), label=label if scale == "linear" else decade_label(n)))
+    minor = [u for u in minor if all(abs(u-t["position"]) > .006 for t in ticks)]
+    return dict(low=float(low), high=float(high), minimum=float(raw_limits[0]), maximum=float(raw_limits[1]),
+                ticks=ticks, minorTicks=minor)
 
 
 def plot_axis(col, valid, scale, *, root=None, limits=None, gate_fit=False):
@@ -211,6 +260,32 @@ def plot_axis(col, valid, scale, *, root=None, limits=None, gate_fit=False):
 def source_key(path):
     st = path.stat()
     return path, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, st.st_dev
+
+
+def read_keys(keys, previous, reader, *, progress=None):
+    """Ordered, bounded prefetch. Only publish after the caller validates the panel."""
+    missing = list(dict.fromkeys(k for k in keys if k not in previous))
+    samples = previous.copy()
+    if not missing:
+        return samples
+    def read(key):
+        try:
+            return reader(key[0])
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            return AnalysisError(str(exc))
+    def collect(results):
+        for i, (key, result) in enumerate(zip(missing, results), 1):
+            samples[key] = result
+            if progress:
+                progress("read", i, len(missing))
+
+    # Limit concurrent snapshots, especially for integer or high-channel tubes.
+    if len(missing) > 1 and max(k[3] for k in missing) < ram() // 16:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="fcs") as pool:
+            collect(pool.map(read, missing))
+    else:
+        collect(map(read, missing))
+    return samples
 
 
 @dataclass
@@ -247,20 +322,27 @@ class Session:
         @lru_cache(maxsize=128)
         def initial_axis(index, name, scale, _exclusions):
             col, valid = lookup(index, name, scale)
-            return plot_axis(col, valid, scale, root=session.masks[index]["All"])
+            limits = panel_limits(session.panel.samples[0], name, scale)
+            return plot_axis(col, valid, scale, limits=limits,
+                             root=session.masks[index]["All"] if limits is None else None)
 
         self.columns = lookup
         self.initial_axis = initial_axis
 
     def compute(self, index, gates, exclusion=None, *, packed=False, previous=None):
-        def get(name, rule):
+        def scale_name(rule):
             if rule is None:
-                return self.columns(index, name, "linear")
+                return "linear"
             if rule.get("kind") == "wsp":
-                return self.columns(index,name,rule["key"])
-            scale = next(key for key, value in SCALES.items() if value == rule)
-            return self.columns(index, name, scale)
-        return populations(self.prepared[index], gates, column=get, exclusion=exclusion,
+                return rule["key"]
+            return next(key for key, value in SCALES.items() if value == rule)
+
+        def get(name, rule):
+            return self.columns(index, name, scale_name(rule))
+
+        def subset(name, rule, rows):
+            return self.columns.subset(index, name, scale_name(rule), rows)
+        return populations(self.prepared[index], gates, column=get, subset=subset, exclusion=exclusion,
                            packed=packed, previous=previous)
 
 
@@ -280,8 +362,14 @@ class Session:
             # Keep already verified files in memory when appending a batch. Never
             # reuse prepared columns across a reorder or a changed file.
             previous = self.loaded_samples() if loaded is None else loaded
-            panel = align(previous.get(k) or read_sample(k[0]) for k in key)
-            del previous
+            verified = read_keys(key, previous, read_sample)
+            for k in key:
+                if isinstance(verified[k], AnalysisError):
+                    raise verified[k]
+            if tuple(map(source_key, paths)) != key:
+                raise AnalysisError("导入期间原始 FCS 已改变，请重新导入")
+            panel = align(verified[k] for k in key)
+            del previous, verified
             if not self.key or key[:len(self.key)] != self.key:
                 self.prepared, self.masks, self.columns = (), (), None
             self.panel, self.key = panel, key
@@ -421,6 +509,8 @@ class Session:
             return dict(samples=summaries())
         selected = project["selected"]
         focused = project["focus"]
+        if command == "appendBatch":
+            return dict(samples=[self.summary(i) for i in range(len(project["fingerprints"]), len(self.prepared))])
         if command == "append":
             return self.summary(len(self.prepared)-1)
         if command == "export":
@@ -461,13 +551,14 @@ class Session:
                 return dict(prior, samples=summaries())
         mask = self.masks[selected][focused]
         axes = []
-        columns = []
-        visible = mask.copy()
+        count = int(mask.sum())
+        points = np.empty((count, 2), dtype="<f4")
+        outside = np.zeros(count, dtype=bool)
         ranges = project.get("ranges", {})
         gate_fit = project.get("fitGate") is True
         fit = gate_fit or not project.get("fullRange", False)
         exclusions = _config_key(self.exclusions[selected])
-        for name in (project["x"], project["y"]):
+        for i, name in enumerate((project["x"], project["y"])):
             scale = project["scales"].get(name, "linear")
             col, valid = self.columns(selected, name, scale)
             if gate_fit and (mask if valid is None else mask & valid).any():
@@ -477,19 +568,23 @@ class Session:
             else:
                 info = plot_axis(col, valid, scale, limits=ranges.get(name))
             axes.append(info)
-            columns.append(col)
+            # Clip only a detached display buffer. Log-invalid events belong
+            # on the lower rail even when the manual minimum is below 1.
+            shown = col[mask]
+            low, high = info["low"], info["high"]
+            outside |= (shown < low) | (shown > high)
             if valid is not None:
-                visible &= valid
-            if fit or name in ranges:
-                visible &= (col >= info["low"]) & (col <= info["high"])
-            if name == project["x"]:
-                histogram = np.histogram(col[visible], bins=HISTOGRAM_BINS,
-                                         range=(info["low"], info["high"]))[0].tolist()
-        points = np.empty((int(visible.sum()), 2), dtype="<f4")
-        for i, (col, info) in enumerate(zip(columns, axes)):
-            points[:, i] = (col[visible] - info["low"]) / (info["high"] - info["low"])
+                invalid = ~valid[mask]
+                outside |= invalid
+                shown[invalid] = low
+            np.clip(shown, low, high, out=shown)
+            if i == 0:
+                histogram = np.histogram(shown, bins=HISTOGRAM_BINS, range=(low, high))[0].tolist()
+                histogram_piled = int(outside.sum())
+            points[:, i] = (shown - low) / (high - low)
         points.tofile(self.directory / "points.f32")
-        result = dict(axes=axes, histogram=histogram, count=int(mask.sum()), pointCount=len(points),
+        result = dict(axes=axes, histogram=histogram, count=count, pointCount=len(points),
+                    piled=int(outside.sum()), histogramPiled=histogram_piled,
                     x=project["x"], y=project["y"], scales=project["scales"],
                     samples=summaries(),
                     channels=[dict(name=c.detector, marker=c.marker, role=c.role,

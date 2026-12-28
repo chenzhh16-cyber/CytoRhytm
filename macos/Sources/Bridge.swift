@@ -73,6 +73,33 @@ final class Bridge {
         if let old, old.isRunning { old.terminate() }
         queue.async { self.cleanup() }
     }
+    // Called by the completed WSP request before the background queue is
+    // released. Transfer the verified process, pipes and scratch directory
+    // together. The next render still checks source identities and SHA-256.
+    func adoptWorkspaceSession(from source: Bridge) {
+        precondition(source !== self)
+        source.queue.sync {
+            source.lock.lock()
+            defer { source.lock.unlock() }
+            guard let child = source.child, child.isRunning,
+                  let input = source.input, let output = source.output, let folder = source.scratch else {return}
+            source.child = nil
+            source.input = nil; source.output = nil; source.scratch = nil
+            source.planes.removeAll()
+            cancel()
+            let token = ticket()
+            queue.sync {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                guard self.generation == token else {
+                    if child.isRunning { child.terminate() }
+                    try? self.fm.removeItem(at:folder)
+                    return
+                }
+                self.child = child; self.input = input; self.output = output; self.scratch = folder
+            }
+        }
+    }
     func shutdown() {
         cancel()
         queue.sync {}
@@ -122,7 +149,7 @@ final class Bridge {
         inputDoc.tables = nil
         inputDoc.figures = nil
         inputDoc.layoutPages = nil; inputDoc.selectedLayout = nil
-        inputDoc.wspGroups = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
+        inputDoc.sampleGroups = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
         // Layouts and run history live in the document. Send only the active gate definitions.
         if inputDoc.schema >= 4 { inputDoc.schema = 3 }
         let prototype = analysis?.sourceID.flatMap { id in doc.clusterRuns?.first{$0.id == id}?.result.model }
@@ -169,6 +196,13 @@ final class Bridge {
     }
     func append(_ doc: Project, _ token: Int) throws -> Sample {
         try JSONDecoder().decode(Sample.self, from:send("append",doc,token))
+    }
+    func appendBatch(_ doc: Project, _ token: Int) throws -> [Sample] {
+        struct Result: Decodable { let samples: [Sample] }
+        let rows = try JSONDecoder().decode(Result.self,from:send("appendBatch",doc,token)).samples
+        guard rows.count == doc.paths.count - doc.fingerprints.count, rows.allSatisfy({$0.stats.first?.id == "All"})
+        else { throw Failure("样本与圈门统计不匹配") }
+        return rows
     }
     func acquisition(_ doc:Project,channel:String,token:Int) throws -> AcquisitionProfile {
         let data = try send("acquisition",doc,token,color:channel)

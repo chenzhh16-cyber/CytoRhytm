@@ -76,7 +76,9 @@ struct Workbench: View {
                     Text(m.tr("UMAP unavailable · Showing original channels","UMAP 不可用，当前显示原始通道")+" · "+error)
                         .lineLimit(2).help(error)
                     Spacer()
-                    Button(m.tr("Retry","重试")) {m.load(m.project)}
+                    if let run = m.project.embeddings?.first(where:{$0.id == m.project.gateMapID}), !run.current(m.project) {
+                        RecomputeMapButton(m:m,run:run)
+                    } else { Button(m.tr("Retry","重试")) {m.load(m.project)} }
                 }.foregroundStyle(.orange).padding(.horizontal,20)
             }
             PlotBoard(model:m,frame:f,pathHidden:pathHidden).id(m.viewport)

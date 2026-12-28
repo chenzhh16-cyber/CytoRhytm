@@ -109,6 +109,8 @@ struct LayoutCanvas:View {
     }
     private func actions(_ item:Figure) -> some View {
         HStack(spacing:3) {
+            Button {m.propertiesDraft = item} label: {Image(systemName:"slider.horizontal.3").barIcon(13)}
+                .help(m.tr("Graph properties","图形属性"))
             if item.map == nil {
                 Button {m.overlayDraft = item} label: {Image(systemName:"paintpalette").barIcon(13)}
                     .help(m.tr("Overlay and colors","叠图与颜色"))
@@ -122,11 +124,13 @@ struct LayoutCanvas:View {
         let panel = ScaledPanel(m:m,frame:frame,item:item,scale:p.scale*zoom)
             .contentShape(Rectangle()).onTapGesture(count:2){m.openFigure(item)}
             .contextMenu {
+                Button(m.tr("Properties…","图形属性…")) {m.propertiesDraft = item}
                 if item.map == nil { Button(m.tr("Overlay and colors…","叠图与颜色…")) {m.overlayDraft = item} }
                 if item.overlay == nil {
                     Button(m.tr("Open original","打开原图")) {m.openFigure(item)}
                         .disabled(item.map == nil && item.source(m.project) == nil)
                 }
+                Divider()
                 Button(m.tr("Remove from Layout","移出排图")) {m.unpin(item.id)}
             }
             .overlay(alignment:.topTrailing) {

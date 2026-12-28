@@ -1,7 +1,9 @@
 import SwiftUI
 import AppKit
 
+#if !MAPTEST
 @main
+#endif
 enum CytoRhytm {
     static func main() {
         signal(SIGPIPE, SIG_IGN)

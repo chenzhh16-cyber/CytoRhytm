@@ -11,7 +11,7 @@ struct MapKey {
 }
 extension BoardTile {
     init(map:LinkedMap,groups:Set<Int>? = nil) {
-        let tubes = map.totals.keys.filter{ map.filter.tube == nil || map.filter.tube == $0 }
+        let tubes = map.totals.keys.filter(map.includes)
         let n = tubes.reduce(0){$0 + (map.totals[$1] ?? 0)}
         let hits = tubes.reduce(0){$0 + (map.counts[$1] ?? 0)}
         self.init(image:map.left,bins:nil,axes:[],count:n,visible:n)
@@ -23,11 +23,20 @@ extension BoardTile {
     }
 }
 
+extension Project {
+    func legendSlots(_ run:Embedding,_ filter:MapFilter) -> Int {
+        let names = groupNames
+        let indices = run.options.indices.filter{filter.includes($0,names:names)}
+        if filter.color == MapFilter.byGroup {return Set(indices.map{names[$0]}).count}
+        return filter.color.isEmpty ? indices.count : 0
+    }
+}
+
 extension Workspace {
     func mapFigure(_ run:Embedding,filter:MapFilter,groups:Set<Int>? = nil) -> Figure {
         let cluster = filter.color == MapFilter.byCluster ? project.cluster : nil
         let slots = cluster.map { c in groups?.isEmpty == false ? groups!.count : c.options.k + (groups == nil ? 1 : 0) }
-        let sampleKeys = filter.color.isEmpty ? (filter.tube == nil ? run.options.indices.count : 1) : 0
+        let sampleKeys = project.legendSlots(run,filter)
         var f = Figure(project,filter.tube ?? run.options.indices[0])
         f.map = MapSource(run:run.id,filter:filter,cluster:cluster?.id,groups:groups,legendSlots:slots ?? sampleKeys)
         return f
@@ -53,16 +62,19 @@ extension Workspace {
             if show {navigate(.layout)}
         } catch {failure = error.localizedDescription}
     }
-    // Refit only on demand, once per affected run, never during a drag.
-    func ensureMap(_ doc:inout Project,index:Int,token:Int,worker:Bridge? = nil) throws -> Embedding {
-        let bridge = worker ?? self.bridge
-        guard let runs = doc.embeddings,runs.indices.contains(index) else {throw Failure("Missing UMAP")}
-        let old = runs[index]
-        if old.current(doc) {return old}
-        var fresh = try bridge.fit(doc,old.options,token,progress:analysisProgress("UMAP",token,worker:bridge))
-        fresh.inheritSelection(from:old)
-        doc.embeddings?[index] = fresh
-        return fresh
+}
+
+struct RecomputeMapButton: View {
+    @ObservedObject var m: Workspace
+    let run: Embedding
+    var body: some View {
+        if run.options.indices.allSatisfy({m.project.hasPopulation(run.options.parent,in:$0)}) {
+            Button(m.tr("Recompute UMAP","重算 UMAP")) { m.recomputeMap(run.id) }
+                .disabled(m.training || m.busy != nil || m.importing)
+                .help(m.tr("Replace coordinates using the saved settings","沿用原参数，替换本次 UMAP 坐标"))
+        } else {
+            Text(m.tr("Restore the original parent first","请先恢复原父门")).foregroundStyle(.orange)
+        }
     }
 }
 

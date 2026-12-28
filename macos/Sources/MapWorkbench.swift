@@ -178,7 +178,8 @@ struct MapResults: View {
             Menu {
                 ForEach((m.project.embeddings ?? []).indices,id:\.self) { i in
                     let item = m.project.embeddings![i]
-                    Button("UMAP \(i+1) · \(m.gateLabel(item.options.parent)) · \(item.details.count.formatted())") {
+                    Button("UMAP \(i+1) · \(m.gateLabel(item.options.parent)) · \(item.details.count.formatted())" +
+                                       (item.current(m.project) ? "" : m.tr(" · Historical"," · 历史"))) {
                         m.displayMap(i)
                     }
                 }
@@ -195,14 +196,38 @@ struct MapResults: View {
                 .help("\(run.details.preprocessing) · n_neighbors \(run.details.neighbors) · min_dist \(run.details.minDist) · \(run.details.epochs) epochs · Seed \(run.details.seed) · spread \(run.options.spread ?? 1) · learning_rate \(run.options.learningRate ?? 1) · negative_sample_rate \(run.options.negativeSampleRate ?? 5)")
         }.padding(.horizontal,17).frame(height:48)
     }
+    private enum Scope:Hashable {case all, group(String), tube(Int)}
+    private var scope:Binding<Scope> {
+        Binding(get:{filter.tube.map(Scope.tube) ?? filter.group.map(Scope.group) ?? .all},set:{ choice in
+            m.filterMap { f in
+                f.tube = nil; f.group = nil
+                switch choice {
+                case .all:break
+                case .tube(let i):f.tube = i
+                case .group(let name):f.group = name
+                }
+            }
+        })
+    }
+    private var names:[String] {Set(run.options.indices.map{map.sampleGroups[$0]}).sorted()}
+    private var grouped:Bool {names.contains{!$0.isEmpty}}
     private var controls: some View {
         HStack(spacing:13) {
-            Picker(m.tr("Tube","样本"),selection:Binding(get:{filter.tube},set:{value in m.filterMap{$0.tube = value}})) {
-                Text(m.tr("All","全部")).tag(nil as Int?)
-                ForEach(run.options.indices,id:\.self) { i in Text(frame.samples[i].label).tag(Optional(i)) }
+            SampleGroupsButton(m:m,frame:frame).fixedSize()
+            Picker(m.tr("View","查看"),selection:scope) {
+                Text(m.tr("All","全部")).tag(Scope.all)
+                if grouped {
+                    Section(m.tr("Groups","分组")) {
+                        ForEach(names,id:\.self) {name in Text(m.groupLabel(name)).tag(Scope.group(name))}
+                    }
+                }
+                Section(m.tr("Samples","样本")) {
+                    ForEach(run.options.indices,id:\.self) { i in Text(frame.samples[i].label).tag(Scope.tube(i)) }
+                }
             }
             Picker(m.tr("Color","着色"),selection:Binding(get:{filter.color},set:{value in m.filterMap{$0.color = value}})) {
                 Text(m.tr("Sample","按样本")).tag("")
+                if grouped {Text(m.tr("Group","按分组")).tag(MapFilter.byGroup)}
                 if !map.clusterIDs.isEmpty {
                     Text(m.tr("Cluster","聚类簇")).tag(MapFilter.byCluster)
                 }
@@ -263,23 +288,41 @@ struct MapResults: View {
     private func palette(_ hex: UInt32) -> Color {
         Color(.sRGB,red:Double(hex >> 16)/255,green:Double(hex >> 8 & 255)/255,blue:Double(hex & 255)/255)
     }
+    private var groupChips:some View {
+        let palette = LinkedMap.groupColors(map.sampleGroups)
+        return ForEach(names,id:\.self) { name in
+            let count = map.groupCounts(for:name)
+            Button {scope.wrappedValue = filter.group == name ? .all : .group(name)} label: {
+                HStack(spacing:7) {
+                    Circle().fill(Color(plotRGB:palette[name]!)).frame(width:9,height:9)
+                    Text(m.groupLabel(name)).lineLimit(1).frame(maxWidth:180)
+                    Text(count.selected.formatted()+" / "+count.fitted.formatted()).monospacedDigit()
+                }.padding(.horizontal,11).frame(height:30)
+                    .background(filter.group == name ? Theme.pale : Theme.muted.opacity(0.07),in:Capsule())
+            }.buttonStyle(.plain).help(m.groupLabel(name))
+        }
+    }
     private var counts: some View {
         ScrollView(.horizontal,showsIndicators:true) {
             HStack(spacing:12) {
-                ForEach(run.options.indices,id:\.self) { i in
-                    Button { m.filterMap { f in f.tube = f.tube == i ? nil : i } } label: {
-                        HStack(spacing:7) {
-                            Circle().fill(filter.color.isEmpty ? palette(LinkedMap.tubes[i % LinkedMap.tubes.count]) : Theme.muted)
-                                .frame(width:8,height:8)
-                            Text(frame.samples[i].label).lineLimit(1).truncationMode(.middle).frame(maxWidth:185)
-                            if map.highlighting { Text((map.counts[i] ?? 0).formatted() + " /").fontWeight(.semibold) }
-                            Text((map.totals[i] ?? 0).formatted()).foregroundStyle(Theme.muted)
-                        }.monospacedDigit().padding(.horizontal,10).frame(height:32)
-                            .background(filter.tube == i ? Theme.pale : Color.clear,in:RoundedRectangle(cornerRadius:7))
-                    }.buttonStyle(.plain).help(frame.samples[i].file)
-                }
+                if filter.color == MapFilter.byGroup {groupChips}
+                else {sampleChips}
             }.padding(.horizontal,16)
         }.frame(height:44)
+    }
+    private var sampleChips:some View {
+        ForEach(run.options.indices,id:\.self) { i in
+            Button {scope.wrappedValue = filter.tube == i ? .all : .tube(i)} label: {
+                HStack(spacing:7) {
+                    Circle().fill(filter.color.isEmpty ? palette(LinkedMap.tubes[i % LinkedMap.tubes.count]) : Theme.muted)
+                        .frame(width:8,height:8)
+                    Text(frame.samples[i].label).lineLimit(1).truncationMode(.middle).frame(maxWidth:185)
+                    if map.highlighting { Text((map.counts[i] ?? 0).formatted() + " /").fontWeight(.semibold) }
+                    Text((map.totals[i] ?? 0).formatted()).foregroundStyle(Theme.muted)
+                }.monospacedDigit().padding(.horizontal,10).frame(height:32)
+                    .background(filter.tube == i ? Theme.pale : Color.clear,in:RoundedRectangle(cornerRadius:7))
+            }.buttonStyle(.plain).help(frame.samples[i].file)
+        }
     }
     var body: some View {
         VStack(spacing:0) {
@@ -302,7 +345,8 @@ struct MapResults: View {
                 if filter.gate == nil,run.selection != nil {
                     Button(m.tr("Create child gate…","创建子门…")) {creatingGate = true}
                         .buttonStyle(ActionStyle(primary:true))
-                        .disabled(map.selectedTubes.isEmpty)
+                        .disabled(!run.current(m.project) || map.selectedTubes.isEmpty)
+                        .help(run.current(m.project) ? "" : m.tr("Recompute UMAP first","历史坐标需先重算 UMAP 才能创建子门"))
                         .sheet(isPresented:$creatingGate) {MapGateSheet(m:m,frame:frame,run:run,map:map)}
                 }
                 if map.highlighting && !map.groupTotals.isEmpty {

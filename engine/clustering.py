@@ -1,14 +1,18 @@
 """High-dimensional grouping. The host owns identity, sampling, transforms and exports."""
-from dataclasses import dataclass, replace
+from contextlib import ExitStack
+from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Protocol
 
+import mmap
+
 import numpy as np
 from scipy.cluster.hierarchy import cut_tree, linkage
-from scipy.cluster.vq import ClusterError, kmeans2, vq
+from scipy.cluster.vq import ClusterError, kmeans2
 from scipy.spatial.distance import cdist
 
-from .fcs import AnalysisError
+from .analysis import _transform
+from .fcs import AnalysisError, backing_store, mapped_array
 from . import som
 from .reduction import SEED, gather, integer, select_rows
 
@@ -16,7 +20,7 @@ from .reduction import SEED, gather, integer, select_rows
 @dataclass(frozen=True)
 class ClusterInput:
     keys: np.ndarray           # (tube, original row), in the same order as values
-    values: np.ndarray         # all parent events in feature space
+    values: np.ndarray         # training pool, or a standalone in-memory data set
     train: np.ndarray          # row positions used to fit
     features: tuple
     k: int
@@ -24,11 +28,12 @@ class ClusterInput:
     seed: int
     side: int
     progress: Callable | None = None
+    fit_only: bool = False
 
 
 @dataclass
 class Partition:
-    labels: np.ndarray
+    labels: np.ndarray | None
     codes: np.ndarray
     nodes: np.ndarray | None = None
     groups: np.ndarray | None = None
@@ -38,6 +43,43 @@ class Partition:
 class ClusterMethod(Protocol):
     """Internal extension point. No dynamic imports or third-party execution."""
     def __call__(self, data: ClusterInput) -> Partition: ...
+
+
+# Bound the double precision distance matrix to 32 MiB even for a 20x20 grid.
+BLOCK = 100_000
+
+
+def nearest(values, codes):
+    """BLAS candidate search, with direct differences for close calls and distances."""
+    c = np.asarray(codes, dtype=np.float64)
+    norms = np.einsum("ij,ij->i", c, c)
+    block = max(1, (32 << 20) // (8 * len(c)))
+    nodes = np.empty(len(values), dtype=np.int32)
+    distances = np.empty(len(values), dtype=np.float64)
+    for start in range(0, len(values), block):
+        sl = slice(start, start+block)
+        x = np.asarray(values[sl], dtype=np.float64)
+        x2 = np.einsum("ij,ij->i", x, x)
+        d2 = x @ c.T
+        d2 *= -2
+        d2 += norms
+        d2 += x2[:, None]
+        np.maximum(d2, 0, out=d2)
+        idx = d2.argmin(1)
+        row = np.arange(len(x))
+        best = d2[row, idx]
+        d2[row, idx] = np.inf
+        # Cancellation near a tie can reverse the winner. Recheck only those
+        # rows in original prototype order, including exact duplicates.
+        tolerance = 16 * np.finfo(float).eps * x.shape[1] * (x2 + norms.max())
+        close = np.flatnonzero(d2.min(1) <= best + tolerance)
+        del d2
+        if len(close):
+            idx[close] = cdist(x[close], c, "sqeuclidean").argmin(1)
+        delta = x - c[idx]
+        nodes[sl] = idx
+        distances[sl] = np.sqrt(np.einsum("ij,ij->i", delta, delta))
+    return nodes, distances
 
 
 def kmeans(data):
@@ -56,9 +98,11 @@ def kmeans(data):
                 data.progress("kmeans", start + batch, data.epochs)
     except ClusterError as exc:
         raise AnalysisError("存在空簇，请减少聚类数") from exc
+    if data.fit_only:
+        return Partition(None, codes)
     if data.progress:
         data.progress("assign")
-    labels, _ = vq(data.values, codes)
+    labels, _ = nearest(data.values, codes)
     if len(np.unique(labels)) != data.k:
         raise AnalysisError("存在空簇，请减少聚类数")
     return Partition(labels, codes)
@@ -70,9 +114,11 @@ def _meta(data, codes):
     if data.progress:
         data.progress("meta")
     groups = cut_tree(linkage(codes, method="average"), n_clusters=[data.k])[:, 0]
+    if data.fit_only:
+        return Partition(None, codes, groups=groups)
     if data.progress:
         data.progress("assign")
-    nodes, distances = vq(data.values, codes)
+    nodes, distances = nearest(data.values, codes)
     return Partition(groups[nodes], codes, nodes, groups, distances)
 
 
@@ -114,8 +160,8 @@ def flowsom(data):
 METHODS: dict[str, ClusterMethod] = {"kmeans": kmeans, "flowsom": flowsom}
 
 
-def _ari(a, b, k):
-    table = np.bincount(k*a.astype(np.int64)+b, minlength=k*k).reshape(k,k).astype(float)
+def _ari(counts):
+    table = counts.astype(float)
     def pairs(n):
         return (n*(n-1)).sum()/2
     x, y = pairs(table.sum(0)), pairs(table.sum(1))
@@ -142,49 +188,91 @@ def _tree(codes):
     return edges
 
 
-def _positions(keys, subset):
-    # Keys are sorted, unique and exactly representable by two UInt32s.
-    def pack(a):
-        return (a[:,0].astype(np.uint64) << 32) | a[:,1]
-    return np.searchsorted(pack(keys), pack(subset))
+def _scratch_column(n):
+    # Above 128 MiB allow the OS to reclaim dirty pages without anonymous swap.
+    store = backing_store(n*8) if n*8 > 128 << 20 else None
+    if store is None:
+        return np.empty(n, dtype=np.float64)
+    with store:
+        store.truncate(n*8)
+        return mapped_array(store, (n,), access=mmap.ACCESS_WRITE)
 
 
-def marker_medians(session, keys, labels, markers, k, *, progress=None):
-    """Pooled, signed, linear medians at the assigned rows, independent of the fit transform."""
+def _phenotypes(session, keys, labels, markers, k, transform=None, progress=None):
+    """One linear column at a time. All supported scales are monotone, so
+    transform the bracketing order statistics BEFORE interpolation. This also
+    preserves the distinct float64 linear and float32 display median rules.
+    """
+    from .desktop import scale_rule
     integer(k, 2, 64, "K")
     if (not len(keys) or len(labels) != len(keys) or labels.min() < 0 or labels.max() >= k
-            or not markers or len(set(markers)) != len(markers)):
+            or not markers or len(set(markers)) != len(markers)
+            or transform not in (None, "logicle", "wide", "linear", "asinh")):
         raise AnalysisError("Invalid phenotype data")
     if progress:
         progress("medians", 0, len(markers))
-    members = [np.flatnonzero(labels == j) for j in range(k)]
+    signals = {c.detector for c in session.panel.samples[0].channels if c.role == "signal"}
+    index_type = np.uint32 if len(keys) < 2**32 else np.intp
+    # Scatter each input block into contiguous populations. No second pooled
+    # column, even when one cluster contains nearly every event.
+    destination = np.empty(len(keys), dtype=index_type)
+    offsets = np.r_[0, np.bincount(labels, minlength=k).cumsum()]
+    members = [slice(lo, hi) for lo, hi in zip(offsets, offsets[1:])]
+    for start in range(0, len(keys), BLOCK):
+        if start and tuple(keys[start-1]) >= tuple(keys[start]):
+            raise AnalysisError("UMAP 事件索引无效")
+        part = labels[start:start+BLOCK]
+        for j in np.unique(part):
+            indices = np.flatnonzero(part == j)
+            destination[start + indices] = np.arange(offsets[j], offsets[j]+len(indices), dtype=index_type)
+            offsets[j] += len(indices)
+    raw = _scratch_column(len(keys))
     medians = [[] for _ in members]
-    # Bound temporary storage even for large panels. Match Statistics precision,
-    # including the midpoint of the two central events for even populations.
-    for start in range(0, len(markers), 4):
-        raw = gather(session, keys, markers[start:start+4], transform="linear", dtype=np.float64)
+    heat = [[] for _ in members]
+    ranks = np.array([.01, .99]) * (len(keys)-1)
+    bounds = np.column_stack((np.floor(ranks), np.ceil(ranks))).astype(np.intp)
+    for column, name in enumerate(markers):
+        for start in range(0, len(keys), BLOCK):
+            sl = slice(start, start+BLOCK)
+            raw[destination[sl]] = gather(session, keys[sl], [name], transform="linear", dtype=np.float64)[:, 0]
+        pairs = []
         for row, indices in zip(medians, members):
-            if len(indices):
-                row.extend(np.median(raw[indices], axis=0, overwrite_input=True).tolist())
+            if indices.start == indices.stop:
+                continue
+            values = raw[indices]
+            mid = [(len(values)-1)//2, len(values)//2]
+            values.partition(mid)
+            pair = values[mid]
+            row.append(float(pair.mean()))
+            pairs.append(pair)
+        if transform is not None:
+            raw.partition(bounds.ravel())
+            anchors = np.vstack((raw[bounds], pairs))
+            if name in signals and transform != "linear":
+                anchors = _transform(anchors.ravel(), scale_rule(transform)).reshape(-1, 2)
+            anchors = anchors.astype(np.float32)
+            if not np.isfinite(anchors).all():
+                raise AnalysisError("Nonfinite marker data")
+            # Match NumPy's linear quantile interpolation from the nearer end.
+            a, b = anchors[:2].T
+            t = ranks - bounds[:, 0]
+            low, high = np.where(t < .5, a + (b-a)*t, b - (b-a)*(1-t))
+            width = high-low if high > low else 1.
+            display = anchors[2:].mean(axis=1).astype(float)
+            active = (row for row, indices in zip(heat, members) if indices.start != indices.stop)
+            for row, value in zip(active, np.clip((display-low)/width, 0, 1)):
+                row.append(float(value))
         if progress:
-            progress("medians", min(start + 4, len(markers)), len(markers))
-    return medians
+            progress("medians", column+1, len(markers))
+    return medians, heat
+
+
+def marker_medians(session, keys, labels, markers, k, *, progress=None):
+    return _phenotypes(session, keys, labels, markers, k, progress=progress)[0]
 
 
 def marker_percentiles(session, keys, labels, markers, k, transform):
-    """Anchor each marker to its pooled event distribution before coloring the group medians."""
-    values = gather(session, keys, markers, transform=transform)
-    low, high = np.quantile(values, [.01, .99], axis=0)
-    width = np.where(high > low, high-low, 1)
-    heat = []
-    for j in range(k):
-        member = labels == j
-        if not member.any():
-            heat.append([])
-            continue
-        median = np.median(values[member], axis=0)
-        heat.append(np.clip((median-low)/width, 0, 1).tolist())
-    return heat
+    return _phenotypes(session, keys, labels, markers, k, transform)[1]
 
 
 def saved_medians(session, opts, *, include_heat=False):
@@ -193,10 +281,18 @@ def saved_medians(session, opts, *, include_heat=False):
     if not np.isin(data[:, 0], opts["indices"]).all():
         raise AnalysisError("Invalid phenotype samples")
     args = (session, data[:, :2], data[:, 2], opts.get("markers", opts["features"]), opts["k"])
-    result = dict(markerMedians=marker_medians(*args))
+    medians, heat = _phenotypes(*args, opts.get("transform", "logicle") if include_heat else None)
+    result = dict(markerMedians=medians)
     if include_heat:
-        result["heat"] = marker_percentiles(*args, transform=opts.get("transform", "logicle"))
+        result["heat"] = heat
     return result
+
+
+def _scale(x, offset, scale):
+    x -= offset
+    x /= scale
+    if not np.isfinite(x).all():
+        raise AnalysisError("Nonfinite scaled data")
 
 
 def cluster(session, opts, *, progress=None):
@@ -212,33 +308,30 @@ def cluster(session, opts, *, progress=None):
     transform = opts.get("transform","logicle")
     standardize = opts.get("standardize",True)
     profile = opts.get("markers", features)
-    if (type(standardize) is not bool or len(set(profile)) != len(profile)
+    if (type(standardize) is not bool or len(set(features)) != len(features) or len(set(profile)) != len(profile)
             or not set(features) <= set(profile) <= set(session.panel.detectors)):
         raise AnalysisError("分析通道无效")
     if progress:
         progress("sample")
-    keys, n = select_rows(session, dict(opts,limit=0,perTube=0,tubeLimits=None))
-    if not n:
-        raise AnalysisError("父门内没有事件")
-    x = gather(session, keys, features, transform=transform, progress=progress)
-    if progress:
-        progress("scale")
     source = opts.get("prototype")
     if source is None:
         if opts.get("sourceID"):
             raise AnalysisError("Missing SOM model")
-        fit_keys, _ = select_rows(session, dict(opts,limit=opts.get("limit",0)))
-        train = _positions(keys,fit_keys)
-        if len(train) < (side*side if som else k):
+        fit_keys, n = select_rows(session, dict(opts, limit=opts.get("limit", 0)))
+        if not n:
+            raise AnalysisError("父门内没有事件")
+        training = len(fit_keys)
+        if training < (side*side if som else k):
             raise AnalysisError("Training N is smaller than the grid or K")
-        pool = x[train]
+        pool = gather(session, fit_keys, features, transform=transform, progress=progress)
+        if progress:
+            progress("scale")
         sd = pool.std(axis=0,dtype=float)
         if np.count_nonzero(sd) < 2:
             raise AnalysisError("聚类至少需要两个有变化的通道")
         offset = pool.mean(axis=0,dtype=float) if standardize else np.zeros(len(features))
         scale = np.where(sd>0,sd,1) if standardize else np.ones(len(features))
-        training = len(train)
-        del pool
+        _scale(pool, offset, scale)
     else:
         if (not som or source["features"] != features or source["transform"] != transform
                 or source["standardize"] != standardize or source["side"] != side):
@@ -249,56 +342,95 @@ def cluster(session, opts, *, progress=None):
                 or codes.shape != (side*side,len(features))
                 or not all(np.isfinite(v).all() for v in (offset,scale,codes))):
             raise AnalysisError("Invalid SOM model")
-        train = np.empty(0,int)
-    x -= offset
-    x /= scale
-    if not np.isfinite(x).all():
-        raise AnalysisError("Nonfinite scaled data")
+        fit_keys = pool = None
     runs = 3 if opts.get("stability") and source is None else 1
-    def training_progress(run):
-        return partial(progress, run=run, runs=runs) if progress and runs > 1 else progress
-
-    data = ClusterInput(keys,x,train,tuple(features),k,epochs,seed,side,training_progress(1))
-    part = _meta(data,codes) if source is not None else METHODS[method](data)
-    labels = part.labels
-    if (labels.shape != (n,) or labels.dtype.kind not in "iu" or labels.min()<0 or labels.max()>=k
-            or not np.isfinite(part.codes).all()):
-        raise AnalysisError("Invalid cluster assignments")
+    parts = []
+    train = np.arange(training) if pool is not None else np.empty(0, int)
+    for i in range(runs):
+        callback = partial(progress, run=i+1, runs=runs) if progress and runs > 1 else progress
+        data = ClusterInput(fit_keys, pool, train, tuple(features), k, epochs, seed+i, side, callback, fit_only=True)
+        part = _meta(data, codes) if source is not None else METHODS[method](data)
+        if not np.isfinite(part.codes).all():
+            raise AnalysisError("Invalid cluster assignments")
+        parts.append(part)
+    del data, train
+    if fit_keys is not None and training == n:
+        keys = fit_keys
+    else:
+        pool = fit_keys = None
+        keys, n = select_rows(session, dict(opts, limit=0, perTube=0, tubeLimits=None))
+        if not n:
+            raise AnalysisError("父门内没有事件")
+    part = parts[0]
     extra = dict(training=training, backend="cytorhytm-online-som-average-v1" if som else "scipy-kmeans2-v1")
+    sums = np.zeros((k, len(features)))
+    counts = np.zeros(k, dtype=np.int64)
+    node_counts = np.zeros(side*side, dtype=np.int64)
+    tables = np.zeros((runs-1, k, k), dtype=np.int64)
+    labels = np.empty(n, dtype=np.uint8)
+    rows = []
+    if progress:
+        progress("assign", 0, n)
+    with ExitStack() as stack:
+        def output(name):
+            return stack.enter_context((session.directory/name).open("wb"))
+        assignments = output("clusters.u32")
+        if som:
+            nodes_file, distance_file = output("nodes.u16"), output("distance.f32")
+        boundaries = keys[:, 0].searchsorted([*opts["indices"], opts["indices"][-1]+1])
+        for i, start, end in zip(opts["indices"], boundaries, boundaries[1:]):
+            sizes = np.zeros(k, dtype=np.int64)
+            for lo in range(start, end, BLOCK):
+                hi = min(lo+BLOCK, end)
+                block = keys[lo:hi]
+                if pool is None:
+                    x = gather(session, block, features, transform=transform)
+                    _scale(x, offset, scale)
+                else:
+                    x = pool[lo:hi]
+                nodes, distances = nearest(x, part.codes)
+                if som:
+                    node_counts += np.bincount(nodes, minlength=side*side)
+                    nodes.astype("<u2").tofile(nodes_file)
+                    distances.astype("<f4").tofile(distance_file)
+                    group = part.groups[nodes]
+                else:
+                    group = nodes
+                if group.min() < 0 or group.max() >= k:
+                    raise AnalysisError("Invalid cluster assignments")
+                labels[lo:hi] = group
+                sizes += np.bincount(group, minlength=k)
+                # Seed each bin with its previous sum, preserving the original
+                # float64 accumulation order across tube and block boundaries.
+                bins = np.concatenate((np.arange(k), group))
+                for j in range(len(features)):
+                    weights = np.concatenate((sums[:, j], x[:, j]))
+                    sums[:, j] = np.bincount(bins, weights=weights, minlength=k)
+                for table, other in zip(tables, parts[1:]):
+                    ids, _ = nearest(x, other.codes)
+                    other_group = other.groups[ids] if som else ids
+                    table += np.bincount(k*group + other_group, minlength=k*k).reshape(k, k)
+                np.column_stack((block, labels[lo:hi])).astype("<u4", copy=False).tofile(assignments)
+                if progress:
+                    progress("assign", int(hi), n)
+            counts += sizes
+            rows.append(dict(index=i, count=int(end-start), sizes=sizes.tolist()))
+    del pool, x
+    if not som and (not counts.all() or not tables.sum(axis=1).all()):
+        raise AnalysisError("存在空簇，请减少聚类数")
     if runs > 1:
-        extra["agreement"] = []
-        for i in range(1, runs):
-            repeat = replace(data, seed=seed+i, progress=training_progress(i+1))
-            other = METHODS[method](repeat).labels
-            if progress:
-                repeat.progress("agreement")
-            extra["agreement"].append(_ari(labels, other, k))
+        if progress:
+            progress("agreement")
+        extra["agreement"] = [_ari(table) for table in tables]
     if progress:
         progress("profiles")
+    profiles = (sums / np.maximum(counts[:, None], 1)).tolist()
     if som:
-        extra.update(model=dict(features=features,side=side,training=training,transform=transform,
-                                standardize=standardize,codes=part.codes.tolist(),
-                                offset=offset.tolist(),scale=scale.tolist()),
-                     nodeGroups=part.groups.tolist(), edges=_tree(part.codes),
-                     nodeCounts=np.bincount(part.nodes,minlength=side*side).tolist())
-        part.nodes.astype("<u2").tofile(session.directory/"nodes.u16")
-        part.distances.astype("<f4").tofile(session.directory/"distance.f32")
-    # Measurement summaries include display-only markers, never used to learn the partition.
-    heat = marker_percentiles(session, keys, labels, profile, k, transform)
-    profiles = []
-    for j in range(k):
-        member = labels == j
-        if not member.any():
-            profiles.append([0.]*len(features))
-            continue
-        profiles.append(x[member].mean(0,dtype=float).tolist())
-    extra["markerMedians"] = marker_medians(session, keys, labels, profile, k, progress=progress)
+        extra.update(model=dict(features=features, side=side, training=training, transform=transform,
+                                standardize=standardize, codes=part.codes.tolist(),
+                                offset=offset.tolist(), scale=scale.tolist()),
+                     nodeGroups=part.groups.tolist(), edges=_tree(part.codes), nodeCounts=node_counts.tolist())
+    extra["markerMedians"], heat = _phenotypes(session, keys, labels, profile, k, transform, progress)
     if progress:
         progress("write")
-    rows = []
-    for i in opts["indices"]:
-        start,end = keys[:,0].searchsorted([i,i+1])
-        sizes = np.bincount(labels[start:end],minlength=k)
-        rows.append(dict(index=i,count=int(end-start),sizes=sizes.tolist()))
-    np.column_stack((keys,labels)).astype("<u4").tofile(session.directory/"clusters.u32")
-    return dict(rows=rows,profiles=profiles,cycles=[],heat=heat,**extra)
+    return dict(rows=rows, profiles=profiles, cycles=[], heat=heat, **extra)

@@ -4,7 +4,7 @@ import SwiftUI
 // figures or an export. Each worker owns its own Python session and Metal buffers.
 final class BackgroundCalculations: ObservableObject {
     enum Key: Hashable {
-        case gates, board, layout, map, projection, population, cycle, table(UUID), workspace, export(UUID)
+        case gates, board, layout, map, population, cycle, table(UUID), workspace, export(UUID)
         var isExport: Bool { if case .export = self { return true }; return false }
     }
     private struct Request {
@@ -18,6 +18,15 @@ final class BackgroundCalculations: ObservableObject {
     private var waiting = [Request]()
     private var running: Request?
     private var idleRelease: DispatchWorkItem?
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
+    init() {
+        pressure.setEventHandler { [weak self] in
+            guard let self, !self.active else {return}
+            self.idleRelease?.cancel()
+            self.worker.cancel()
+        }
+        pressure.resume()
+    }
     func update(_ key:Key,_ status:String) {
         if running?.key == key {title = status}
     }
@@ -60,7 +69,7 @@ final class BackgroundCalculations: ObservableObject {
                 self.worker.cancel()
             }
             idleRelease = release
-            DispatchQueue.main.asyncAfter(deadline:.now()+45,execute:release)
+            DispatchQueue.main.asyncAfter(deadline:.now()+180,execute:release)
             return
         }
         let next = waiting.removeFirst()

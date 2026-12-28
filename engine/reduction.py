@@ -5,7 +5,9 @@ from time import perf_counter
 
 import numpy as np
 
+from .cache import ColumnCache, Masks
 from .fcs import AnalysisError
+from .gates import gate_column
 
 SEED = 42
 
@@ -22,32 +24,37 @@ def select_rows(session, options):
             or any(type(i) is not int or not 0 <= i < len(session.masks) for i in indices)
             or any(parent not in session.masks[i] for i in indices) or type(limit) is not int or limit < 0):
         raise AnalysisError("样本或父门无效")
-    rows = [np.flatnonzero(session.masks[i][parent]) for i in indices]
-    available = sum(map(len, rows))
+    # Keep just one tube's unpacked parent and row indices live at a time.
+    counts = [m.records[parent].count if isinstance(m, Masks) else np.count_nonzero(m[parent])
+              for m in (session.masks[i] for i in indices)]
+    available = sum(counts)
     # Balanced preview. Redistribute unused quota from small populations.
     target = min(available, limit) if limit else available
     per_tube = integer(options.get("perTube", 0), 0, 2**31-1, "Per-tube N")
     explicit = options.get("tubeLimits")
     if explicit is not None:
-        if per_tube or not isinstance(explicit,list) or len(explicit) != len(rows):
+        if per_tube or not isinstance(explicit,list) or len(explicit) != len(counts):
             raise AnalysisError("各管事件数与所选样本不匹配")
-        quotas = [min(len(row),integer(v,0,2**31-1,"Tube N")) for row,v in zip(rows,explicit)]
+        quotas = [min(size,integer(v,0,2**31-1,"Tube N")) for size,v in zip(counts,explicit)]
         target = sum(quotas)
     elif per_tube:
-        quotas = [min(len(row),per_tube) for row in rows]
+        quotas = [min(size,per_tube) for size in counts]
         target = sum(quotas)
     else:
-        if target < sum(bool(len(r)) for r in rows):
+        if target < sum(bool(n) for n in counts):
             raise AnalysisError("抽样量小于非空样本数")
-        quotas = [0] * len(rows)
+        quotas = [0] * len(counts)
         remaining = target
-        for j, slot in enumerate(sorted(range(len(rows)), key=lambda i: len(rows[i]))):
-            quotas[slot] = min(len(rows[slot]), remaining // (len(rows)-j))
+        for j, slot in enumerate(sorted(range(len(counts)), key=counts.__getitem__)):
+            quotas[slot] = min(counts[slot], remaining // (len(counts)-j))
             remaining -= quotas[slot]
     keys = np.empty((target, 2), dtype="<u4")
     rng = np.random.default_rng(integer(options.get("seed", SEED), 0, 2**31-1, "Seed"))
     start = 0
-    for index, row, count in zip(indices, rows, quotas):
+    for index, count in zip(indices, quotas):
+        if not count:
+            continue
+        row = np.flatnonzero(session.masks[index][parent])
         if count < len(row):
             row = np.sort(rng.choice(row, count, replace=False))
         keys[start:start+count, 0] = index
@@ -67,17 +74,34 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4",
     values = np.empty((len(keys), len(names) + int(gate is not None)), dtype=dtype)
     if len(keys) == 0 or keys[-1, 0] >= len(session.masks) or np.any(keys[1:, 0] < keys[:-1, 0]):
         raise AnalysisError("UMAP 样本索引无效")
-    tubes = np.unique(keys[:, 0])
+    boundaries = np.r_[0, np.flatnonzero(keys[1:, 0] != keys[:-1, 0]) + 1, len(keys)]
+    tubes = keys[boundaries[:-1], 0]
     if progress:
         progress("features", 0, len(tubes) * len(names))
     for tube, i in enumerate(tubes):
-        lo, hi = keys[:, 0].searchsorted([int(i), int(i) + 1])
+        lo, hi = boundaries[tube:tube+2]
         rows = keys[lo:hi, 1]
-        if rows[-1] >= len(session.masks[i]["All"]) or np.any(rows[1:] <= rows[:-1]):
+        mask = session.masks[i]
+        size = mask.n if isinstance(mask, Masks) else len(mask["All"])
+        if rows[-1] >= size or np.any(rows[1:] <= rows[:-1]):
             raise AnalysisError("UMAP 事件索引无效")
         for j, name in enumerate(names):
-            col, _ = session.columns(int(i), name, scales[name])
-            values[lo:hi, j] = col[rows]
+            # Avoid a second transform when link() uses X as its color column.
+            if name in names[:j]:
+                values[lo:hi, j] = values[lo:hi, names.index(name)]
+                if progress:
+                    progress("features", tube * len(names) + j + 1, len(tubes) * len(names))
+                continue
+            scale = scales[name]
+            if len(rows) < .75 * size and isinstance(session.columns, ColumnCache):
+                subset = session.columns.subset(int(i), name, scale, rows)
+                if subset is None:
+                    from .desktop import scale_rule
+                    subset = gate_column(session.prepared[i], name, scale_rule(scale), rows=rows)
+                values[lo:hi, j] = subset[0]
+            else:
+                col, _ = session.columns(int(i), name, scale)
+                values[lo:hi, j] = col[rows]
             if progress:
                 progress("features", tube * len(names) + j + 1, len(tubes) * len(names))
         if gate is not None:

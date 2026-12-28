@@ -26,7 +26,7 @@ private final class ThumbnailQueue {
 extension Workspace {
     func loadThumbnail(_ figure:Figure, token:Int) async throws -> BoardTile {
         let doc = project
-        let unavailable = Failure(tr("Open the source to refresh this UMAP.","打开原图以更新此 UMAP。"))
+        let unavailable = Failure(tr("Historical UMAP. Recompute from the UMAP page.","历史 UMAP，请到 UMAP 页面手动重算。"))
         return try await withCheckedThrowingContinuation { continuation in
             let work = DispatchWorkItem {
                 continuation.resume(with:Result {

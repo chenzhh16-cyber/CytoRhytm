@@ -11,10 +11,10 @@ struct ExploreWorkbench: View {
             VStack(spacing:0) {
                 HStack(spacing:14) {
                     Picker("",selection:Binding(get:{m.panel},set:m.navigate)) {
-                        Text(m.tr("Populations","群体")).tag(Panel.clusters)
                         Text("UMAP").tag(Panel.umap)
+                        Text(m.tr("Populations","分群")).tag(Panel.clusters)
                     }.labelsHidden().pickerStyle(.segmented).frame(width:180)
-                    if let run = m.project.cluster {
+                    if !m.mapOpen || m.linked != nil, let run = m.project.cluster {
                         Menu {
                             ForEach(m.project.clusterRuns ?? []) { item in
                                 Button(item.name + " · " + m.gateLabel(item.options.parent)) {
@@ -39,10 +39,19 @@ struct ExploreWorkbench: View {
                 }.padding(.horizontal,20).frame(height:Theme.bar)
                 Divider()
                 if m.mapOpen, let map = m.linked, let run = m.project.embeddings?[map.index] {
+                    if !run.current(m.project) {
+                        HStack(spacing:10) {
+                            Label(m.tr("Historical coordinates · parent or cleaning changed","历史坐标（父门或清洗范围已变更）"),
+                                  systemImage:"clock.arrow.circlepath").foregroundStyle(.orange)
+                            Text(m.tr("Recompute before creating child gates.","创建子门前请先重算。")).supporting()
+                            Spacer()
+                            RecomputeMapButton(m:m,run:run)
+                        }.padding(.horizontal,18).frame(height:38).background(Color.orange.opacity(0.08))
+                    }
                     MapResults(m:m,frame:frame,map:map,run:run)
                 } else if !m.mapOpen, let run = m.project.cluster, let link = m.population, run.id == link.id {
                     PopulationResults(m:m,frame:frame,run:run,link:link).id(run.id)
-                } else if m.busy == nil {
+                } else if m.busy == nil && !m.calculations.contains(.map) {
                     VStack(spacing:12) {
                         Text(m.mapOpen ? m.tr("No UMAP coordinates yet","还没有 UMAP 坐标") : m.tr("No populations yet","还没有分群结果")).sectionHeading()
                         Button(m.tr("Set up analysis","设置分析参数")) { m.copyExploration = false; m.editingExploration = true }
@@ -106,7 +115,7 @@ private struct ExploreSetup: View {
     @ObservedObject var m: Workspace
     let frame: Frame
     let canCancel: Bool
-    @State private var mode = 0
+    @State private var mode = 2
     @State private var parent = "All"
     @State private var samples = Set<Int>()
     @State private var cluster = Set<String>()
@@ -213,7 +222,7 @@ private struct ExploreSetup: View {
         parent = m.project.focus
         samples = Set(available.keys)
         cluster = signals; map = signals
-        if m.mapOpen {mode = 2} else if canCancel {mode = 1}
+        mode = m.mapOpen ? 2 : 1
         guard m.copyExploration else {return}
         if let i = m.project.embeddingIndex, let o = m.project.embeddings?[i].options {
             map = Set(o.features); preview.restore(o.limit,o.perTube,o.indices,o.tubeLimits)
@@ -264,8 +273,8 @@ private struct ExploreSetup: View {
             HStack {
                 Text(m.tr("Tube","样本")).frame(maxWidth:.infinity,alignment:.leading)
                 Text(m.tr("Parent","父门")).frame(width:62,alignment:.trailing)
-                if clustering {Text(m.tr("Train","训练")).frame(width:54,alignment:.trailing)}
                 if mapping {Text("UMAP").frame(width:54,alignment:.trailing)}
+                if clustering {Text(m.tr("Train","训练")).frame(width:54,alignment:.trailing)}
             }.supporting()
             ScrollView {
                 LazyVStack(spacing:0) {
@@ -275,8 +284,8 @@ private struct ExploreSetup: View {
                                 Text(frame.samples[i].label).lineLimit(1).truncationMode(.middle)
                             }.frame(maxWidth:.infinity,alignment:.leading).disabled(all[i] == nil).help(frame.samples[i].file)
                             Text(all[i]?.formatted() ?? "—").frame(width:62,alignment:.trailing)
-                            if clustering {quota($train,i,t[i],all[i])}
                             if mapping {quota($preview,i,u[i],all[i])}
+                            if clustering {quota($train,i,t[i],all[i])}
                         }.monospacedDigit().font(.system(size:12)).frame(height:33).minimumScaleFactor(0.72)
                         Divider()
                     }
@@ -286,8 +295,8 @@ private struct ExploreSetup: View {
                 Text(m.tr("Tubes without this gate are excluded.","缺少该父门的样本不参与分析。")).supporting()
             }
             heading(m.tr("Parent events","父门总数"),total.formatted())
-            if clustering { heading(m.tr("Training N","训练 N"),trainN.formatted()) }
             if mapping { heading("UMAP N",mapN.formatted()) }
+            if clustering { heading(m.tr("Training N","训练 N"),trainN.formatted()) }
             Text(samplingHelp)
                 .supporting().fixedSize(horizontal:false,vertical:true)
         }.padding(16)
@@ -314,8 +323,8 @@ private struct ExploreSetup: View {
             Divider()
             HStack(spacing:4) {
                 Text(m.tr("Parameter","参数")).frame(maxWidth:.infinity,alignment:.leading)
-                if clustering { Text(m.tr("Cluster","分群")).frame(width:48) }
                 if mapping { Text("UMAP").frame(width:48) }
+                if clustering { Text(m.tr("Cluster","分群")).frame(width:48) }
                 if clustering { Text(m.tr("Profile","表型")).frame(width:48) }
             }.supporting()
             ScrollView {
@@ -334,8 +343,8 @@ private struct ExploreSetup: View {
     }
     private var channelSummary:String {
         var parts = [String]()
-        if clustering { parts.append(m.tr("\(cluster.count) cluster","分群 \(cluster.count)")) }
         if mapping { parts.append("UMAP \(map.count)") }
+        if clustering { parts.append(m.tr("\(cluster.count) cluster","分群 \(cluster.count)")) }
         if clustering { parts.append(m.tr("\(extra.subtracting(cluster).count) profile only","仅表型 \(extra.subtracting(cluster).count)")) }
         return parts.joined(separator:" · ")
     }
@@ -345,8 +354,8 @@ private struct ExploreSetup: View {
                 Text(c.marker.isEmpty ? c.name : c.marker).lineLimit(1).fontWeight(.medium)
                 if !c.marker.isEmpty {Text(c.name).supporting().lineLimit(1)}
             }.frame(maxWidth:.infinity,alignment:.leading).help(c.label)
-            if clustering { Toggle(m.tr("Cluster","分群") + c.label,isOn:check(c.name,$cluster)).labelsHidden().frame(width:48) }
             if mapping { Toggle("UMAP " + c.label,isOn:check(c.name,$map)).labelsHidden().frame(width:48) }
+            if clustering { Toggle(m.tr("Cluster","分群") + c.label,isOn:check(c.name,$cluster)).labelsHidden().frame(width:48) }
             if clustering {
                 Toggle(m.tr("Profile","表型") + c.label,isOn:cluster.contains(c.name) ? .constant(true) : check(c.name,$extra))
                     .labelsHidden().disabled(cluster.contains(c.name)).frame(width:48)
@@ -378,21 +387,6 @@ private struct ExploreSetup: View {
     private var settings:some View {
         ScrollView {
             VStack(alignment:.leading,spacing:9) {
-                if clustering {
-                    Picker(m.tr("Clustering","分群方法"),selection:$method) {
-                        Text("FlowSOM").tag("flowsom"); Text("K-means").tag("kmeans")
-                    }.onChange(of:method) { old, value in
-                        if old == "flowsom" && epochs == "10" && !m.copyExploration {epochs = "30"}
-                        if value == "flowsom" && epochs == "30" {epochs = "10"}
-                    }
-                    sampling(m.tr("Training","训练抽样"),$train)
-                    if som {number(m.tr("Grid side","网格边长"),$grid,grid.count <= 2 ? "\(grid) × \(grid)" : "2–20").help("2–20")}
-                    number(som ? m.tr("Metaclusters K","元簇数 K") : m.tr("Clusters K","簇数 K"),$k)
-                    number(m.tr("Training epochs","训练轮数"),$epochs,"1–300")
-                    Toggle(m.tr("Check stability across 3 seeds","用 3 个随机种子检查稳定性"),isOn:$stability)
-                    Text(m.tr("Training learns centers. All parent events are assigned.","训练后给父门内所有事件分群，按全量统计。")).supporting().fixedSize(horizontal:false,vertical:true)
-                    Divider().padding(.vertical,3)
-                }
                 if mapping {
                     heading("UMAP","Metal")
                     sampling(m.tr("Events","坐标抽样"),$preview)
@@ -406,6 +400,21 @@ private struct ExploreSetup: View {
                             number(m.tr("Negative samples","负采样率"),$negatives,"1–50")
                         }.padding(.top,6)
                     }
+                    Divider().padding(.vertical,3)
+                }
+                if clustering {
+                    Picker(m.tr("Clustering","分群方法"),selection:$method) {
+                        Text("FlowSOM").tag("flowsom"); Text("K-means").tag("kmeans")
+                    }.onChange(of:method) { old, value in
+                        if old == "flowsom" && epochs == "10" && !m.copyExploration {epochs = "30"}
+                        if value == "flowsom" && epochs == "30" {epochs = "10"}
+                    }
+                    sampling(m.tr("Training","训练抽样"),$train)
+                    if som {number(m.tr("Grid side","网格边长"),$grid,grid.count <= 2 ? "\(grid) × \(grid)" : "2–20").help("2–20")}
+                    number(som ? m.tr("Metaclusters K","元簇数 K") : m.tr("Clusters K","簇数 K"),$k)
+                    number(m.tr("Training epochs","训练轮数"),$epochs,"1–300")
+                    Toggle(m.tr("Check stability across 3 seeds","用 3 个随机种子检查稳定性"),isOn:$stability)
+                    Text(m.tr("Clustering uses the selected channels. All parent events are assigned.","分群使用所选通道，UMAP 仅用于显示。训练后按父门全量事件统计。")).supporting().fixedSize(horizontal:false,vertical:true)
                     Divider().padding(.vertical,3)
                 }
                 heading(m.tr("Preprocessing","数据预处理"),"")
@@ -423,9 +432,9 @@ private struct ExploreSetup: View {
             HStack(spacing:14) {
                 Text(m.tr("New analysis","新建探索")).sectionHeading()
                 Picker("",selection:$mode) {
-                    Text(m.tr("Cluster + UMAP","分群 + UMAP")).tag(0)
-                    Text(m.tr("Cluster only","仅分群")).tag(1)
                     Text(m.tr("UMAP only","仅 UMAP")).tag(2)
+                    Text(m.tr("Cluster only","仅分群")).tag(1)
+                    Text(m.tr("UMAP + Cluster","UMAP + 分群")).tag(0)
                 }.labelsHidden().pickerStyle(.segmented).frame(width:321)
                 Spacer(minLength:3)
                 if let error {Text(error).font(.system(size:12)).foregroundStyle(.orange)}
@@ -449,7 +458,7 @@ private struct ExploreSetup: View {
             }
         }.toggleStyle(.checkbox).tint(Theme.green).onAppear(perform:loadSettings)
         .onChange(of:m.panel) { _,panel in
-            if !canCancel {mode = panel == .umap ? 2 : 0}
+            if !canCancel {mode = panel == .umap ? 2 : 1}
         }
     }
 }

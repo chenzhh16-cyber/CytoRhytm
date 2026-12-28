@@ -1,16 +1,16 @@
 import SwiftUI
 
-private struct HiddenEvents: View {
+private struct AxisPileup: View {
     @ObservedObject var m: Workspace
     let frame: Frame
     var body: some View {
         let outside = frame.outsideCount(histogram:m.project.isHistogram)
         if outside > 0 {
             let count = outside.formatted()
-            Text(m.tr("\(count) outside · counted","范围外 \(count) 个 · 计入统计"))
+            Text(m.tr("\(count) on edges","贴边显示 \(count) 个"))
                 .font(.system(size:11.5,weight:.medium)).foregroundStyle(Color(red:0.67,green:0.32,blue:0.04))
-                .help(m.tr("Gate totals include events beyond the axes and nonpositive values on log axes.",
-                           "范围外事件仍计入门统计，包括 Log 轴无法显示的非正值。"))
+                .help(m.tr("Edge points retain their true gate coordinates. Log gates exclude nonpositive values on the gated axis.",
+                           "贴边只影响显示。门按真实坐标计算，参与门控的 Log 轴排除非正值。"))
         }
     }
 }
@@ -78,7 +78,7 @@ struct PlotControls: View {
                         .help(m.tr("Mapped events / gate total","有 UMAP 坐标的事件数 / 门内全部事件数"))
                 } else {
                     Text(m.tr("\(frame.count.formatted()) events","\(frame.count.formatted()) 个事件")).supporting()
-                    HiddenEvents(m:m,frame:frame)
+                    AxisPileup(m:m,frame:frame)
                 }
             }.monospacedDigit().fixedSize()
             if collapsed { Text(m.scopeNote).supporting().fixedSize() }

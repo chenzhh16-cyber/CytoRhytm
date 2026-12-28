@@ -381,7 +381,21 @@ struct PlotBoard: View {
                     let y = (1-t.position)*side
                     axes.move(to:CGPoint(x:0,y:y)); axes.addLine(to:CGPoint(x:-5,y:y))
                 }
+                var subdivisions = Path()
+                for u in a.minorTicks ?? [] {
+                    let x = u*side
+                    subdivisions.move(to:CGPoint(x:x,y:side))
+                    subdivisions.addLine(to:CGPoint(x:x,y:side+3))
+                }
+                if !doc.isHistogram {
+                    for u in b.minorTicks ?? [] {
+                        let y = (1-u)*side
+                        subdivisions.move(to:CGPoint(x:0,y:y))
+                        subdivisions.addLine(to:CGPoint(x:-3,y:y))
+                    }
+                }
                 ctx.translateBy(x:6,y:0)
+                ctx.stroke(subdivisions,with:.color(Theme.muted.opacity(0.8)),lineWidth:0.8)
                 ctx.stroke(axes,with:.color(Theme.muted.opacity(0.88)),lineWidth:1)
             }.frame(width:side+7,height:side+7).offset(x:-6).allowsHitTesting(false)
             ForEach(xTicks,id:\.position) { t in

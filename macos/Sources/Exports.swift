@@ -55,7 +55,7 @@ struct DataExport {
                         let values = original.bindMemory(to:Float.self)
                         for i in 0..<run.details.count {
                             let tube = Int(ids[2*i])
-                            if let only = linked.filter.tube, only != tube {continue}
+                            if !linked.includes(tube) {continue}
                             let member = linked.filter.gate == nil ? "" : String(Int(values[i*4+3]))
                             let cluster = linked.clusterIDs.isEmpty || linked.clusterIDs[i] == 0 ? "" : clustering?.options.group(linked.clusterIDs[i]-1) ?? ""
                             line("\(base[tube]),\(ids[i*2+1]),\(xy[2*i]),\(xy[2*i+1]),\(run.selection?[i] ?? 0),\(gate),\(member),\(cluster)," + (cluster.isEmpty ? "" : clustering?.id.uuidString ?? "") + metadata)
@@ -189,7 +189,7 @@ private struct Printable: View {
             } else if panel == .gating {
                 let outside = frame.outsideCount(histogram:m.project.isHistogram)
                 Text((m.sample?.label ?? "")+" · "+m.gateLabel(m.project.focus)+" · "+frame.count.formatted() +
-                     (outside > 0 ? m.tr(" · Outside axes "," · 范围外 ")+outside.formatted() : "")).font(.headline)
+                     (outside > 0 ? m.tr(" · On edges "," · 贴边显示 ")+outside.formatted() : "")).font(.headline)
                 PlotBoard(model:m,frame:frame,printing:true).frame(width:760,height:720)
             } else if panel == .layout {
                 LayoutPrint(m:m,frame:frame)
@@ -198,10 +198,13 @@ private struct Printable: View {
             } else if panel == .umap, let map = m.linked, let run = m.project.embeddings?[map.index] {
                 let mode = run.details.count == run.details.available ? m.tr("Full","全量") : m.tr("Preview","抽样预览")
                 Text("UMAP \(map.index+1) · \(mode) · \(m.gateLabel(run.options.parent)) · \(run.details.count.formatted())").font(.headline)
-                let color = map.filter.color == MapFilter.byCluster ? m.tr("Cluster","聚类簇") : m.tr("Sample","样本")
+                let color = map.filter.color == MapFilter.byCluster ? m.tr("Cluster","聚类簇") :
+                    map.filter.color == MapFilter.byGroup ? m.tr("Group","分组") : m.tr("Sample","样本")
                 let details = [
                     map.rows.colorScale == nil ? m.tr("Color","着色")+" · "+color : nil,
                     map.filter.gate.map(m.gateLabel),
+                    map.filter.group.map(m.groupLabel),
+                    run.current(m.project) ? nil : m.tr("Historical coordinates","历史坐标"),
                     map.outside > 0 ? m.tr("\(map.outside) offscreen","图外 \(map.outside)") : nil
                 ].compactMap { $0 }
                 if !details.isEmpty { Text(details.joined(separator:"   ·   ")) }
@@ -217,16 +220,29 @@ private struct Printable: View {
                         Text(m.label(map.filter.x)+" × "+m.label(map.filter.y))
                     }
                 }
-                ForEach(run.options.indices,id:\.self) { i in
-                    if map.filter.tube == nil || map.filter.tube == i {
-                        let c = LinkedMap.tubes[i % LinkedMap.tubes.count]
+                if map.filter.color == MapFilter.byGroup {
+                    let names = Set(run.options.indices.filter(map.includes).map{map.sampleGroups[$0]}).sorted()
+                    let colors = LinkedMap.groupColors(map.sampleGroups)
+                    ForEach(names,id:\.self) { name in
+                        let count = map.groupCounts(for:name,visibleOnly:true)
                         HStack {
-                            if map.filter.color.isEmpty {
-                                Circle().fill(Color(red:Double(c >> 16)/255,green:Double(c >> 8 & 255)/255,blue:Double(c & 255)/255)).frame(width:10,height:10)
+                            Circle().fill(Color(plotRGB:colors[name]!)).frame(width:10,height:10)
+                            Text(m.groupLabel(name))
+                            Text("\(count.selected) / \(count.fitted)")
+                        }
+                    }
+                } else {
+                    ForEach(run.options.indices,id:\.self) { i in
+                        if map.includes(i) {
+                            let c = LinkedMap.tubes[i % LinkedMap.tubes.count]
+                            HStack {
+                                if map.filter.color.isEmpty {
+                                    Circle().fill(Color(red:Double(c >> 16)/255,green:Double(c >> 8 & 255)/255,blue:Double(c & 255)/255)).frame(width:10,height:10)
+                                }
+                                Text(frame.samples[i].label)
+                                if map.highlighting {Text("\(map.counts[i] ?? 0) /")}
+                                Text("\(map.totals[i] ?? 0)")
                             }
-                            Text(frame.samples[i].label)
-                            if map.highlighting {Text("\(map.counts[i] ?? 0) /")}
-                            Text("\(map.totals[i] ?? 0)")
                         }
                     }
                 }

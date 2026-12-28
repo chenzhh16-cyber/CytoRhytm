@@ -415,9 +415,18 @@ struct OverlayStyle:Codable,Hashable {
 }
 struct MapFilter: Codable, Hashable {
     static let byCluster = "\u{0}cluster"
+    static let byGroup = "\u{0}group"
     var x, y: String
     var color = ""
     var tube: Int?
+    // nil means all groups. An empty name selects only unassigned tubes.
+    var group: String?
+    var channel:String { color == Self.byGroup || color == Self.byCluster ? "" : color }
+    func includes(_ tubeIndex:Int, names:[String]) -> Bool {
+        if let tube, tubeIndex != tube {return false}
+        guard let group else {return true}
+        return names.indices.contains(tubeIndex) && names[tubeIndex] == group
+    }
     var gate: String?
     var zoomed = false
 }
@@ -435,14 +444,18 @@ struct MapSource:Codable,Hashable {
     let cluster:UUID?
     // nil for UMAP, non-nil for the matched-event view in Population Results.
     let groups:Set<Int>?
-    let legendSlots:Int
-    var gradient:Bool {!filter.color.isEmpty && filter.color != MapFilter.byCluster}
+    var legendSlots:Int
+    var gradient:Bool {!filter.channel.isEmpty}
     func exists(in doc:Project) -> Bool {
         guard let embedding = doc.embeddings?.first(where:{$0.id == run}) else {return false}
         if gateOnly == true {
             guard let tube = filter.tube,let gate = filter.gate,embedding.options.indices.contains(tube),
                   doc.hasPopulation(gate,in:tube) else {return false}
             return embedding.options.indices.allSatisfy{doc.hasPopulation(embedding.options.parent,in:$0)}
+        }
+        if let group = filter.group {
+            let names = doc.groupNames
+            guard embedding.options.indices.contains(where:{names[$0] == group}) else {return false}
         }
         guard embedding.options.indices.allSatisfy({ i in
             doc.hasPopulation(embedding.options.parent,in:i) &&
@@ -462,18 +475,46 @@ struct FigurePosition:Codable,Equatable {
     var valid:Bool { (0...Self.maximum).contains(x) && (0...Self.maximum).contains(y) && (0.35...3).contains(scale) }
 }
 
+struct FigureStyle: Codable, Hashable {
+    var titleSize: Double?
+    var subtitleSize: Double?
+    var axisTitleSize: Double?
+    var tickSize: Double?
+    var gateLabelSize: Double?
+    var legendSize: Double?
+    var showTitle: Bool?
+    var showSubtitle: Bool?
+    var customTitle: String?
+    var customXLabel: String?
+    var customYLabel: String?
+    var showTicks: Bool?
+    var showGrid: Bool?
+    var showGates: Bool?
+    var gateLineWidth: Double?
+    var gateColor: UInt32?
+    var showGateName: Bool?
+    var showGatePercent: Bool?
+    var showGateCount: Bool?
+    var gateLabelOpaque: Bool?
+    var showBorder: Bool?
+    var showLegend: Bool?
+
+    var isDefault: Bool { self == FigureStyle() }
+}
+
 // A figure keeps its original axes but always resolves the tube's current gates.
 struct Figure: Codable, Hashable, Identifiable {
     var id = UUID()
     let sha, gate, x, y: String
-    let xScale, yScale: String
-    let xLimits, yLimits: [Double]?
-    let histogram, density, full: Bool
-    let dots: Double
+    var xScale, yScale: String
+    var xLimits, yLimits: [Double]?
+    var histogram, density, full: Bool
+    var dots: Double
     var fitGate: Bool?
     var mode:HistogramMode?
     var overlay:OverlayStyle?
     var map:MapSource?
+    var style:FigureStyle?
     init(_ doc: Project, _ i: Int) {
         // A lazy thumbnail can be released after the previous project has closed.
         sha = doc.fingerprints.indices.contains(i) ? doc.fingerprints[i] : ""
@@ -489,6 +530,7 @@ struct Figure: Codable, Hashable, Identifiable {
     var viewKey: Figure {
         var copy = self
         copy.id = LayoutPage.firstID
+        copy.style = nil
         return copy
     }
     func source(_ doc: Project) -> Project? {
@@ -515,6 +557,7 @@ struct LayoutPage: Codable, Identifiable, Equatable {
     var figures: [Figure] = []
     var columns = 2
     var horizontalGap, verticalGap:Double?
+    var textScale:Double?
     var freeform:Bool?
     var positions:[String:FigurePosition]?
     var isFree:Bool {freeform == true}
@@ -525,8 +568,9 @@ struct LayoutPage: Codable, Identifiable, Equatable {
     }
     var gapX:Double { horizontalGap ?? 24 }
     var gapY:Double { verticalGap ?? 24 }
+    var fontScale:Double { min(2.0,max(0.7,textScale ?? 1.0)) }
     var advanced:Bool {
-        columns > 4 || horizontalGap != nil || verticalGap != nil || freeform != nil ||
+        columns > 4 || horizontalGap != nil || verticalGap != nil || textScale != nil || freeform != nil ||
         positions != nil || figures.contains{ $0.overlay != nil || $0.map != nil || $0.mode != nil }
     }
 }
@@ -546,7 +590,18 @@ struct Project: Codable, Equatable {
     var residual: Adjustment?
     var wspMatrices: [String:Adjustment]?
     var wspTime: [String:WSPTimeAxis]?
+    var wspScales: [String:String]?
     var wspGroups: [String:[String]]?
+    var sampleGroups: [String:String]?
+    var groupNames:[String] { fingerprints.map { sampleGroups?[$0] ?? "" } }
+    mutating func setGroup(_ name:String, for indices:Set<Int>) {
+        let clean = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        var groups = sampleGroups ?? [:]
+        for i in indices where fingerprints.indices.contains(i) {
+            groups[fingerprints[i]] = clean.isEmpty ? nil : clean
+        }
+        sampleGroups = groups.isEmpty ? nil : groups
+    }
     var wspSource: String?
     var wspReview: [String]?
     var fullRange: Bool?
@@ -677,6 +732,15 @@ struct Project: Codable, Equatable {
     }
     var zoom: Double { min(1,max(0.60,plotScale ?? 1)) }
     var dotSize: Double { min(2,max(0.6,pointSize ?? 1)) }
+    func wspScale(for channel: String) -> String? {
+        if let s = wspScales?[channel], s.hasPrefix("wsp:") { return s }
+        if let s = scales[channel], s.hasPrefix("wsp:") { return s }
+        for g in activeGates {
+            if g.x == channel, let s = g.xScale, s.hasPrefix("wsp:") { return s }
+            if g.y == channel, let s = g.yScale, s.hasPrefix("wsp:") { return s }
+        }
+        return nil
+    }
     func visibleGate(_ original: Gate) -> Gate? {
         guard original.parent == focus, original.kind != "membership" else { return nil }
         var g = original
@@ -714,11 +778,8 @@ struct Project: Codable, Equatable {
         var d = self
         d.focus = population
         d.x = gate.x; d.y = gate.y
-        d.scales[d.x] = gate.xScale; d.scales[d.y] = gate.yScale
-        for channel in [d.x, d.y] where (d.scales[channel] ?? "linear") != (scales[channel] ?? "linear") {
-            d.ranges?[channel] = nil
-        }
-        if d.ranges?.isEmpty == true { d.ranges = nil }
+        if d.scales[d.x] == nil, let s = gate.xScale { d.scales[d.x] = s }
+        if d.scales[d.y] == nil, let s = gate.yScale { d.scales[d.y] = s }
         d.isHistogram = gate.kind == "rangeX" && activeHistograms?.contains(gate.id) == true
         return d
     }
@@ -742,6 +803,10 @@ struct Project: Codable, Equatable {
               doc.paths.indices.contains(doc.selected), doc.fingerprints.allSatisfy({ $0.count == 64 }),
               doc.paths.allSatisfy({ $0.hasPrefix("/") && $0.lowercased().hasSuffix(".fcs") })
         else { throw Failure("项目版本或样本记录无效") }
+        if let groups = doc.sampleGroups, !Set(groups.keys).isSubset(of:doc.fingerprints) ||
+            groups.values.contains(where:{$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}) {
+            throw Failure("Invalid sample groups")
+        }
         if let filters = doc.exclusions, !Set(filters.keys).isSubset(of:doc.fingerprints) || !filters.values.allSatisfy(\.valid) {
             throw Failure("Invalid acquisition filter")
         }
@@ -804,7 +869,8 @@ struct Project: Codable, Equatable {
             if let map = item.map {
                 let f = map.filter
                 guard f.x != f.y, doc.scales[f.x] != nil,doc.scales[f.y] != nil,
-                      f.color.isEmpty || f.color == MapFilter.byCluster || doc.scales[f.color] != nil,
+                      f.channel.isEmpty || doc.scales[f.channel] != nil,
+                      f.group == nil || (f.tube == nil && map.groups == nil && map.gateOnly != true),
                       f.tube.map(doc.paths.indices.contains) != false,
                       map.gateOnly != true || (f.gate != nil && f.tube != nil && map.groups == nil),
                       (0...max(doc.paths.count,65)).contains(map.legendSlots),
@@ -838,7 +904,7 @@ struct Channel: Decodable, Identifiable {
     }
 }
 struct Stat: Decodable, Identifiable, Equatable {
-    let gate_id: String
+    var gate_id: String
     let parent_id: String?
     let count, parent_count: Int
     let pct_parent, pct_all: Double?
@@ -848,7 +914,7 @@ struct Sample: Decodable {
     let file, sha, version: String
     var acquired:Int?
     var pending:Bool?
-    let stats: [Stat]
+    var stats: [Stat]
     var label: String { (file as NSString).deletingPathExtension }
 }
 struct Tick: Decodable { let label: String; let position: Double }
@@ -861,6 +927,7 @@ struct Domain: Decodable {
     let low, high: Double
     let minimum, maximum: Double
     let ticks: [Tick]
+    var minorTicks: [Double]?
     var rail: [Double]?
     func value(_ fraction: Double) -> Double { low + fraction * (high-low) }
     func fraction(_ value: Double) -> Double { (value-low)/(high-low) }
@@ -868,6 +935,7 @@ struct Domain: Decodable {
 struct Frame: Decodable {
     let histogram: [Int]
     let pointCount: Int
+    var piled, histogramPiled: Int?
     let axes: [Domain]
     let count: Int
     var samples: [Sample]
@@ -878,9 +946,9 @@ struct Frame: Decodable {
     let pointToken: String?
     var points = Data()
     func outsideCount(histogram showingHistogram: Bool) -> Int {
-        count - (showingHistogram ? histogram.reduce(0,+) : pointCount)
+        showingHistogram ? (histogramPiled ?? 0) : (piled ?? 0)
     }
-    enum CodingKeys: String, CodingKey { case histogram, pointCount, axes, count, samples, channels, x, y, scales, pointToken }
+    enum CodingKeys: String, CodingKey { case histogram, pointCount, piled, histogramPiled, axes, count, samples, channels, x, y, scales, pointToken }
     func applying(to original: Project) -> Project {
         var doc = original
         doc.fingerprints = samples.map(\.sha)

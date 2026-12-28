@@ -20,12 +20,30 @@ enum Smoke {
         Thread.sleep(forTimeInterval: 0.06)
         b.cancel()
         b.queue.sync {}
+        let imported = Bridge(background:true)
+        defer { imported.shutdown() }
+        var firstTube = d
+        firstTube.paths = Array(d.paths.prefix(1))
+        let seed = try imported.render(firstTube, imported.ticket())
+        firstTube = seed.applying(to:firstTube)
+        firstTube.paths = d.paths
+        let appended = try imported.appendBatch(firstTube,imported.ticket())
+        b.adoptWorkspaceSession(from:imported)
+        imported.cancel()
         let token = b.ticket()
         guard token != start else { throw Failure("cancel") }
         let f = try b.render(d, token)
+        guard f.samples.map(\.sha) == (seed.samples + appended).map(\.sha),
+              f.pointCount == f.count, f.histogram.reduce(0,+) == f.count else {
+            throw Failure("Append order, session transfer or edge counts")
+        }
         d = f.applying(to: d)
         print("Cancel + restart OK", f.count, f.channels.count, d.x, d.y)
-        let a = f.axes[0], y = f.axes[1]
+        // The tiny calibration fixture occupies a fraction of the instrument
+        // range. Exercise nonempty gates using the full observed range.
+        d.fullRange = true
+        let full = try b.render(d, token)
+        let a = full.axes[0], y = full.axes[1]
         let box = Gate(id:"Box", parent:"All", kind:"rectangle", x:d.x, y:d.y,
                        bounds:[a.value(0.08),a.value(0.82),y.value(0.05),y.value(0.76)])
         func add(_ g: Gate, _ i: Int = 0) throws {

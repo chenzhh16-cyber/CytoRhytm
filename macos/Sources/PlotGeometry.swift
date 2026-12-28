@@ -14,8 +14,7 @@ struct PlotLayout {
         let x = floor(max(left,min((w-side)/2+5,w-side-right)))
         let y = floor((h-side-61)/2)+9
         plot = CGRect(x:x,y:y,width:side,height:side)
-        let gap = min(40,max(18,(w-plot.maxX-thumb)/2))
-        inset = CGRect(x:plot.maxX+floor(gap),y:y,width:thumb,height:thumb)
+        inset = CGRect(x:floor(w-thumb-14),y:y,width:thumb,height:thumb)
     }
 }
 
@@ -29,17 +28,19 @@ struct GateOutline {
     // Place quadrant captions inside their own quadrant. Resolve collisions in
     // document order so the canvas and pointer surface agree on the same boxes.
     private var quadrantLabel: Bool
-    func labelRect(_ text: String, size: CGSize, avoiding used: [CGRect] = []) -> CGRect {
-        let font = NSFont.systemFont(ofSize:12,weight:.semibold)
-        let width = min(max(1,size.width-8),ceil((text as NSString).size(withAttributes:[.font:font]).width)+18)
+    func labelRect(_ text: String, size: CGSize, avoiding used: [CGRect] = [], fontSize: CGFloat = 12) -> CGRect {
+        let font = NSFont.systemFont(ofSize:fontSize,weight:.semibold)
+        let height = ceil(fontSize * 1.45) + 2
+        let width = min(max(1,size.width-8),ceil((text as NSString).size(withAttributes:[.font:font]).width)+16)
         let x = min(size.width-width-4,max(4,anchor.x+(quadrantLabel ? 2 : 10)))
-        let y = min(size.height-22,max(4,anchor.y+(quadrantLabel ? 2 : -30)))
-        let initial = CGRect(x:x,y:y,width:width,height:18)
+        let y = min(size.height-height-4,max(4,anchor.y+(quadrantLabel ? 2 : -(height+12))))
+        let initial = CGRect(x:x,y:y,width:width,height:height)
         guard !used.isEmpty else {return initial}
+        let stepHeight = Int(height + 2)
         for column in [x, x + width + 6, x - width - 6] where column >= 3 && column+width <= size.width-3 {
-            for step in 0...max(0,Int(size.height/20)) {
+            for step in 0...max(0,Int(size.height)/max(1,stepHeight)) {
                 for direction:CGFloat in [1,-1] {
-                    let box = CGRect(x:column,y:y+direction*CGFloat(step*20),width:width,height:18)
+                    let box = CGRect(x:column,y:y+direction*CGFloat(step*stepHeight),width:width,height:height)
                     guard box.minY >= 3, box.maxY <= size.height-3 else {continue}
                     if !used.contains(where:{ $0.intersects(box) }) {return box}
                 }

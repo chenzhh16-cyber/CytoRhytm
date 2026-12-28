@@ -32,7 +32,7 @@ struct FigureLayout: View {
     }
     private func thumbnail(_ item: Figure, _ j: Int) -> some View {
         let run = item.map.flatMap { map in m.project.embeddings?.firstIndex{$0.id == map.run} }
-        let pair = item.map != nil ? "UMAP 1 × UMAP 2" : item.x + (item.histogram ? "" : " × " + item.y)
+        let pair = item.map != nil ? "UMAP 1 × UMAP 2" : m.label(item.x) + (item.histogram ? "" : " × " + m.label(item.y))
         let detail = run.map {m.tr("UMAP run \($0+1)","UMAP 第 \($0+1) 次")} ??
             (item.histogram ? m.tr("Histogram","直方图") : (item.density ? m.tr("Density","密度图") : m.tr("Scatter","散点图")))
         return HStack(spacing:9) {
@@ -158,6 +158,17 @@ struct FigureLayout: View {
                 }.buttonStyle(ActionStyle(plain:true)).popover(isPresented:$spacing){gridSettings}
                 .help(m.tr("Plots per row and spacing","每行图数与间距"))
             }
+            Menu {
+                ForEach([0.8, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0],id:\.self) { scale in
+                    Button { m.layoutTextScale(scale) } label: {
+                        let label = "\(Int((scale*100).rounded()))%"
+                        if abs(page.fontScale - scale) < 0.01 { Label(label,systemImage:"checkmark") } else { Text(label) }
+                    }
+                }
+            } label: {
+                Label(m.tr("Text \(Int((page.fontScale*100).rounded()))%","字号 \(Int((page.fontScale*100).rounded()))%"),systemImage:"textformat.size")
+            }.menuStyle(.button).buttonStyle(ActionStyle(plain:true)).fixedSize()
+                .help(m.tr("Text size for layout and PNG export","排图与导出图片的文字大小"))
             Button(m.tr("Export PNG","导出 PNG")) {m.savePNG(for:.layout)}
                 .buttonStyle(ActionStyle(plain:true)).foregroundStyle(Theme.green).disabled(!m.readyToExport)
         }.padding(.horizontal,16).frame(height:Theme.bar)
@@ -183,6 +194,8 @@ struct FigureLayout: View {
                     m.tr("Drag to reorder · Double-click to open · Plots follow gate edits",
                          "拖动排序 · 双击打开 · 图形随原门更新")).supporting().padding(10)
             }.canvasPane()
+        }.sheet(item:$m.propertiesDraft) { item in
+            FigurePropertiesSheet(m:m,frame:frame,item:item)
         }
     }
 }
@@ -190,45 +203,65 @@ struct FigureLayout: View {
 struct FigureAxes: View {
     let x,y: Domain
     let xLabel,yLabel: String
+    var fontScale: Double = 1.0
+    var style: FigureStyle? = nil
 
     var body: some View {
         Canvas { context,size in
-            let left = 56.0, bottom = size.height-36, end = size.width-14
+            let tickSize = CGFloat(style?.tickSize ?? (10.0 * fontScale))
+            let titleSize = CGFloat(style?.axisTitleSize ?? (11.0 * fontScale))
+            let showTicks = style?.showTicks ?? true
+            let showGrid = style?.showGrid ?? false
+            let left = 56.0 + max(0, (max(tickSize/10.0, titleSize/11.0) - 1.0) * 18.0)
+            let bottom = size.height - (36.0 + max(0, (max(tickSize/10.0, titleSize/11.0) - 1.0) * 14.0))
+            let end = size.width - 14.0
             let width = end-left, height = bottom-7
             guard min(width,height) > 0 else {return}
             var lines = Path()
+            var grid = Path()
             lines.move(to:CGPoint(x:left,y:7))
             lines.addLine(to:CGPoint(x:left,y:bottom))
             lines.addLine(to:CGPoint(x:end,y:bottom))
             var last = -Double.infinity
             for tick in x.ticks.sorted(by:{$0.position < $1.position}) {
                 let u = left + tick.position * width
-                let title = context.resolve(Text(tick.label).font(.system(size:10)).foregroundColor(Theme.ink))
+                if showGrid {
+                    grid.move(to:CGPoint(x:u,y:7)); grid.addLine(to:CGPoint(x:u,y:bottom))
+                }
+                guard showTicks else {continue}
+                let title = context.resolve(Text(tick.label).font(.system(size:tickSize)).foregroundColor(Theme.ink))
                 let half = title.measure(in:size).width/2
                 guard u-half > last+3 else {continue}
                 last = u+half
                 lines.move(to:CGPoint(x:u,y:bottom)); lines.addLine(to:CGPoint(x:u,y:bottom+3))
-                context.draw(title,at:CGPoint(x:min(u,size.width-half),y:bottom+11))
+                context.draw(title,at:CGPoint(x:min(u,size.width-half),y:bottom+4+tickSize*0.7))
             }
             last = -Double.infinity
             for tick in y.ticks.sorted(by:{$0.position > $1.position}) {
                 let v = bottom - tick.position * height
-                guard v-last > 13 else {continue}
+                if showGrid {
+                    grid.move(to:CGPoint(x:left,y:v)); grid.addLine(to:CGPoint(x:end,y:v))
+                }
+                guard showTicks, v-last > tickSize + 3 else {continue}
                 last = v
                 lines.move(to:CGPoint(x:left,y:v)); lines.addLine(to:CGPoint(x:left-3,y:v))
-                context.draw(Text(tick.label).font(.system(size:10)).foregroundColor(Theme.ink),
+                context.draw(Text(tick.label).font(.system(size:tickSize)).foregroundColor(Theme.ink),
                              at:CGPoint(x:left-6,y:v),anchor:.trailing)
             }
+            if showGrid {
+                context.stroke(grid,with:.color(Theme.grid),style:StrokeStyle(lineWidth:0.6,dash:[3,4]))
+            }
             context.stroke(lines,with:.color(Theme.ink),lineWidth:0.8)
-            let font = Font.system(size:11,weight:.semibold)
-            let xTitle = context.resolve(Text(xLabel).font(font).foregroundColor(Theme.ink))
-            let yTitle = context.resolve(Text(yLabel).font(font).foregroundColor(Theme.ink))
+            let font = Font.system(size:titleSize,weight:.semibold)
+            let xTitle = context.resolve(Text(style?.customXLabel ?? xLabel).font(font).foregroundColor(Theme.ink))
+            let yTitle = context.resolve(Text(style?.customYLabel ?? yLabel).font(font).foregroundColor(Theme.ink))
+            let titleHeight = ceil(titleSize * 1.45)
             let xWidth = min(width+24,xTitle.measure(in:size).width.rounded(.up)+1)
             let yWidth = min(height+12,yTitle.measure(in:size).width.rounded(.up)+1)
-            context.draw(xTitle,in:CGRect(x:left+(width-xWidth)/2,y:bottom+20,width:xWidth,height:16))
+            context.draw(xTitle,in:CGRect(x:left+(width-xWidth)/2,y:bottom+(showTicks ? 7+tickSize*1.25 : 8),width:xWidth,height:titleHeight))
             context.translateBy(x:0,y:bottom)
             context.rotate(by:.degrees(-90))
-            context.draw(yTitle,in:CGRect(x:(height-yWidth)/2,y:0,width:yWidth,height:16))
+            context.draw(yTitle,in:CGRect(x:(height-yWidth)/2,y:0,width:yWidth,height:titleHeight))
         }.allowsHitTesting(false)
     }
 }

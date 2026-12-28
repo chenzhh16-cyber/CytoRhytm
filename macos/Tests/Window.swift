@@ -647,7 +647,7 @@ extension DesktopDelegate {
         m.configureAxes([m.project.x,m.project.y],["linear","linear"],[[8000,60000],[15000,80000]])
         try await waitUntilReady()
         guard m.frame!.axes[0].minimum == 8000, m.frame!.axes[1].maximum == 80000,
-              m.frame!.samples.map(\.stats) == members, m.frame!.pointCount < m.frame!.count else {throw Failure("Two axis limits")}
+              m.frame!.samples.map(\.stats) == members, m.frame!.pointCount == m.frame!.count, (m.frame!.piled ?? 0) > 0 else {throw Failure("Two axis limits")}
         m.setFullRange(false); try await waitUntilReady()
         m.choose(focus:"Q2"); try await waitUntilReady()
         m.choose(sample:0); try await waitUntilReady()
@@ -904,6 +904,16 @@ extension DesktopDelegate {
         gate.bounds = [20000,33000,30000,50000]
         m.moveGate(gate);try await waitUntilReady()
         m.navigate(.layout);try await waitUntilReady()
+        guard !m.readyToExport, m.project.embeddings == initial, m.layouts[figures[1].id] == nil,
+              !initial[1].current(m.project), !m.training else {throw Failure("Implicit layout refit")}
+        m.navigate(.umap); try await waitUntilReady()
+        m.displayMap(1); try await waitUntilReady()
+        guard let historical = m.linked, historical.index == 1, m.project.embeddings == initial, !m.training
+        else {throw Failure("Missing frozen coordinates or implicit display refit")}
+        m.navigate(.gating); m.navigate(.umap)
+        guard m.linked?.left === historical.left else {throw Failure("Historical map cache miss")}
+        m.navigate(.layout); try await waitUntilReady()
+        m.recomputeMap(initial[1].id); try await waitUntilReady()
         let fits = m.project.embeddings!
         guard m.readyToExport, fits[0] == initial[0],fits[1].id == initial[1].id,fits[1].keys != initial[1].keys,
               fits[1].details.available < initial[1].details.available,
@@ -919,6 +929,10 @@ extension DesktopDelegate {
         m.applyCleaning(sha,filter:AcquisitionFilter(channel:"Time",intervals:[[19,29]]))
         try await waitUntilReady()
         m.navigate(.layout);try await waitUntilReady()
+        guard !m.readyToExport, m.project.embeddings == fits else {throw Failure("Implicit cleaning refit")}
+        for fit in fits {
+            m.recomputeMap(fit.id); try await waitUntilReady()
+        }
         guard m.readyToExport,m.project.embeddings![0].details.available == expected+64000 else {throw Failure("Cleaned refit")}
         let url = dir.appendingPathComponent("Live.cytorhytm")
         try m.project.save(url)

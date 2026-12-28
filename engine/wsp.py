@@ -5,12 +5,13 @@ import math
 import os
 import re
 from urllib.parse import unquote, urlsplit
+from uuid import NAMESPACE_URL, uuid5
 import xml.etree.ElementTree as ET
 
 import numpy as np
 
 from .analysis import _matrix
-from .desktop import source_key, transform_axis
+from .desktop import read_keys, source_key, transform_axis
 from .fcs import AnalysisError, align, read_sample
 from .wsp_scales import parameters
 
@@ -193,19 +194,29 @@ def convert(node, sample, prefix, suffix, matrix, warnings, *, clock=None):
                     v = transform_axis(np.array([number(text)]),scales[axes[j]])[0]
                     return number(v)
                 if geom.tag == "RectangleGate":
-                    values = []
-                    for j,d in enumerate(dimensions):
-                        if "min" not in d.attrib or "max" not in d.attrib:
-                            raise ValueError("unbounded rectangle")
-                        pair = [scaled(j,d.attrib[k]) for k in ("min","max")]
-                        if pair[0] >= pair[1]:
-                            raise ValueError("invalid limits")
-                        values.extend(pair)
-                    rule.update(kind="rangeX" if len(values) == 2 else "rectangle",bounds=values)
-                    if clock and any(name.casefold() == "time" for name in axes[:len(dimensions)]):
-                        rule["wspTimeEdge"] = True
-                    if len(values) == 2:
-                        histograms.append(alias)
+                    if (len(dimensions) == 2
+                            and all(("min" in d.attrib) != ("max" in d.attrib) for d in dimensions)):
+                        x_hi = "min" in dimensions[0].attrib
+                        y_hi = "min" in dimensions[1].attrib
+                        cx = scaled(0, dimensions[0].attrib["min" if x_hi else "max"])
+                        cy = scaled(1, dimensions[1].attrib["min" if y_hi else "max"])
+                        region = ("Q2" if x_hi else "Q1") if y_hi else ("Q3" if x_hi else "Q4")
+                        group = str(uuid5(NAMESPACE_URL, f"wsp-quad:{parent_name}:{x}:{y}:{cx:.12g}:{cy:.12g}"))
+                        rule.update(kind="quadrant", region=region, cuts=[cx, cy], quadrantGroup=group)
+                    else:
+                        values = []
+                        for j,d in enumerate(dimensions):
+                            if "min" not in d.attrib or "max" not in d.attrib:
+                                raise ValueError("unbounded rectangle")
+                            pair = [scaled(j,d.attrib[k]) for k in ("min","max")]
+                            if pair[0] >= pair[1]:
+                                raise ValueError("invalid limits")
+                            values.extend(pair)
+                        rule.update(kind="rangeX" if len(values) == 2 else "rectangle",bounds=values)
+                        if clock and any(name.casefold() == "time" for name in axes[:len(dimensions)]):
+                            rule["wspTimeEdge"] = True
+                        if len(values) == 2:
+                            histograms.append(alias)
                 elif geom.tag == "PolygonGate" and len(dimensions) == 2:
                     vertices = [[scaled(j,c.attrib["value"]) for j,c in enumerate(v.findall("coordinate"))]
                                 for v in geom.findall("vertex")]
@@ -247,9 +258,8 @@ def import_workspace(session,path,folder=None, *, progress=None):
     previous = session.loaded_samples()
     matrices, ids, counts, strategies, clocks = {}, {}, {}, {}, {}
     sources = root.findall("SampleList/Sample")
-    for index, source in enumerate(sources, 1):
-        if progress:
-            progress("read", index, len(sources))
+    candidates = []
+    for source in sources:
         node = source.find("SampleNode")
         dataset = source.find("DataSet")
         if node is None or dataset is None:
@@ -261,10 +271,18 @@ def import_workspace(session,path,folder=None, *, progress=None):
         if len(paths) != 1:
             missing.append(filename + (" (ambiguous)" if paths else ""))
             continue
-        file = paths[0]
         try:
-            key = source_key(file)
-            sample = loaded.get(key) or previous.get(key) or read_sample(file)
+            candidates.append((source, node, dataset, filename, source_key(paths[0])))
+        except OSError as exc:
+            warnings.append(f"{filename} · skipped sample ({exc})")
+    if progress:
+        progress("read", 0, len(sources))
+    verified = read_keys((item[-1] for item in candidates), previous, read_sample, progress=progress)
+    for source, node, dataset, filename, key in candidates:
+        try:
+            sample = verified[key]
+            if isinstance(sample, AnalysisError):
+                raise sample
             if len(sample.channels) < 2:
                 raise ValueError("missing second axis")
             if node.get("count","").isdigit() and int(node.get("count")) > 0 and int(node.get("count")) != len(sample.raw):
@@ -290,7 +308,7 @@ def import_workspace(session,path,folder=None, *, progress=None):
         if not loaded:
             reference, first_scales = sample, scales
         loaded[key] = sample
-    del previous
+    del previous, candidates, verified
     response = dict(missing=missing,warnings=warnings,checked=0,differences=[])
     if not loaded:
         return response
@@ -309,6 +327,9 @@ def import_workspace(session,path,folder=None, *, progress=None):
         doc["wspMatrices"] = matrices
     if clocks:
         doc["wspTime"] = clocks
+    wsp_scales = {k: v for k, v in first_scales.items() if v.startswith("wsp:")}
+    if wsp_scales:
+        doc["wspScales"] = wsp_scales
     group_map = {}
     for group in root.findall("Groups/GroupNode"):
         members = [ids[r.get("sampleID")] for r in group.iter("SampleRef") if r.get("sampleID") in ids]

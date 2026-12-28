@@ -42,21 +42,30 @@ struct AxisRangeButton: View {
     var body: some View {
         Button { shown = true } label: {
             Image(systemName:"slider.horizontal.3").barIcon()
-        }.buttonStyle(.plain).help(m.tr("Axes","坐标范围"))
+                .foregroundStyle(shown ? Theme.green : Theme.muted)
+        }.buttonStyle(.plain).help(m.tr("Axes","坐标轴设置"))
         .popover(isPresented:$shown) { AxisSettings(m:m,frame:frame,visible:$shown) }
     }
 }
 
+private func formatLimit(_ value: Double) -> String {
+    guard value.isFinite else { return "" }
+    if abs(value) >= 100 { return String(format:"%.0f",value.rounded()) }
+    return String(format:"%.4g",value)
+}
+
 private struct AxisDraft {
     let name: String
+    let wspScale: String?
     let rail: [Double]
     var lo,hi,scale: String
     var automatic: Bool
     init(_ name:String, _ axis:Domain, _ doc:Project) {
         self.name = name
+        wspScale = doc.wspScale(for:name)
         scale = doc.scales[name] ?? "linear"
         automatic = doc.fitGate == true || doc.ranges?[name] == nil
-        lo = String(format:"%.10g",axis.minimum); hi = String(format:"%.10g",axis.maximum)
+        lo = formatLimit(axis.minimum); hi = formatLimit(axis.maximum)
         rail = axis.rail ?? [axis.minimum,axis.maximum]
     }
     var limits: [Double]? {
@@ -68,7 +77,7 @@ private struct AxisDraft {
     var steps: [Double] {
         guard scale == "log10" else {return rail}
         let positive = rail.filter{$0 > 0}
-        return positive.count > 1 ? positive : [0.01,1,10,100,1000,10000,100000]
+        return positive.count > 1 ? positive : [1,10,100,1000,10000,100000]
     }
     func fraction(_ value:String, _ fallback:Double) -> Double {
         let values = steps
@@ -87,6 +96,8 @@ private struct AxisDraft {
 
 private struct DualSlider: View {
     @Binding var axis: AxisDraft
+    var onChange: (() -> Void)? = nil
+    var onCommit: (() -> Void)? = nil
     @State private var draggingLow: Bool?
     var body: some View {
         GeometryReader { geo in
@@ -105,10 +116,137 @@ private struct DualSlider: View {
                 let left = draggingLow ?? (abs(t-a) < abs(t-b))
                 draggingLow = left
                 axis.automatic = false
-                if left { axis.lo = String(format:"%.8g",axis.number(min(t,b-0.001))) }
-                else { axis.hi = String(format:"%.8g",axis.number(max(t,a+0.001))) }
-            }.onEnded { _ in draggingLow = nil })
+                if left { axis.lo = formatLimit(axis.number(min(t,b-0.001))) }
+                else { axis.hi = formatLimit(axis.number(max(t,a+0.001))) }
+                onChange?()
+            }.onEnded { _ in
+                draggingLow = nil
+                onCommit?()
+            })
         }.frame(height:26)
+    }
+}
+
+struct AxisInspector: View {
+    @ObservedObject var m: Workspace
+    let frame: Frame
+    @Binding var open: Bool
+    var showGatePath: Bool = true
+    @State private var edits: [AxisDraft] = []
+
+    private func sync() {
+        let names = m.project.isHistogram ? [m.project.x] : [m.project.x,m.project.y]
+        edits = names.enumerated().compactMap { i,name in
+            frame.axes.indices.contains(i) ? AxisDraft(name,frame.axes[i],m.project) : nil
+        }
+    }
+    private func commit(_ i: Int) {
+        guard edits.indices.contains(i), edits[i].valid else { return }
+        m.configureAxis(edits[i].name, scale:edits[i].scale, limits:edits[i].limits)
+    }
+    private func scaleOptions(_ draft: AxisDraft) -> [(id:String, label:String)] {
+        var list: [(String,String)] = []
+        if let wsp = draft.wspScale { list.append((wsp, "WSP")) }
+        for key in ["linear","log10","logicle","wide","asinh"] {
+            list.append((key, m.scaleName(key)))
+        }
+        return list
+    }
+    private func axisSection(_ i: Int) -> some View {
+        let draft = edits[i]
+        return VStack(alignment:.leading,spacing:7) {
+            HStack(spacing:6) {
+                Text(i == 0 ? "X" : "Y").font(.system(size:10.5,weight:.semibold))
+                    .foregroundStyle(Theme.green)
+                    .frame(width:17,height:17)
+                    .background(Theme.pale,in:RoundedRectangle(cornerRadius:4))
+                Text(m.label(draft.name)).font(.system(size:12,weight:.semibold)).lineLimit(1)
+                    .truncationMode(.middle).help(m.label(draft.name))
+                Spacer(minLength:4)
+                if !draft.automatic {
+                    Button(m.tr("Reset","恢复默认")) {
+                        edits[i].automatic = true
+                        commit(i)
+                    }.buttonStyle(.plain).font(.system(size:10.5)).foregroundStyle(Theme.green)
+                }
+            }
+            LazyVGrid(columns:[GridItem(.flexible(),spacing:4),GridItem(.flexible(),spacing:4),GridItem(.flexible(),spacing:4)],spacing:4) {
+                ForEach(scaleOptions(draft),id:\.id) { item in
+                    let active = draft.scale == item.id
+                    Button {
+                        guard draft.scale != item.id else { return }
+                        edits[i].scale = item.id
+                        edits[i].automatic = true
+                        commit(i)
+                    } label: {
+                        Text(item.label).font(.system(size:10.5,weight:active ? .semibold : .regular))
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .frame(maxWidth:.infinity).frame(height:22)
+                            .foregroundStyle(active ? .white : Theme.ink)
+                            .background(active ? Theme.green : Color.white,in:RoundedRectangle(cornerRadius:5))
+                            .overlay(RoundedRectangle(cornerRadius:5).stroke(active ? Theme.green : Theme.border,lineWidth:1))
+                    }.buttonStyle(.plain)
+                }
+            }
+            DualSlider(axis:$edits[i]) { commit(i) }
+            HStack(spacing:5) {
+                TextField("Min",text:Binding(get:{edits[i].lo},set:{ value in
+                    edits[i].lo = value.replacingOccurrences(of:",",with:".")
+                    edits[i].automatic = false
+                })).onSubmit { commit(i) }
+                    .monospacedDigit().font(.system(size:11)).textFieldStyle(.roundedBorder)
+                Text("–").foregroundStyle(Theme.muted)
+                TextField("Max",text:Binding(get:{edits[i].hi},set:{ value in
+                    edits[i].hi = value.replacingOccurrences(of:",",with:".")
+                    edits[i].automatic = false
+                })).onSubmit { commit(i) }
+                    .monospacedDigit().font(.system(size:11)).textFieldStyle(.roundedBorder)
+            }
+            if !draft.valid {
+                Text(m.tr("Log needs positive min.","Log 下限需大于 0。")).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            HStack {
+                Text(m.tr("Axes","坐标轴")).sectionHeading()
+                Spacer()
+                Button { open = false } label: {
+                    Image(systemName:"xmark").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
+                        .frame(width:22,height:22).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(m.tr("Hide axis sidebar","收起坐标轴侧边栏"))
+            }.padding(.horizontal,12).frame(height:38)
+            Divider()
+            VStack(alignment:.leading,spacing:11) {
+                ForEach(edits.indices,id:\.self) { i in
+                    axisSection(i)
+                    if i + 1 < edits.count { Divider() }
+                }
+                HStack(spacing:5) {
+                    Button(m.tr("Default","默认")) { m.setFullRange(false) }
+                        .buttonStyle(ActionStyle(plain:m.project.fullRange == true || m.project.fitGate == true))
+                    Button(m.tr("Full","完整")) { m.setFullRange(true) }
+                        .buttonStyle(ActionStyle(plain:m.project.fullRange != true))
+                    Button(m.tr("Fit gate","适配门")) { m.setGateFit(true) }
+                        .buttonStyle(ActionStyle(plain:m.project.fitGate != true))
+                }.font(.system(size:11))
+            }.padding(12)
+            if showGatePath && !m.project.activeGates.isEmpty {
+                Divider()
+                GateNavigator(m:m,width:236)
+                    .padding(.horizontal,11).padding(.top,8).padding(.bottom,6)
+                    .frame(maxHeight:.infinity)
+            } else {
+                Spacer(minLength:0)
+            }
+        }
+        .frame(width:258)
+        .background(Color(red:0.985,green:0.99,blue:0.988))
+        .overlay(alignment:.leading) { Rectangle().fill(Theme.border).frame(width:1) }
+        .onAppear(perform:sync)
+        .onChange(of:m.viewport) { _,_ in sync() }
+        .onChange(of:m.project.isHistogram) { _,_ in sync() }
     }
 }
 
@@ -117,22 +255,48 @@ private struct AxisSettings: View {
     let frame: Frame
     @Binding var visible: Bool
     @State private var edits: [AxisDraft] = []
+    @State private var lastPreview = Date.distantPast
+    private func applyNow(throttled: Bool = false) {
+        guard !edits.isEmpty, edits.allSatisfy(\.valid) else { return }
+        if throttled {
+            let now = Date()
+            guard now.timeIntervalSince(lastPreview) >= 0.08, m.busy == nil else { return }
+            lastPreview = now
+        }
+        m.configureAxes(edits.map(\.name),edits.map(\.scale),edits.map(\.limits))
+    }
     private func input(_ text:Binding<String>, _ i:Int, _ placeholder:String) -> some View {
         TextField(placeholder,text:Binding(get:{text.wrappedValue},set:{ value in
             text.wrappedValue = value.replacingOccurrences(of:",",with:".")
             edits[i].automatic = false
-        })).monospacedDigit().frame(width:103).textFieldStyle(.roundedBorder)
+        })).onSubmit { applyNow() }
+        .monospacedDigit().frame(width:96).textFieldStyle(.roundedBorder)
+    }
+    private func scaleBinding(_ i: Int) -> Binding<String> {
+        Binding(get:{edits[i].scale}, set:{ next in
+            guard edits[i].scale != next else {return}
+            edits[i].scale = next
+            edits[i].automatic = true
+            applyNow()
+        })
     }
     private func row(_ i: Int) -> some View {
         VStack(alignment:.leading,spacing:9) {
             HStack {
                 Text((i == 0 ? "X   " : "Y   ") + m.label(edits[i].name)).lineLimit(1).sectionHeading()
                 Spacer()
-                Toggle(m.tr("Automatic","自动范围"),isOn:$edits[i].automatic)
+                if edits[i].automatic {
+                    Text(m.tr("Default","默认")).font(.caption).foregroundStyle(Theme.muted)
+                } else {
+                    Button(m.tr("Reset","恢复默认")) {
+                        edits[i].automatic = true
+                        applyNow()
+                    }.buttonStyle(.plain).font(.caption).foregroundStyle(Theme.green)
+                }
             }
-            Picker("",selection:$edits[i].scale) {
-                if let saved = m.project.scales[edits[i].name], saved.hasPrefix("wsp:") {
-                    Text("WSP").tag(saved)
+            Picker("",selection:scaleBinding(i)) {
+                if let wsp = edits[i].wspScale {
+                    Text("WSP").tag(wsp)
                 }
                 ForEach(["linear","log10","logicle","wide","asinh"],id:\.self) { value in
                     Text(m.scaleName(value)).tag(value)
@@ -140,7 +304,7 @@ private struct AxisSettings: View {
             }.pickerStyle(.segmented).labelsHidden()
             HStack {
                 input($edits[i].lo,i,"Min")
-                DualSlider(axis:$edits[i])
+                DualSlider(axis:$edits[i], onChange:{ applyNow(throttled:true) }, onCommit:{ applyNow() })
                 input($edits[i].hi,i,"Max")
             }
             if !edits[i].valid {
@@ -152,20 +316,26 @@ private struct AxisSettings: View {
         VStack(alignment:.leading,spacing:14) {
             ForEach(edits.indices,id:\.self) { i in row(i); Divider() }
             HStack {
-                Button(m.tr("Initial range","初始范围")) { visible = false; m.setFullRange(false) }
-                Button(m.tr("Full range","完整范围")) { visible = false; m.setFullRange(true) }
-                Button(m.tr("Fit current gate","适配当前门")) { visible = false; m.setGateFit(true) }
+                Button(m.tr("Default","默认范围")) { m.setFullRange(false) }
+                Button(m.tr("Full","完整范围")) { m.setFullRange(true) }
+                Button(m.tr("Fit gate","适配当前门")) { m.setGateFit(true) }
                 Spacer()
-                Button(m.tr("Cancel","取消")) { visible = false }.keyboardShortcut(.cancelAction)
-                Button(m.tr("Apply","应用")) {
+                Button(m.tr("Done","完成")) {
+                    applyNow()
                     visible = false
-                    m.configureAxes(edits.map(\.name),edits.map(\.scale),edits.map(\.limits))
                 }.keyboardShortcut(.defaultAction).disabled(!edits.allSatisfy(\.valid))
             }
-        }.padding(17).frame(width:540).tint(Theme.green)
+        }.padding(16).frame(width:520).tint(Theme.green)
         .onAppear {
             let names = m.project.isHistogram ? [m.project.x] : [m.project.x,m.project.y]
             edits = names.enumerated().map { i,name in AxisDraft(name,frame.axes[i],m.project) }
+        }
+        .onChange(of:m.viewport) { _,_ in
+            guard let f = m.frame else { return }
+            let names = m.project.isHistogram ? [m.project.x] : [m.project.x,m.project.y]
+            for i in edits.indices where names.indices.contains(i) && f.axes.indices.contains(i) && edits[i].automatic {
+                edits[i] = AxisDraft(names[i],f.axes[i],m.project)
+            }
         }
     }
 }

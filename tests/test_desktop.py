@@ -75,7 +75,7 @@ class DesktopTests(unittest.TestCase):
                 self.assertLess(child["count"], root["count"])
                 self.assertEqual(child["axes"], root["axes"])
 
-    def test_fit_gate_is_local_and_only_changes_visibility(self):
+    def test_fit_gate_is_local_and_piles_outliers(self):
         # A low scatter population with one extreme on each axis and a much
         # brighter population in the same tube. Select independently of FSC/SSC.
         path = self.root / "scatter.fcs"
@@ -93,9 +93,11 @@ class DesktopTests(unittest.TestCase):
         members = self.session.masks[0]["low"].copy()
         full = self.session.execute("render", dict(doc, fullRange=True))
         manual = dict(doc, fullRange=True, ranges={"FSC-A": [1, 20]})
-        self.assertEqual(self.session.execute("render", manual)["pointCount"], 0)
+        self.assertEqual(self.session.execute("render", manual)["piled"], 200)
+        np.testing.assert_array_equal(self.points()[:, 0], 1.)
         fit = self.session.execute("render", dict(manual, fitGate=True))
-        self.assertEqual((fit["count"], fit["pointCount"], sum(fit["histogram"])), (200, 198, 199))
+        self.assertEqual((fit["count"], fit["pointCount"], sum(fit["histogram"])), (200, 200, 200))
+        self.assertEqual((fit["piled"], fit["histogramPiled"]), (2, 1))
         self.assertTrue((np.ptp(self.points(), axis=0) > .85).all())
         self.assertEqual(full["pointCount"], 200)
         for j in range(2):
@@ -104,7 +106,8 @@ class DesktopTests(unittest.TestCase):
             self.assertGreaterEqual(fit["axes"][j]["rail"][-1], 1e7)
         self.assertEqual(fit["samples"], initial["samples"])
         np.testing.assert_array_equal(members, self.session.masks[0]["low"])
-        self.assertEqual(self.session.execute("render", manual)["pointCount"], 0)
+        self.assertEqual(self.session.execute("render", manual)["piled"], 200)
+        np.testing.assert_array_equal(self.points()[:, 0], 1.)
         self.assertEqual(self.session.execute("render", doc), initial)
         # Changing the rule under the same ID must not reuse an old viewport.
         gate["bounds"] = [-.5, .5]
@@ -117,7 +120,8 @@ class DesktopTests(unittest.TestCase):
         doc = dict(self.doc, fitGate=True, gates=[gate], focus="small", y="FITC-A",
                    scales={**self.doc["scales"], "FITC-A":"log10"})
         small = self.session.execute("render", doc)
-        self.assertEqual((small["count"], small["pointCount"], sum(small["histogram"])), (2, 0, 2))
+        self.assertEqual((small["count"], small["pointCount"], sum(small["histogram"])), (2, 2, 2))
+        np.testing.assert_array_equal(self.points()[:, 1], 0.)
         self.assertLess(small["axes"][0]["maximum"], 21)
         self.assertGreater(small["axes"][1]["minimum"], 0)
         gate["bounds"] = [30, 31]
@@ -128,6 +132,48 @@ class DesktopTests(unittest.TestCase):
         empty = self.session.execute("render", doc)
         self.assertEqual(empty["count"], 0)
         self.assertEqual(empty["axes"], self.session.execute("render", dict(doc, fitGate=False))["axes"])
+
+    def test_panel_domains_and_log_edges_are_display_only(self):
+        files = []
+        for i, tail in enumerate((-1e3, -1e8)):
+            path = self.root / f"tail{i}.fcs"
+            data = np.column_stack(([tail, 0, 1e-6, .1, 1., 10., 100., 1e8], np.arange(8)+i))
+            with path.open("wb") as f:
+                flowio.create_fcs(f, data.ravel(), ["FL", "SSC-A"], metadata_dict={"p2r": "65536"})
+            files.append(str(path))
+        doc = dict(self.doc, paths=files, mode="already", fingerprints=[], x="FL", y="SSC-A",
+                   scales={"FL":"log10"}, gates=[dict(id="true", parent="All", kind="rangeX",
+                   x="FL", y="SSC-A", xScale="log10", bounds=[0., 2.])])
+        for scale in ("log10", "wide", "logicle", "asinh", "linear"):
+            doc["scales"]["FL"] = scale
+            view = self.session.execute("render", doc)
+            other = self.session.execute("render", dict(doc, selected=1))
+            for axis, ref in zip(view["axes"], other["axes"]):
+                self.assertEqual((axis["low"], axis["high"]), (ref["low"], ref["high"]))
+            self.assertEqual((ref["low"], ref["high"]), (0., 65536.))
+            for masks in self.session.masks:
+                np.testing.assert_array_equal(np.flatnonzero(masks["true"]), [4,5,6])
+            axis = view["axes"][0]
+            if scale in ("wide", "logicle"):
+                zero = next(t["position"] for t in axis["ticks"] if t["label"] == "0")
+                self.assertLess(zero, .3)
+                self.assertTrue(axis["minorTicks"])
+            if scale != "log10":
+                continue
+            self.assertEqual(axis["minimum"], 1.)
+            self.assertIn("10²", [t["label"] for t in axis["ticks"]])
+            self.assertTrue(any(abs(u*axis["high"]-np.log10(2)) < 1e-10 for u in axis["minorTicks"]))
+            self.assertEqual((view["piled"], view["pointCount"], sum(view["histogram"])), (5, 8, 8))
+            np.testing.assert_array_equal(self.points()[:5, 0], 0)
+            self.assertEqual(self.points()[-1, 0], 1)
+            manual = self.session.execute("render", dict(doc, ranges={"FL":[.01,1e3]}))
+            np.testing.assert_array_equal(self.points()[:3, 0], 0)
+            self.assertGreater(self.points()[3, 0], 0)
+            full = self.session.execute("render", dict(doc, fullRange=True))
+            self.assertLess(full["axes"][0]["low"], -5)
+            self.assertEqual(full["piled"], 2)
+            self.assertEqual(view["samples"], manual["samples"])
+            self.assertEqual(view["samples"], full["samples"])
 
     def test_preview_commit_export(self):
         gates = json.loads((Path(__file__).resolve().parents[1] / "examples/plan.json").read_text())["gates"]
@@ -159,7 +205,8 @@ class DesktopTests(unittest.TestCase):
         self.doc.update(x="FITC-A", y="PE-A")
         self.doc["scales"].update({"FITC-A": "log10", "PE-A": "log10"})
         frame = self.session.execute("render", self.doc)
-        self.assertEqual((frame["count"], frame["pointCount"], sum(frame["histogram"])), (6, 1, 2))
+        self.assertEqual((frame["count"], frame["pointCount"], sum(frame["histogram"])), (6, 6, 6))
+        self.assertEqual((frame["piled"], frame["histogramPiled"]), (5, 4))
         self.assertEqual(len(frame["histogram"]), 256)
         self.doc["gates"] = [dict(id="positive", parent="All", x="FITC-A", y="PE-A",
                                    kind="rangeX", xScale="log10", bounds=[0, 2])]
@@ -167,7 +214,8 @@ class DesktopTests(unittest.TestCase):
         self.doc["scales"]["FITC-A"] = "logicle"
         self.doc["ranges"] = {"FITC-A": [20, 100]}
         frame = self.session.execute("render", self.doc)
-        self.assertEqual((frame["count"], frame["pointCount"], sum(frame["histogram"])), (2, 0, 0))
+        self.assertEqual((frame["count"], frame["pointCount"], sum(frame["histogram"])), (2, 2, 2))
+        self.assertEqual(frame["histogram"][0], 2)
         for masks in self.session.masks:
             np.testing.assert_array_equal(np.flatnonzero(masks["positive"]), [2, 3])
         cache = self.session.columns.cache_info()

@@ -134,7 +134,8 @@ struct PopulationResults: View {
                         Menu {
                             ForEach((m.project.embeddings ?? []).indices,id:\.self) {i in
                                 let item = m.project.embeddings![i]
-                                Button("UMAP \(i+1) · \(m.gateLabel(item.options.parent)) · \(item.details.count.formatted())") {
+                                Button("UMAP \(i+1) · \(m.gateLabel(item.options.parent)) · \(item.details.count.formatted())" +
+                                       (item.current(m.project) ? "" : m.tr(" · Historical"," · 历史"))) {
                                     m.refreshPopulation(map:item.id)
                                 }
                             }
@@ -144,7 +145,12 @@ struct PopulationResults: View {
                         Text((f.groups.isEmpty ? "" : link.highlighted.formatted()+" / ")+link.mapped.formatted())
                             .supporting().monospacedDigit().help(m.tr("Matched coordinates","有匹配坐标的事件数"))
                     }.frame(height:26)
-                    bitmap(link.embedding,m.tr("No matched events","没有匹配的坐标"))
+                    if let map = m.project.embeddings?[index], !map.current(m.project) {
+                        VStack {
+                            Text(m.tr("Historical UMAP","历史 UMAP")).foregroundStyle(.orange)
+                            RecomputeMapButton(m:m,run:map)
+                        }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                    } else { bitmap(link.embedding,m.tr("No matched events","没有匹配的坐标")) }
                 }.frame(maxWidth:.infinity)
                 Divider()
             }

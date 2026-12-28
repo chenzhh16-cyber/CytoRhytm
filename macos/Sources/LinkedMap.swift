@@ -11,6 +11,21 @@ struct LinkedMap {
     let normalized: [SIMD2<Float>]
     let left, right: CGImage
     let counts, totals: [Int:Int]
+    let sampleGroups:[String]
+    func includes(_ tube:Int) -> Bool {filter.includes(tube,names:sampleGroups)}
+    static func groupColors(_ names:[String]) -> [String:UInt32] {
+        var colors:[String:UInt32] = ["":0x89959e]
+        for name in Set(names).sorted() where !name.isEmpty {colors[name] = clusterColor(colors.count)}
+        return colors
+    }
+    func groupCounts(for name:String, visibleOnly:Bool = false) -> (selected:Int, fitted:Int) {
+        var selected = 0, fitted = 0
+        for i in totals.keys where sampleGroups[i] == name && (!visibleOnly || includes(i)) {
+            selected += counts[i] ?? 0
+            fitted += totals[i] ?? 0
+        }
+        return (selected,fitted)
+    }
     let highlighting: Bool
     let outside: Int
     let clusterIDs: [Int]
@@ -92,7 +107,7 @@ struct LinkedMap {
                 source.withUnsafeBytes { raw in
                     let v = raw.bindMemory(to:Float.self)
                     for i in normalized.indices {
-                        if let tube = filter.tube, Int(ids[2*i]) != tube { continue }
+                        if !includes(Int(ids[2*i])) { continue }
                         let p = original ? SIMD2<Float>(v[4*i],v[4*i+1]) : normalized[i]
                         if x.contains(p.x), y.contains(p.y) { marked[i] = 1 }
                     }
@@ -132,7 +147,9 @@ struct LinkedMap {
         }
     }
     static func render(index: Int, run: Embedding, filter: MapFilter, rows: LinkedRows, clusters: [Int],
-                       normalized: [SIMD2<Float>], groups:Set<Int>? = nil) throws -> LinkedMap {
+                       normalized: [SIMD2<Float>], groups:Set<Int>? = nil, sampleGroups:[String]) throws -> LinkedMap {
+        let colors = groupColors(sampleGroups)
+        let groupPalette = sampleGroups.map{colors[$0]!}
         var a = [UInt32](repeating:0xffffff,count:size*size), b = a
         var counts = [Int:Int](), totals = [Int:Int]()
         var groupCounts = [Int:Int](), groupTotals = [Int:Int]()
@@ -149,7 +166,7 @@ struct LinkedMap {
                         (filter.gate == nil ? run.selection?[i] == 1 : v[4*i+3] == 1)
                     totals[tube,default:0] += 1
                     if selected { counts[tube,default:0] += 1 }
-                    if let only = filter.tube, only != tube { continue }
+                    if !filter.includes(tube,names:sampleGroups) { continue }
                     if !clusters.isEmpty {
                         groupTotals[clusters[i],default:0] += 1
                         if selected {groupCounts[clusters[i],default:0] += 1}
@@ -158,6 +175,7 @@ struct LinkedMap {
                     let color: UInt32
                     if dim { color = 0xdce2e4 }
                     else if filter.color == MapFilter.byCluster, !clusters.isEmpty {color = clusterColor(clusters[i])}
+                    else if filter.color == MapFilter.byGroup {color = groupPalette[tube]}
                     else if filter.color.isEmpty { color = tubes[tube % tubes.count] }
                     else { color = gradient[min(gradient.count-1,max(0,Int(v[4*i+2]*Float(gradient.count))))] }
                     let p = normalized[i]
@@ -170,7 +188,7 @@ struct LinkedMap {
         }
         return try LinkedMap(index:index,filter:filter,rows:rows,normalized:normalized,
                              left:bitmap(a),right:bitmap(b),counts:counts,totals:totals,
-                             highlighting:highlight,outside:outside,clusterIDs:clusters,
+                             sampleGroups:sampleGroups,highlighting:highlight,outside:outside,clusterIDs:clusters,
                              groupCounts:groupCounts,groupTotals:groupTotals)
     }
 }

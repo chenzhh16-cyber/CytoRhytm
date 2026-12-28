@@ -6,11 +6,12 @@ dest=build
 optimization=(-O -whole-module-optimization)
 case "$mode" in
   --test) name="BridgeTest"; sources=(macos/Sources/Model.swift macos/Sources/Bridge.swift macos/Tests/Smoke.swift) ;;
+  --map-test) name="MapTest"; sources=(-D MAPTEST macos/Sources/*.swift macos/Tests/Maps.swift); optimization=(-Onone -whole-module-optimization) ;;
   --swift) name=CytoRhytm; sources=(macos/Sources/*.swift) ;;
   --release) name=CytoRhytm; dest=build/direct; sources=(macos/Sources/*.swift) ;;
   --ui-test) name=WorkspaceTest; sources=(-D UITEST macos/Sources/*.swift macos/Tests/Window.swift) ;;
   "") bash macos/build-worker.sh; name=CytoRhytm; sources=(macos/Sources/*.swift) ;;
-  *) echo "Usage: bash macos/build.sh [--swift|--test|--ui-test|--release]" >&2; exit 2 ;;
+  *) echo "Usage: bash macos/build.sh [--swift|--test|--map-test|--ui-test|--release]" >&2; exit 2 ;;
 esac
 stage=$(mktemp -d "${TMPDIR:-/tmp}/cytorhytm-build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT

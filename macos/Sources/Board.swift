@@ -5,6 +5,7 @@ struct BoardTile {
     let bins: [Int]?
     let axes: [Domain]
     let count, visible: Int
+    var piled = 0
     var additional = [BoardTile]()
     var mapCounts:MapCounts?
 }
@@ -17,7 +18,7 @@ extension Workspace {
         case .gating: return tr("Gating","圈门")
         case .compensation: return tr("Compensation","补偿")
         case .umap: return "UMAP"
-        case .clusters: return tr("Explore","群体探索")
+        case .clusters: return tr("Populations","分群")
         case .statistics: return tr("Statistics","统计")
         case .cycle: return tr("Cell cycle","细胞周期")
         }
@@ -55,6 +56,7 @@ struct BoardView: View {
                 Text(m.tr("Samples","样本")).sectionHeading()
                 Text(m.project.paths.count.formatted()).supporting()
                 Spacer()
+                if let frame = m.frame {SampleGroupsButton(m:m,frame:frame).labelStyle(.iconOnly).help(m.tr("Sample groups","样本分组"))}
                 Button(m.tr("Add all","全部加入")) { m.place(Array(m.project.paths.indices)) }
                     .buttonStyle(.plain).foregroundStyle(Theme.green)
             }.padding(.horizontal,6).frame(height:25)
@@ -163,7 +165,7 @@ struct BoardCard: View {
                         .frame(maxWidth:.infinity,minHeight:130)
                 } else if let tile = m.tiles[i] {
                     Text(m.gateLabel(m.project.focus) + " · " + tile.count.formatted() +
-                        (tile.visible < tile.count ? m.tr(" · \(tile.visible) shown"," · 显示 \(tile.visible)") : ""))
+                        (tile.piled > 0 ? m.tr(" · \(tile.piled) on edges"," · 贴边 \(tile.piled)") : ""))
                         .supporting().monospacedDigit()
                     ZStack {
                         if let bins = tile.bins { HistogramPlot(series:HistogramSeries(bins,mode:m.project.histogramMode ?? .count,total:tile.count),miniature:true) }

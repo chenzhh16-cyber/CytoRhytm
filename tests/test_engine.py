@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from unittest.mock import patch
+from flowio import FlowData
 from flowutils import transforms
 import numpy as np
 
@@ -56,11 +58,43 @@ class EngineTest(unittest.TestCase):
         np.testing.assert_array_equal(scaled.raw, sample.raw)
         np.testing.assert_array_equal(scaled.acquired[:, 2], sample.raw[:, 2] / 2)
 
+    def test_float_and_double_snapshots_match_flowio(self):
+        data = self.a.read_bytes()
+        start, stop = int(data[26:34]), int(data[34:42])
+        header = data[:start].replace(b"$P3G/1.0", b"$P3G/2.5").replace(b"$P1E/0,0", b"$P1E/4,1")
+        path = self.src / "precision.fcs"
+        for kind, width in (("F",4), ("D",8), ("I",4)):
+            for order in ("<", ">"):
+                for mapped in (False, True):
+                    with self.subTest(kind=kind, order=order, mapped=mapped):
+                        dtype = order + ("u" if kind == "I" else "f") + str(width)
+                        values = (np.arange(30) * 1048577 if kind == "I" else np.linspace(-5, 1e4, 30))
+                        payload = values.astype(dtype).tobytes()
+                        end = start + len(payload) - 1
+                        text = header.replace(b"$DATATYPE/F", b"$DATATYPE/" + kind.encode())
+                        if order == ">":
+                            text = text.replace(b"1,2,3,4", b"4,3,2,1")
+                        if width == 8:
+                            text = text.replace(b"B/32/", b"B/64/")
+                            text = text.replace(f"$ENDDATA/{stop}".encode(), f"$ENDDATA/{end}".encode())
+                            text = text[:34] + f"{end:8}".encode() + text[42:]
+                        original = text + payload + b"trailing padding"
+                        path.write_bytes(original)
+                        expected = FlowData(path)
+                        with patch("engine.fcs.MAP_BYTES", 1 if mapped else 1 << 30):
+                            result = read_sample(path)
+                        self.assertEqual(result.raw.tobytes(), expected.as_array(False).tobytes())
+                        self.assertEqual(result.acquired.tobytes(), expected.as_array(True).tobytes())
+                        self.assertEqual(result.fingerprint, sha256(original).hexdigest())
+                        self.assertEqual(path.read_bytes(), original)
+                        self.assertFalse(result.acquired.flags.writeable)
+
     def test_versions_truncated_nonfinite_and_multidataset(self):
         file30 = self.patch_file(b"FCS3.1", b"FCS3.0")
         self.assertEqual(read_sample(file30).version, "3.0")
         for before, after in [(b"FCS3.1", b"FCS2.0"), (b"$TOT/6", b"$TOT/5"),
-                              (b"$NEXTDATA/0", b"$NEXTDATA/1"), (b"1,2,3,4", b"1,2,4,3")]:
+                              (b"$PAR/5", b"$PAR/4"), (b"$NEXTDATA/0", b"$NEXTDATA/1"),
+                              (b"1,2,3,4", b"1,2,4,3")]:
             with self.subTest(after=after), self.assertRaises(AnalysisError):
                 read_sample(self.patch_file(before, after))
         file30.write_bytes(self.a.read_bytes()[:-20])

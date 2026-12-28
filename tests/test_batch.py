@@ -53,6 +53,23 @@ class BatchTests(TestCase):
             self.assertEqual(session.execute("render",self.doc)["count"], 6)
             self.assertEqual(read.call_count,1)
 
+    def test_batch_append_returns_only_new_tubes_in_source_order(self):
+        session = Session(self.root)
+        seed = dict(self.doc, paths=self.paths[:1], fingerprints=self.doc["fingerprints"][:1])
+        session.execute("render", seed)
+        prior = session.masks[0]
+        third = self.root / "third.fcs"
+        third.write_bytes(Path(self.paths[1]).read_bytes() + b"padding")
+        doc = dict(seed, paths=[self.paths[0], str(third), self.paths[1]])
+        result = session.dispatch(dict(protocol=2, command="appendBatch", project=doc))
+        self.assertEqual([s["file"] for s in result["samples"]], [third.name, Path(self.paths[1]).name])
+        self.assertIs(session.masks[0], prior)
+        self.assertEqual(result["samples"], Session(self.root).execute("render", doc)["samples"][1:])
+        invalid = dict(doc, paths=[self.paths[0], str(third), self.paths[0]])
+        with self.assertRaisesRegex(AnalysisError, "重复样本"):
+            session.execute("appendBatch", invalid)
+        self.assertEqual(result["samples"], session.execute("render", doc)["samples"][1:])
+
     def test_adjustment_preview_commit_reset_and_permutation(self):
         self.doc.update(schema=3,x="FITC-A",y="PE-A")
         before = self.session.prepared[0].corrected.copy()
@@ -204,7 +221,7 @@ class BatchTests(TestCase):
         doc["exclusions"] = {doc["fingerprints"][0]:dict(intervals=[[1,100],[4000,4000]])}
         self.assertEqual(self.session.execute("render",doc)["count"],3899)
 
-    def test_ranges_only_change_visibility(self):
+    def test_ranges_only_change_display(self):
         doc = json.loads(demo(self.root/"demo",(4000,4000)).read_text())
         doc.update(focus="Region A",x="Blue-A",y="Red-A")
         doc["scales"]["Blue-A"] = "wide"
@@ -217,8 +234,9 @@ class BatchTests(TestCase):
             self.assertGreaterEqual(axis["rail"][-1], axis["maximum"]-1e-6)
         self.assertEqual(fit["samples"],full["samples"])
         self.assertEqual(full["pointCount"],full["count"])
-        self.assertLess(fit["pointCount"],full["pointCount"])
-        self.assertLess(fit["axes"][0]["high"]-fit["axes"][0]["low"],full["axes"][0]["high"]-full["axes"][0]["low"])
+        self.assertEqual(fit["pointCount"],full["pointCount"])
+        self.assertNotEqual(fit["axes"],full["axes"])
+        self.assertEqual(full["piled"],0)
 
     def test_only_modified_tube_recomputes_and_matrix_invalidates_all(self):
         from engine.statistics import channel_stats

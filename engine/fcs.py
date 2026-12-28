@@ -3,7 +3,9 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 import re
-from copy import copy
+from contextlib import nullcontext
+from threading import Lock
+import os
 import mmap
 import shutil
 import tempfile
@@ -99,32 +101,111 @@ def backing_store(size):
     return None
 
 
-def mapped_array(stream, shape):
+def mapped_array(stream, shape, *, order="C", access=mmap.ACCESS_READ):
     stream.flush()
-    view = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
-    return np.ndarray(shape, dtype=np.float64, buffer=view)
+    view = mmap.mmap(stream.fileno(), 0, access=access)
+    return np.ndarray(shape, dtype=np.float64, buffer=view, order=order)
 
 
-def event_matrix(f, preprocess):
+# FlowIO 1.4 closes its input. Share the open file description, then rewind
+# our handle. Serialize the process-wide warning filter, not the DATA scan.
+_flow_lock = Lock()
+
+
+def _flow(stream, only_text):
+    with _flow_lock, warnings.catch_warnings(), os.fdopen(os.dup(stream.fileno()), "rb") as source:
+        warnings.simplefilter("error", UserWarning)
+        return FlowData(source, only_text=only_text)
+
+
+def _blocks(stream, f, digest):
+    """Hash every byte, including any padding and ANALYSIS after DATA."""
+    start = int(f.text["begindata"])
+    size = int(f.text["enddata"]) - start + 1
+    order = {"1,2": "<", "1,2,3,4": "<", "2,1": ">", "4,3,2,1": ">"}.get(f.text["byteord"])
+    kind = f.data_type.upper()
+    width = f.channel_count * (4 if kind == "F" else 8)
+    rows = max(1, (4 << 20) // (8 * f.channel_count))
+    # Delegate integer bit masking and nonstandard offset diagnostics to FlowIO.
+    if kind == "I" or not order or start < 0 or size != width * f.event_count:
+        f = _flow(stream, False)
+        if len(f.events) != f.channel_count * f.event_count:
+            raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
+        stream.seek(0)
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+        for i in range(0, len(f.events), rows * f.channel_count):
+            yield np.asarray(f.events[i:i + rows * f.channel_count], dtype=float).reshape(-1, f.channel_count)
+        return
+    dtype = np.dtype(order + ("f4" if kind == "F" else "f8"))
+    stream.seek(0)
+    while start:
+        block = stream.read(min(start, 1 << 20))
+        if not block:
+            raise EOFError()
+        digest.update(block)
+        start -= len(block)
+    for first in range(0, f.event_count, rows):
+        n = min(rows, f.event_count - first)
+        block = stream.read(n * width)
+        if len(block) != n * width:
+            raise EOFError()
+        digest.update(block)
+        yield np.frombuffer(block, dtype=dtype).reshape(n, f.channel_count)
+    for block in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(block)
+
+
+def event_matrices(stream, f, channels, step, digest):
     shape = (f.event_count, f.channel_count)
-    store = backing_store(f.event_count * f.channel_count * 8)
-    if store is None:
-        result = f.as_array(preprocess=preprocess)
-        if not np.isfinite(result).all():
-            raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
-        return result
-    # Keep FlowIO's integer decoding and exact gain/log/time preprocessing.
-    # Hashing, decoding and validation still cover every row on first import.
-    with store:
-        block = copy(f)
-        width = max(1, (4 << 20) // (8*f.channel_count)) * f.channel_count
-        for start in range(0, len(f.events), width):
-            block.events = f.events[start:start+width]
-            data = block.as_array(preprocess=preprocess)
-            if not np.isfinite(data).all():
+    changed = [i for i, c in enumerate(channels) if c.gain not in (0, 1) or
+               c.amplification[0] > 0 or (i == f.time_index and step not in (None, 1))]
+    size = f.event_count * f.channel_count * 8
+    if size > f.file_size * 8:
+        raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
+    # A column-major snapshot keeps private copy-on-write pages confined to
+    # scaled columns. Never map the source, or write a second acquired file.
+    with backing_store(size) or nullcontext() as store:
+        if store is None:
+            raw = np.empty(shape, dtype=float)
+        first = 0
+        for block in _blocks(stream, f, digest):
+            if not np.isfinite(block).all():
                 raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
-            store.write(memoryview(data).cast("B"))
-        return mapped_array(store, shape)
+            if store is None:
+                raw[first:first+len(block)] = block
+            elif changed:
+                columns = np.ascontiguousarray(block.T, dtype=float)
+                for j, col in enumerate(columns):
+                    store.seek((j * f.event_count + first) * 8)
+                    store.write(memoryview(col).cast("B"))
+            else:
+                store.write(memoryview(np.asarray(block, dtype=float)).cast("B"))
+            first += len(block)
+        if first != f.event_count:
+            raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
+        if store is not None:
+            raw = mapped_array(store, shape, order="F" if changed else "C")
+        raw.setflags(write=False)
+        if not changed:
+            return raw, raw
+        acquired = (mapped_array(store, shape, order="F", access=mmap.ACCESS_COPY)
+                    if store is not None else raw.copy())
+    # Same operation order and float64 intermediates as FlowIO.as_array(True).
+    for i in changed:
+        c = channels[i]
+        col = acquired[:, i]
+        if i == f.time_index and step is not None:
+            col *= step
+        decades, log0 = c.amplification
+        if decades > 0:
+            col[:] = (10 ** (decades * col / c.value_range)) * log0
+        if c.gain not in (0, 1):
+            col /= c.gain
+        if not np.isfinite(col).all():
+            raise AnalysisError("数据存在非有限数值，未删除或替换任何事件")
+    acquired.setflags(write=False)
+    return raw, acquired
 
 
 def freeze_correction(data):
@@ -139,36 +220,29 @@ def freeze_correction(data):
 
 
 def _read(path: Path):
-    with path.open("rb") as stream:
+    with path.open("rb", buffering=0) as stream:
         header = stream.read(58)
         if len(header) < 58 or header[:6] not in (b"FCS3.0", b"FCS3.1"):
             raise AnalysisError("需要 FCS 3.0 或 3.1 单数据集文件")
         if header[10:18].strip() and int(header[10:18]) < 58:
             raise AnalysisError("TEXT 起始位置无效")
-        stream.seek(0)
+        before = os.fstat(stream.fileno())
+        f = _flow(stream, True)
+        if f.text["mode"].upper() != "L" or f.data_type.upper() not in ("F", "D", "I"):
+            raise AnalysisError("仅支持列表模式的 F、D、I 数据")
+        if f.channel_count < 1 or f.event_count < 0:
+            raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
+        channels = _channels(f)
+        time_value = f.text.get("timestep", "").strip()
+        step = float(time_value) if time_value else None
+        if step is not None and (not np.isfinite(step) or step <= 0):
+            raise AnalysisError("$TIMESTEP 必须为正数")
         digest = sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-        stream.seek(0)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", UserWarning)
-            f = FlowData(stream)
-    if f.text["mode"].upper() != "L" or f.data_type.upper() not in ("F", "D", "I"):
-        raise AnalysisError("仅支持列表模式的 F、D、I 数据")
-    if f.channel_count < 1 or f.event_count < 0 or len(f.events) != f.channel_count * f.event_count:
-        raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
-    channels = _channels(f)
-    time_value = f.text.get("timestep", "").strip()
-    step = float(time_value) if time_value else None
-    if step is not None and (not np.isfinite(step) or step <= 0):
-        raise AnalysisError("$TIMESTEP 必须为正数")
-    raw = event_matrix(f, False)
-    needs_scaling = (step is not None and f.time_index is not None) or any(
-        c.gain not in (0, 1) or c.amplification[0] > 0 for c in channels
-    )
-    acquired = event_matrix(f, True) if needs_scaling else raw
-    raw.setflags(write=False)
-    acquired.setflags(write=False)
+        raw, acquired = event_matrices(stream, f, channels, step, digest)
+        after = path.stat()
+        if (not os.path.samestat(before, after) or before.st_size != after.st_size or
+                before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+            raise AnalysisError("导入期间原始 FCS 已改变，请重新导入")
     spill = {k: f.text[k] for k in ("spillover", "spill") if k in f.text}
     return Sample(path.name, digest.hexdigest(), f.version, channels, step, spill, raw, acquired)
 

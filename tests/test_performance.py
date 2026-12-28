@@ -11,6 +11,7 @@ import numpy as np
 
 from engine import gates, som, statistics
 from engine.cache import ColumnCache
+from flowio import FlowData
 from engine.clustering import ClusterInput, flowsom
 from engine.desktop import Session
 from engine.fcs import AnalysisError, read_sample
@@ -170,6 +171,38 @@ class IncrementalTests(unittest.TestCase):
                     self.assertIsInstance(b.base,mmap.mmap)
                     self.assertFalse(b.flags.writeable)
                     self.assertEqual(a.tobytes(), b.tobytes())
+
+    def test_multiblock_single_store(self):
+        from engine import fcs
+        doc = json.loads(create(self.folder/"large", (115000,), with_time=True).read_text())
+        path = Path(doc["paths"][0])
+        expected = FlowData(path)
+        with patch("engine.fcs.MAP_BYTES", 1), patch("engine.fcs.backing_store", wraps=fcs.backing_store) as store:
+            sample = read_sample(path)
+        self.assertEqual(store.call_count, 1)
+        self.assertEqual(sample.fingerprint, doc["fingerprints"][0])
+        np.testing.assert_array_equal(sample.raw, expected.as_array(False))
+        np.testing.assert_array_equal(sample.acquired, expected.as_array(True))
+
+    def test_child_subset_cached_columns_and_time_edge(self):
+        parent = dict(id="tiny", kind="rangeX", x="Time", y="SSC-A", bounds=[.001, .0105])
+        child = dict(id="subset", parent="tiny", kind="rectangle", x="Blue-A", y="Red-A",
+                     bounds=[-1., .6, -1., .6])
+        edge = dict(id="clock", parent="tiny", kind="rangeX", x="Time", y="SSC-A",
+                    wspTimeEdge=True, bounds=[0., .005])
+        doc = dict(self.doc, gates=[parent, child, edge])
+        self.s.columns(1, "Blue-A", "logicle")
+        with patch("engine.gates._inside", wraps=gates._inside) as inside, \
+             patch("engine.gates.gate_column", wraps=gates.gate_column) as transform:
+            self.s.execute("render", doc)
+        lengths = [(c.args[0]["id"], len(c.args[1])) for c in inside.call_args_list]
+        self.assertEqual(lengths.count(("subset", 10)), 2)
+        self.assertIn(("clock", 21315), lengths)
+        self.assertFalse(any(c.args[0] is self.s.prepared[1] and c.args[1] == "Blue-A"
+                             for c in transform.call_args_list))
+        for i, prepared in enumerate(self.s.prepared):
+            full = gates.populations(prepared, [dict(self.s.rules[i][1],parent="All")])
+            np.testing.assert_array_equal(self.s.masks[i]["subset"], full["subset"] & self.s.masks[i]["tiny"])
 
     def test_channel_cache_bound(self):
         lookup = ColumnCache(lambda i,n,s: (np.arange(n,dtype=float),None),budget=8192)

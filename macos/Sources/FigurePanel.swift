@@ -18,6 +18,7 @@ struct FigurePanel:View {
     var preview:BoardTile?
     private var tile:BoardTile? {preview ?? m.layouts[item.id]}
     private var mode:HistogramMode {item.mode ?? .count}
+    private var fontScale:Double {m.project.currentLayout.fontScale}
     private var legend:[MapKey] {
         if let map = item.map,let run = m.project.embeddings?.first(where:{$0.id == map.run}) {
             if let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
@@ -27,7 +28,13 @@ struct FigurePanel:View {
                 }
             }
             if map.gradient {return []}
-            return run.options.indices.filter{map.filter.tube == nil || map.filter.tube == $0}.map { i in
+            let names = m.project.groupNames
+            let indices = run.options.indices.filter{map.filter.includes($0,names:names)}
+            if map.filter.color == MapFilter.byGroup {
+                let colors = LinkedMap.groupColors(names)
+                return Set(indices.map{names[$0]}).sorted().map {MapKey(label:m.groupLabel($0),color:colors[$0]!)}
+            }
+            return indices.map { i in
                 MapKey(label:frame.samples[i].label,color:LinkedMap.tubes[i % LinkedMap.tubes.count])
             }
         }
@@ -38,57 +45,92 @@ struct FigurePanel:View {
     }
     private func key(_ keys:[MapKey]) -> some View {
         let columns = item.legendColumns
-        return VStack(spacing:2) {
-            ForEach(0..<((keys.count+columns-1)/columns),id:\.self) { i in
-                HStack(spacing:6) {
-                    ForEach(0..<columns,id:\.self) { j in
-                        let k = i*columns+j
-                        if k < keys.count {
-                            HStack(spacing:5) {
-                                Circle().fill(Color(plotRGB:keys[k].color)).frame(width:8,height:8)
-                                Text(keys[k].label).lineLimit(1).truncationMode(.middle).help(keys[k].label)
-                            }.frame(maxWidth:.infinity,alignment:.leading)
-                        } else {Color.clear.frame(maxWidth:.infinity)}
+        let s = fontScale
+        let legendFont = item.style?.legendSize ?? (12 * s)
+        return Group {
+            if item.style?.showLegend != false {
+                VStack(spacing:2) {
+                    ForEach(0..<((keys.count+columns-1)/columns),id:\.self) { i in
+                        HStack(spacing:6) {
+                            ForEach(0..<columns,id:\.self) { j in
+                                let k = i*columns+j
+                                if k < keys.count {
+                                    HStack(spacing:5) {
+                                        Circle().fill(Color(plotRGB:keys[k].color)).frame(width:8,height:8)
+                                        Text(keys[k].label).lineLimit(1).truncationMode(.middle).help(keys[k].label)
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                } else {Color.clear.frame(maxWidth:.infinity)}
+                            }
+                        }.frame(height:ceil(legendFont * 1.5))
                     }
-                }.frame(height:18)
+                }.font(.system(size:legendFont)).padding(.leading,56 + max(0,(s-1)*18))
             }
-        }.font(.system(size:12)).padding(.leading,56)
+        }
     }
     private func heading(_ title:String,_ detail:String) -> some View {
-        VStack(alignment:.leading,spacing:5) {
-            Text(title).font(.system(size:14,weight:.semibold)).padding(.trailing,32).help(title)
-            Text(detail).supporting().help(detail)
+        let st = item.style
+        let titleFont = st?.titleSize ?? (14 * fontScale)
+        let subFont = st?.subtitleSize ?? (11.5 * fontScale)
+        let shownTitle = st?.customTitle ?? title
+        return VStack(alignment:.leading,spacing:5) {
+            if st?.showTitle != false {
+                Text(shownTitle).font(.system(size:titleFont,weight:.semibold)).padding(.trailing,32).help(shownTitle)
+            }
+            if st?.showSubtitle != false {
+                Text(detail).font(.system(size:subFont)).foregroundStyle(Theme.muted).help(detail)
+            }
         }.lineLimit(1).truncationMode(.middle)
     }
     private func axes(_ figure:some View,_ x:Domain,_ y:Domain) -> some View {
-        figure.aspectRatio(1,contentMode:.fit).clipped().border(Theme.border)
-            .padding(.leading,56).padding(.trailing,14).padding(.top,7).padding(.bottom,36)
+        let st = item.style
+        let s = max(fontScale, max((st?.tickSize ?? 10)/10.0, (st?.axisTitleSize ?? 11)/11.0))
+        let left = 56.0 + max(0,(s - 1.0) * 18.0)
+        let bottom = 36.0 + max(0,(s - 1.0) * 14.0)
+        return figure.aspectRatio(1,contentMode:.fit).clipped()
+            .border(st?.showBorder == false ? Color.clear : Theme.border)
+            .padding(.leading,left).padding(.trailing,14).padding(.top,7).padding(.bottom,bottom)
             .overlay {
-                FigureAxes(x:x,y:y,xLabel:m.label(item.x),yLabel:item.histogram ? mode.title(m) : m.label(item.y))
+                FigureAxes(x:x,y:y,xLabel:m.label(item.x),yLabel:item.histogram ? mode.title(m) : m.label(item.y),fontScale:fontScale,style:st)
             }
     }
     private func ordinary(_ doc:Project,_ tile:BoardTile) -> some View {
         let sample = frame.samples[doc.selected]
         let stat = sample.stats.first{$0.id == item.gate}
         let series = tile.bins.map{HistogramSeries($0,mode:mode,total:tile.count)}
+        let st = item.style
+        let gateFont = st?.gateLabelSize ?? (10.0 * fontScale)
+        let lineWidth = st?.gateLineWidth ?? 1.3
+        let gateColor = st?.gateColor.map { Color(plotRGB:$0) } ?? Theme.ink
+        let showGates = st?.showGates ?? true
+        let showName = st?.showGateName ?? true
+        let showPct = st?.showGatePercent ?? true
+        let showCount = st?.showGateCount ?? false
+        let opaque = st?.gateLabelOpaque ?? true
         return VStack(alignment:.leading,spacing:5) {
             heading(sample.label,m.gateLabel(item.gate)+"  ·  "+tile.count.formatted()+"  ·  "+percent(stat?.pct_parent))
             axes(ZStack {
                 Color.white
                 if let series {HistogramPlot(series:series,miniature:true)}
                 else if let image = tile.image {Image(decorative:image,scale:1).resizable()}
-                Canvas { ctx,size in
-                    var boxes = [CGRect]()
-                    for gate in doc.activeGates.compactMap(doc.visibleGate) {
-                        let shape = GateOutline(gate,axes:tile.axes,size:size)
-                        ctx.stroke(shape.path,with:.color(Theme.ink),lineWidth:1.3)
-                        let share = sample.stats.first{$0.id == gate.id}?.pct_parent
-                        let label = gate.id + "  " + percent(share)
-                        let box = shape.labelRect(label,size:size,avoiding:boxes)
-                        boxes.append(box)
-                        ctx.fill(Path(box),with:.color(.white.opacity(0.86)))
-                        ctx.draw(Text(label).font(.system(size:10,weight:.medium)).foregroundColor(Theme.ink),
-                                 in:box.insetBy(dx:4,dy:2))
+                if showGates {
+                    Canvas { ctx,size in
+                        var boxes = [CGRect]()
+                        for gate in doc.activeGates.compactMap(doc.visibleGate) {
+                            let shape = GateOutline(gate,axes:tile.axes,size:size)
+                            ctx.stroke(shape.path,with:.color(gateColor),lineWidth:lineWidth)
+                            let gStat = sample.stats.first{$0.id == gate.id}
+                            var parts = [String]()
+                            if showName { parts.append(gate.id) }
+                            if showPct { parts.append(percent(gStat?.pct_parent)) }
+                            if showCount, let c = gStat?.count { parts.append(c.formatted()) }
+                            let label = parts.joined(separator:"  ")
+                            guard !label.isEmpty else { continue }
+                            let box = shape.labelRect(label,size:size,avoiding:boxes,fontSize:gateFont)
+                            boxes.append(box)
+                            if opaque { ctx.fill(Path(box),with:.color(.white.opacity(0.86))) }
+                            ctx.draw(Text(label).font(.system(size:gateFont,weight:.medium)).foregroundColor(gateColor),
+                                     in:box.insetBy(dx:4,dy:2))
+                        }
                     }
                 }
             },tile.axes[0],series?.axis ?? tile.axes[1])
@@ -120,6 +162,7 @@ struct FigurePanel:View {
     }
     private func mapDetails(_ map:MapSource,_ run:Embedding,_ tile:BoardTile) -> String {
         var parts = [run.details.count < run.details.available ? m.tr("Preview","抽样") : m.tr("Full","全量"),tile.count.formatted()]
+        if !run.current(m.project) {parts.insert(m.tr("Historical coordinates","历史坐标"),at:0)}
         if map.gateOnly == true,let tube = map.filter.tube,
            let total = frame.samples[tube].stats.first(where:{$0.id == map.filter.gate})?.count {
             parts[1] += " / "+total.formatted()+m.tr(" mapped"," 有坐标")
@@ -140,7 +183,7 @@ struct FigurePanel:View {
     private func mapPanel(_ map:MapSource,_ image:CGImage,_ tile:BoardTile) -> some View {
         VStack(alignment:.leading,spacing:5) {
             if let index = m.project.embeddings?.firstIndex(where:{$0.id == map.run}),let run = m.project.embeddings?[index] {
-                let tube = map.filter.tube.map{frame.samples[$0].label} ?? m.tr("All tubes","全部样本")
+                let tube = map.filter.tube.map{frame.samples[$0].label} ?? map.filter.group.map(m.groupLabel) ?? m.tr("All tubes","全部样本")
                 let population = map.gateOnly == true ? map.filter.gate ?? run.options.parent : run.options.parent
                 heading("UMAP \(index+1)  ·  "+m.gateLabel(population)+"  ·  "+tube,mapDetails(map,run,tile))
             }
@@ -171,10 +214,15 @@ struct FigurePanel:View {
                 else if let style = item.overlay {overlay(style,tile)}
                 else if let doc = item.source(m.project) {ordinary(doc,tile)}
                 if !legend.isEmpty {key(legend)}
-                let outside = ([tile]+tile.additional).reduce(0){$0+$1.count-$1.visible}
+                let outside = ([tile]+tile.additional).reduce(0){$0+$1.piled}
                 if outside > 0 {
-                    Text(m.tr("\(outside.formatted()) outside axes","坐标外 \(outside.formatted()) 个")).supporting().padding(.leading,56)
+                    Text(m.tr("\(outside.formatted()) on edges","贴边显示 \(outside.formatted()) 个")).supporting().padding(.leading,56)
                 }
+            } else if let map = item.map, let run = m.project.embeddings?.first(where:{$0.id == map.run}), !run.current(m.project) {
+                VStack {
+                    Text(m.tr("Historical UMAP","历史 UMAP")).foregroundStyle(.orange)
+                    RecomputeMapButton(m:m,run:run)
+                }.frame(minHeight:110)
             } else if let map = item.map, !map.exists(in:m.project) || m.layoutIssues[item.id] != nil {
                 Text(m.layoutIssues[item.id] ?? m.tr("UMAP source missing. Restore the gate or remove this plot.","UMAP 来源缺失，请恢复原门或移出此图。"))
                     .foregroundStyle(.orange).frame(minHeight:110)

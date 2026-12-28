@@ -48,6 +48,17 @@ class ColumnCache:
         with self.lock:
             return Info(self.hits, self.misses, self.budget, self.size)
 
+    def subset(self, index, name, scale, rows):
+        """Use an existing full column without forcing a full transform on a miss."""
+        key = index, name, scale
+        with self.lock:
+            if key not in self.entries:
+                return None
+            self.hits += 1
+            self.entries.move_to_end(key)
+            col, valid = self.entries[key][0]
+        return col[rows], None if valid is None else valid[rows]
+
     def __call__(self, index, name, scale):
         key = index, name, scale
         with self.lock:

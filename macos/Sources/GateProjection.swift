@@ -67,11 +67,9 @@ extension Project {
         }
         let tree = doc.activeGates
         for (name,_) in doc.orderedTree() {
-            if name == focus { append(doc.gateFigure(name)) }
-            for gate in tree where (gate.parent == name || gate.id == name) && doc.hasPopulation(gate.id) {
+            for gate in tree where gate.parent == name && doc.hasPopulation(gate.id) {
                 append(doc.gateFigure(name,definedBy:gate))
             }
-            if name == "All" && name != focus { append(doc.gateFigure(name)) }
             for page in pages {
                 for item in page.figures where item.overlay == nil && item.sha == fingerprints[i] && item.gate == name {
                     if item.map == nil {append(item)}
@@ -80,6 +78,7 @@ extension Project {
                 }
             }
         }
+        if list.isEmpty { append(doc.gateFigure(doc.hasPopulation(focus) ? focus : "All")) }
         return list
     }
 
@@ -262,7 +261,7 @@ struct GateProjectionChart:View {
 
 extension LinkedMap {
     var selectedTubes:[Int] {
-        counts.keys.filter{(filter.tube == nil || filter.tube == $0) && (counts[$0] ?? 0)>0}.sorted()
+        counts.keys.filter{includes($0) && (counts[$0] ?? 0)>0}.sorted()
     }
 }
 

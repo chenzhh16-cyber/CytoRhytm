@@ -3,11 +3,11 @@ import SwiftUI
 struct WorkbenchHeader: View {
     @ObservedObject var m: Workspace
     @Binding var collapsed: Bool
-    private let analyses: [Panel] = [.compensation,.clusters,.umap,.cycle]
+    private let analyses: [Panel] = [.compensation,.umap,.clusters,.cycle]
     private var projectTitle: String {
         m.savedURL?.deletingPathExtension().lastPathComponent ?? m.tr("Untitled","未命名项目")
     }
-    private var hasRail: Bool { ![Panel.compensation,.clusters,.umap].contains(m.panel) && (m.frame != nil || m.panel == .board) }
+    private var hasRail: Bool { ![Panel.compensation,.umap,.clusters].contains(m.panel) && (m.frame != nil || m.panel == .board) }
     private var brand: some View {
         HStack(spacing:6) {
             Mark().foregroundStyle(Theme.brand).frame(width:24,height:24)

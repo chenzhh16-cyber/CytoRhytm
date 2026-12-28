@@ -5,7 +5,7 @@ import numpy as np
 
 from .analysis import Prepared, fields, number, _transform
 from .fcs import AnalysisError
-from .cache import Masks
+from .cache import Masks, config_key
 from . import polygon
 
 
@@ -177,7 +177,7 @@ def gate_column(prepared, name, transform, *, rows=slice(None)):
     return result, None
 
 
-def populations(prepared: Prepared, gates, *, column=None, exclusion=None, packed=False, previous=None):
+def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusion=None, packed=False, previous=None):
     if not isinstance(gates, list):
         raise AnalysisError("gates 需要按父门在前排列的数组")
     channels = prepared.sample.detectors
@@ -194,20 +194,24 @@ def populations(prepared: Prepared, gates, *, column=None, exclusion=None, packe
 
     @lru_cache(maxsize=4)
     def parent_rows(parent):
+        if packed and masks.records[parent].count >= .75 * masks.n:
+            return None
         mask = masks[parent]
         return np.flatnonzero(mask) if np.count_nonzero(mask) < .75 * len(mask) else None
 
-    @lru_cache(maxsize=8)
-    def scoped_wsp_column(parent, axis, key):
-        return gate_column(prepared, axis, dict(kind="wsp", key=key), rows=parent_rows(parent))
-
+    # Scoped arrays live for this evaluation only. Share them across siblings,
+    # including quadrants, but never key the full-column cache by a row subset.
+    scoped = {}
     def values(axis, transform, parent, rows):
         if rows is None:
             return column(axis, transform) if column else gate_column(prepared, axis, transform)
-        if (isinstance(transform, dict) and transform.get("kind") == "wsp"
-                and len(transform) == 2 and isinstance(transform.get("key"), str)):
-            return scoped_wsp_column(parent, axis, transform["key"])
-        return gate_column(prepared, axis, transform, rows=rows)
+        key = parent, axis, config_key(transform)
+        if key not in scoped:
+            cached = subset(axis, transform, rows) if subset else None
+            if len(scoped) >= 8:
+                scoped.pop(next(iter(scoped)))
+            scoped[key] = cached if cached is not None else gate_column(prepared, axis, transform, rows=rows)
+        return scoped[key]
 
     for rule in gates:
         if not isinstance(rule, dict) or not all(isinstance(rule.get(k), str)
@@ -260,12 +264,8 @@ def populations(prepared: Prepared, gates, *, column=None, exclusion=None, packe
         fields(transforms, axes, "门坐标变换")
         try:
             with np.errstate(over="raise", invalid="raise"):
-                # Only transform potential members of a WSP child. Time gates
-                # need the acquisition start of the entire tube, even in a child.
-                rows = None
-                if (parent != "All" and not rule.get("wspTimeEdge")
-                        and any(isinstance(t, dict) and t.get("kind") == "wsp" for t in transforms.values())):
-                    rows = parent_rows(parent)
+                # The WSP acquisition-start correction needs the entire tube.
+                rows = parent_rows(parent) if parent != "All" and not rule.get("wspTimeEdge") else None
                 (x, vx), (y, vy) = (values(a, transforms.get(a), parent, rows) for a in axes)
                 inside = _inside(rule, x, y, prepared.time_axis)
                 if vx is not None and rule["kind"] != "rangeY":
