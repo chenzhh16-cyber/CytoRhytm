@@ -146,7 +146,7 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4",
         return len(destinations[name])
 
     largest = max(block.stop - block.start for block in blocks)
-    workers = min(len(jobs), worker_budget(largest))
+    workers = worker_budget(largest, len(jobs), transforms=True)
     parallel = workers > 1 and largest >= 4096 and transform in ("logicle", "wide")
     with (ThreadPoolExecutor(workers, thread_name_prefix="feature") if parallel else nullcontext()) as pool:
         done = 0

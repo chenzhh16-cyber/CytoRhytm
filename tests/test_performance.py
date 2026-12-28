@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from engine import gates, som, statistics
+from engine import cache, gates, som, statistics
 from engine.cache import ColumnCache
 from flowio import FlowData
 from engine.clustering import ClusterInput, flowsom
@@ -300,10 +300,40 @@ class IncrementalTests(unittest.TestCase):
         self.assertLessEqual(lookup.cache_info().currsize,8192)
 
 
+class ChannelBudgetTests(unittest.TestCase):
+    def test_memory_and_job_limits_still_apply_on_larger_chips(self):
+        with patch.object(cache, "column_workers", return_value=8), \
+                patch.object(cache.os, "cpu_count", return_value=10), \
+                patch.object(cache, "ram", return_value=16 << 30):
+            self.assertEqual(cache.worker_budget(100_000, 29, transforms=True), 8)
+            self.assertEqual(cache.worker_budget(100_000, 29), 6)
+            self.assertEqual(cache.worker_budget(100_000, 3, transforms=True), 3)
+            self.assertEqual(cache.worker_budget(8_000_000, 29, transforms=True), 2)
+
+
 class NativeTrainingTests(unittest.TestCase):
+    @unittest.skipUnless(som._sums_kernel(), "Build the optional SOM library with bash macos/build-som.sh")
+    def test_native_profile_sums_keep_order_and_reject_invalid_input(self):
+        rng = np.random.default_rng(42)
+        values = rng.standard_normal((5003, 29), dtype=np.float32)
+        labels = rng.integers(0, 9, size=len(values), dtype=np.uint8)
+        totals = rng.normal(size=(10, 29))
+        expected = totals.copy()
+        for rows in (slice(0, 101), slice(101, None)):
+            bins = np.r_[np.arange(10), labels[rows]]
+            for j in range(29):
+                expected[:, j] = np.bincount(bins, weights=np.r_[expected[:, j], values[rows, j]])
+            self.assertTrue(som.accumulate(values[rows], labels[rows], totals))
+            np.testing.assert_array_equal(totals, expected)
+        self.assertFalse(som.accumulate(values[::-1], labels, totals))
+        self.assertFalse(som.accumulate(values, labels.astype(np.int32), totals))
+        labels[-1] = 10
+        self.assertFalse(som.accumulate(values, labels, totals))
+        np.testing.assert_array_equal(totals, expected)
+
     @unittest.skipUnless(som.kernel(), "Build the optional SOM library with bash macos/build-som.sh")
     def test_native_som_exactly_matches_scipy(self):
-        for n,d,side in [(1031,4,5),(2000,17,8),(1100,31,4)]:
+        for n,d,side in [(1031,4,5),(2000,17,8),(1100,31,4),(1041,29,10),(1041,44,20)]:
             v=np.random.default_rng(n).standard_normal((n,d),dtype=np.float32)
             case=ClusterInput(None,v,np.arange(n),tuple(map(str,range(d))),4,5,42,side)
             with patch("engine.som.kernel",return_value=None):

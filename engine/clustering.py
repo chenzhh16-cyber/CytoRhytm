@@ -16,6 +16,7 @@ from scipy.spatial.distance import cdist
 from .analysis import _transform
 from .fcs import AnalysisError, backing_store, mapped_array
 from . import som
+from .som import accumulate
 from .cache import ram, worker_budget
 from .reduction import SEED, gather, integer, read_column, row_blocks, select_rows
 
@@ -530,12 +531,12 @@ def cluster(session, opts, *, progress=None):
                     raise AnalysisError("Invalid cluster assignments")
                 labels[lo:hi] = group
                 sizes += np.bincount(group, minlength=k)
-                # Seed each bin with its previous sum, preserving the original
-                # float64 accumulation order across tube and block boundaries.
-                bins = np.concatenate((np.arange(k), group))
-                for j in range(len(features)):
-                    weights = np.concatenate((sums[:, j], x[:, j]))
-                    sums[:, j] = np.bincount(bins, weights=weights, minlength=k)
+                if not accumulate(x, labels[lo:hi], sums):
+                    # Seed each bin with its previous sum to keep event order.
+                    bins = np.concatenate((np.arange(k), group))
+                    for j in range(len(features)):
+                        weights = np.concatenate((sums[:, j], x[:, j]))
+                        sums[:, j] = np.bincount(bins, weights=weights, minlength=k)
                 for table, other in zip(tables, parts[1:]):
                     ids, _ = nearest(x, other.codes)
                     other_group = other.groups[ids] if som else ids

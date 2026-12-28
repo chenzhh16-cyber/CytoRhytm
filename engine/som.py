@@ -62,7 +62,7 @@ def metal_blocks(mx, values, codes, *, update=False):
 
 
 @lru_cache(maxsize=1)
-def kernel():
+def _library():
     if getattr(sys, "frozen", False):
         path = Path(__file__).with_name("som.dylib")
     else:
@@ -70,13 +70,44 @@ def kernel():
         if not path.is_file() or path.stat().st_mtime < Path(__file__).with_suffix(".c").stat().st_mtime:
             return None
     try:
-        func = ct.CDLL(str(path)).som_steps
+        return ct.CDLL(str(path))
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=1)
+def kernel():
+    try:
+        func = _library().som_steps
     except (OSError, AttributeError):
         return None
     size = ct.c_size_t
     func.argtypes = [ct.c_void_p, size, size, ct.c_void_p, size, ct.c_void_p, size, size, size, size]
     func.restype = ct.c_int
     return func
+
+
+@lru_cache(maxsize=1)
+def _sums_kernel():
+    try:
+        func = _library().cluster_sums
+    except AttributeError:
+        return None
+    func.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p]
+    func.restype = ct.c_int
+    return func
+
+
+def accumulate(values, labels, sums):
+    """Accumulate one contiguous block or leave sums unchanged for NumPy."""
+    fn = _sums_kernel()
+    if (fn is None or values.ndim != 2 or sums.ndim != 2 or values.shape[1] != sums.shape[1]
+            or labels.shape != (len(values),) or labels.dtype != np.uint8
+            or values.dtype != np.float32 or sums.dtype != np.float64 or not sums.flags.writeable
+            or not all(a.flags.c_contiguous and a.flags.aligned for a in (values, labels, sums))
+            or np.may_share_memory(sums, values) or np.may_share_memory(sums, labels)):
+        return False
+    return bool(fn(values.ctypes.data, *values.shape, labels.ctypes.data, len(sums), sums.ctypes.data))
 
 
 def advance(values, codes, side, order, first, steps, radius):

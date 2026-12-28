@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 import os
+import sys
 from threading import Lock
 
 import numpy as np
@@ -34,9 +35,30 @@ def ram():
 Info = namedtuple("Info", "hits misses maxsize currsize")
 
 
-def worker_budget(rows, limit=6):
+@lru_cache(maxsize=1)
+def column_workers():
+    """Size independent channel transforms for performance cores on Apple silicon."""
+    if sys.platform == "darwin":
+        import ctypes as ct
+        try:
+            query = ct.CDLL(None).sysctlbyname
+            query.argtypes = [ct.c_char_p, ct.c_void_p, ct.POINTER(ct.c_size_t), ct.c_void_p, ct.c_size_t]
+            count = ct.c_int()
+            length = ct.c_size_t(ct.sizeof(count))
+            if (query(b"hw.perflevel0.physicalcpu", ct.byref(count), ct.byref(length), None, 0) == 0
+                    and length.value == ct.sizeof(count) and count.value > 0):
+                return min(8, max(6, count.value))
+        except (AttributeError, OSError):
+            pass
+    return 6
+
+
+def worker_budget(rows, limit=6, *, transforms=False):
     """Bound simultaneous tube/column scratch space even on very large inputs."""
-    return max(1, min(limit, 6, os.cpu_count() or 4, ram() // max(1, rows * 1024)))
+    # Logicle is compute bound. Median partitions and gate scans compete
+    # for memory bandwidth, so keep their existing six-worker ceiling.
+    ceiling = column_workers() if transforms else 6
+    return max(1, min(limit, ceiling, os.cpu_count() or 4, ram() // max(1, rows * 1024)))
 
 
 class ColumnCache:
