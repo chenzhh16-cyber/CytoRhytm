@@ -1,4 +1,4 @@
-# CytoRhytm v0.3.5 Mac 工作台
+# CytoRhytm v0.3.6 Mac 工作台
 
 [本地构建](../README.md#build-for-macos)使用 Apple Silicon、Python 3.11 和 Xcode 工具链。应用目标为 macOS 14 及以上，目前只验证了本机的 macOS 27.0。构建产物位于 `build/CytoRhytm.app`，使用本机临时签名，尚未公证。内置分析进程独立运行，无需启动 Streamlit 或本地网络服务。
 
