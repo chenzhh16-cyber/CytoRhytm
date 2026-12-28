@@ -1,8 +1,5 @@
 import SwiftUI
 import AppKit
-#if CYTO_UPDATES
-import Sparkle
-#endif
 
 @main
 enum CytoRhytm {
@@ -40,10 +37,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     private var closing = false
     private var opening: URL?
-    #if CYTO_UPDATES
-    // Keep the updater alive when switching languages rebuilds the menu.
-    @MainActor private lazy var updates = makeManualUpdater()
-    #endif
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named:.aqua)
         workspace.warmUp()
@@ -133,12 +126,8 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let app = section("CytoRhytm")
         app.addItem(withTitle:workspace.tr("About CytoRhytm","关于 CytoRhytm"),action:#selector(showAbout),keyEquivalent:"").target = self
-        app.addItem(withTitle:workspace.tr("Check GitHub for Updates…","检查 GitHub 更新…"),
-                    action:#selector(checkGitHub),keyEquivalent:"").target = self
-        #if CYTO_UPDATES
-        app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
-                    action:#selector(SPUStandardUpdaterController.checkForUpdates(_:)),keyEquivalent:"").target = updates
-        #endif
+        app.addItem(withTitle:workspace.tr("Download on GitHub…","前往 GitHub 下载…"),
+                    action:#selector(openGitHubReleases),keyEquivalent:"").target = self
         app.addItem(.separator())
         app.addItem(withTitle:workspace.tr("Hide CytoRhytm","隐藏 CytoRhytm"), action:#selector(NSApplication.hide(_:)), keyEquivalent:"h")
         app.addItem(withTitle:workspace.tr("Quit CytoRhytm","退出 CytoRhytm"), action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
@@ -184,9 +173,9 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               Panel.allCases.indices.contains(sender.tag) else {return}
         workspace.navigate(Panel.allCases[sender.tag])
     }
-    @objc func checkGitHub() {
-        guard window.attachedSheet == nil, workspace.busy == nil else { return }
-        workspace.showingGitHub = true
+    static let releasesURL = URL(string: "https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest")!
+    @objc func openGitHubReleases() {
+        NSWorkspace.shared.open(Self.releasesURL)
     }
     @objc func newProject() { workspace.newProject() }
     @objc func openProject() { workspace.open() }
@@ -201,13 +190,4 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func histogram() { workspace.showHistogram() }
     @objc func previousTube() { workspace.stepTube(-1) }
     @objc func nextTube() { workspace.stepTube(1) }
-}
-
-extension DesktopDelegate: NSMenuItemValidation {
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(checkGitHub) {
-            return workspace.busy == nil && window?.attachedSheet == nil
-        }
-        return true
-    }
 }

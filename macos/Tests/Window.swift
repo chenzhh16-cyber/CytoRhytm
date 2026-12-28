@@ -317,14 +317,10 @@ extension DesktopDelegate {
                   m.note == m.tr("Cancelled. Previous results retained.","已取消，保留上一次结果")
             else { throw Failure("Cancel state or document changed") }
         }
-        func release(_ tag: String, status: Int = 200) -> GitHubUpdate {
-            GitHubUpdate.evaluate(Data("{\"tag_name\":\"\(tag)\"}".utf8),status:status,installed:"0.3.1")
-        }
-        guard NSApp.mainMenu?.items.first?.submenu?.items.contains(where:{$0.action == #selector(checkGitHub)}) == true,
-              release("v0.10.0") == .newer("0.10.0"), release("0.3.1") == .current,
-              release("0.2.9") == .ahead("0.2.9"), release("preview") == .unrecognized,
-              release("",status:404) == .missing, release("",status:403) == .unavailable
-        else { throw Failure("GitHub release check") }
+        let downloads = NSApp.mainMenu?.items.first?.submenu?.items.filter { $0.title.contains("GitHub") }
+        guard downloads?.count == 1, downloads?.first?.action == #selector(openGitHubReleases),
+              Self.releasesURL.absoluteString == "https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest"
+        else { throw Failure("GitHub Releases menu") }
         window.setContentSize(NSSize(width:1040,height:645))
         m.language = .chinese
         m.navigate(.clusters)
@@ -375,7 +371,7 @@ extension DesktopDelegate {
         for _ in 0..<600 where m.training { try await Task.sleep(nanoseconds:20_000_000) }
         guard m.failure != nil, m.analysisActivity == nil, m.busy == nil, m.project == saved
         else { throw Failure("Failed second stage committed partial results") }
-        print("Progress, combined run, cancel, restart, failure rollback and local GitHub fixtures OK")
+        print("Progress, combined run, cancel, restart, failure rollback and GitHub Releases menu OK")
     }
     private func verifyReadability(_ dir: URL) async throws {
         let m = workspace

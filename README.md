@@ -6,9 +6,9 @@
 
 **Free and open source, forever.** Every feature in the official app is free for everyone. We’ll publish the source for every release under [GNU GPLv3](#license). No subscriptions or paid editions.
 
-[Download CytoRhytm 0.3.3 for Mac](https://github.com/chenzhh16-cyber/CytoRhytm/releases/download/v0.3.3/CytoRhytm-0.3.3-9-arm64.zip) · [Release and source](https://github.com/chenzhh16-cyber/CytoRhytm/releases/tag/v0.3.3)
+[Download CytoRhytm for Mac on GitHub Releases](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest)
 
-The official build requires an Apple silicon Mac running macOS 27 or later. Unzip the archive, move CytoRhytm to Applications, and use **CytoRhytm → Check for Updates…** to check for signed updates.
+Starting with 0.3.4, one Apple silicon ZIP targets macOS 14 and later, including GPU-accelerated UMAP. The 0.3.3 archive requires macOS 27. Unzip the archive and move CytoRhytm to Applications. **CytoRhytm → Download on GitHub…** opens the latest release in your browser.
 
 In 0.3.3 you can name a gate as soon as you finish drawing it. Once the current tube is ready, draw the next gate while the other tubes update in the background. Select a tube with a clock icon to calculate it next.
 
@@ -44,7 +44,7 @@ After acquisition, open the FCS files in **CytoRhytm**. Keep the plate layout be
 
 ## Build for macOS
 
-To build CytoRhytm v0.3.3 from source, use an Apple silicon Mac, arm64 Python 3.11 and the Xcode command line tools. The MLX binaries tested here target macOS 27.0. Compatibility with earlier systems is unverified.
+To build CytoRhytm v0.3.4 from source, use an Apple silicon Mac running macOS 14 or later, arm64 Python 3.11 and the Xcode command line tools. The [MLX dependencies](macos/requirements-mlx.txt) pin the macOS 14 binaries and Metal shaders even on newer Macs. Runtime testing so far covers macOS 27.
 
 Run these commands from the repository root. Installing the dependencies requires internet access. The resulting app bundles its Python worker and can analyze files offline.
 
@@ -55,6 +55,8 @@ bash macos/build.sh
 .cytorhytm/bundle-env/bin/python examples/make_workbench.py .cytorhytm/demo
 open -n build/CytoRhytm.app --args --project "$PWD/.cytorhytm/demo/Two tubes.cytorhytm"
 ```
+
+If reusing an environment that already has MLX installed for a newer macOS, run `.cytorhytm/bundle-env/bin/python -m pip install --force-reinstall --no-deps -r macos/requirements-mlx.txt` before building.
 
 The [example generator](examples/make_workbench.py) creates a new directory. To reopen the demo, run only the last command. On first launch, CytoRhytm follows the Mac's preferred language order for English and Chinese. A language selected in **⋯** is remembered on this Mac.
 
@@ -186,15 +188,15 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 上机后，在 **CytoRhytm** 中打开仪器导出的 FCS 文件。对照 LabRhytm 里的孔板布局，找到每管样本对应的对照，逐管核对圈门。
 
-### v0.3.3 原生工作台
+### v0.3.4 原生工作台
 
-[下载 Mac 正式版](https://github.com/chenzhh16-cyber/CytoRhytm/releases/download/v0.3.3/CytoRhytm-0.3.3-9-arm64.zip) · [发布说明与对应源码](https://github.com/chenzhh16-cyber/CytoRhytm/releases/tag/v0.3.3)
+[在 GitHub Releases 下载 Mac 版](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest)
 
-正式版适用于配备 Apple 芯片、运行 macOS 27 或更高版本的 Mac。解压后把 CytoRhytm 移到「应用程序」，通过「CytoRhytm → 检查更新…」获取签名更新。
+从 0.3.4 起，配备 Apple 芯片的 Mac 使用同一个安装包，最低系统为 macOS 14，保留 GPU 加速。0.3.3 的安装包仍要求 macOS 27。解压后把 CytoRhytm 移到「应用程序」。选择「CytoRhytm → 前往 GitHub 下载…」可在浏览器中打开最新发布页。
 
 在 0.3.3 中，画完门即可命名。当前管出图后就能接着圈子门，其他管在后台计算。点选带小钟的样本可优先计算该管。
 
-按[构建步骤](#build-for-macos)在仓库根目录运行命令，即可打开两管合成样本。需要 Apple 芯片 Mac、arm64 Python 3.11 和 Xcode 命令行工具。当前 MLX 二进制文件面向 macOS 27.0，旧系统尚未验证。首次启动按本机偏好选择简体中文或英文，在空白页或右上角 **⋯** 切换后，本机会记住选择。
+按[构建步骤](#build-for-macos)在仓库根目录运行命令，即可打开两管合成样本。需要 Apple 芯片 Mac、arm64 Python 3.11 和 Xcode 命令行工具。构建时固定使用 macOS 14 版 MLX 和 Metal 着色器，目前仅在 macOS 27 上实测。首次启动按本机偏好选择简体中文或英文，在空白页或右上角 **⋯** 切换后，本机会记住选择。
 
 ![在 Mac 工作区并排比较通道顺序不同的两管合成样本](docs/screenshots/board.png)
 

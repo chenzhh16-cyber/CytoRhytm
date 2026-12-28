@@ -1,4 +1,4 @@
-# CytoRhytm 网页和 Mac 更新
+# CytoRhytm 网页和 Mac 发布
 
 直接打开 [cytorhytm/index.html](cytorhytm/index.html) 即可预览。上线时只把 `cytorhytm/` 目录下的静态资源放在站点的 `/cytorhytm/` 路径。页面不请求分析接口。支持 `?lang=zh-Hans`、`zh-Hant`、`en` 和 `es`。本地保存语言与外观偏好。
 
@@ -16,15 +16,10 @@
 - GPU 计时来自独立的 [v0.3 公开样本验证](../docs/validation.md)，与网页示例分开。
 - LabRhytm 的流式配色图来自官网仓库的 `assets/screenshots/flow-zh.png` 和 `flow-en.png`，使用相同的语言映射。两站跳转保留语言选择。
 
-## 官网直发版
+## GitHub Releases
 
-普通 `bash macos/build.sh` 保留离线开发流程。直发版单独构建，使用 [Sparkle 2](https://sparkle-project.org/documentation/)。首次需要下载框架，构建脚本会核对固定版本和 SHA-256。官网和 GitHub 更新均由用户在 CytoRhytm 菜单手动检查。启动时会关闭旧版保留的自动检查设置。官网更新安装前由用户确认。应用不向更新服务发送实验数据。
+官网保留 GitHub 仓库入口，移除安装包直链、固定版本链接和下载元数据。应用菜单「前往 GitHub 下载…」在浏览器中打开 [GitHub 最新发布页](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest)，无需应用内更新服务。
 
-在已有本地分析进程归档 `.cytorhytm/worker.tar` 的情况下，执行 `bash macos/Tests/Updates.sh`。测试在临时目录内使用一次性密钥，生成并验签更新清单和 ZIP。随后用 Sparkle 客户端通过回环地址检测新版本和相同版本，不下载安装。
-
-首次直发前准备 [Developer ID Application 证书](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)、notarytool 的钥匙串配置和独立的 Sparkle 密钥。使用 [updates.sh](../macos/updates.sh) 对应版本的官方 `bin/generate_keys --account org.cytorhytm.desktop` 在钥匙串中生成一次并安全备份。后续发布沿用相同密钥。私钥不放入仓库或发布物。
-
-1. 递增 [Info.plist](../macos/Info.plist) 的 `CFBundleVersion`。设置环境变量 `DEVELOPER_ID_APPLICATION` 为完整证书名称，执行 `bash macos/build.sh --release`。输出为 `build/direct/CytoRhytm.app`。当前直发版按内置 MLX 二进制的最低系统版本要求 macOS 27.0、Apple 芯片。
-2. 确认要向 Apple 提交公证后，设置 `NOTARY_PROFILE` 为本机配置名称并运行 `bash macos/notarize.sh`。也可从环境变量提供团队密钥路径 `NOTARY_KEY_PATH`、密钥 ID `NOTARY_KEY_ID` 和签发者 ID `NOTARY_ISSUER`。脚本将已签名的应用交给 Apple 公证，附加公证票据、检查 Gatekeeper 并生成 Sparkle 更新文件，保存在 `build/direct/<构建号>/`。
-3. 发布时先将 ZIP 放到 `https://downloads.labrhytm.com/cytorhytm/<构建号>/`，核对下载文件的 SHA-256，再把原样签名的 `appcast.xml` 放到 `https://labrhytm.com/cytorhytm/appcast.xml`。保留原有版本安装包。更新网页静态文件时保留该清单，不对 XML 做内容重写。可把相同的 ZIP 同步到 GitHub Releases 作为手动下载备份。
-4. 用上一版和当前版分别验证更新提示，实际走完一次升级、重启与离线打开项目。构建和公证脚本均不向网站、对象存储或 GitHub 发布。
+1. 按 [构建说明](../README.md#build-for-macos) 准备环境。确认 [Info.plist](../macos/Info.plist) 版本与构建号，设置 `DEVELOPER_ID_APPLICATION` 为完整证书名称，执行 `bash macos/build.sh --release`。签名产物为 `build/direct/CytoRhytm.app`。Apple 芯片 Mac 共用同一安装包，最低系统为 macOS 14。
+2. 确认向 Apple 提交公证后，设置 `NOTARY_PROFILE` 为钥匙串配置名称并运行 `bash macos/notarize.sh`。也可提供 `NOTARY_KEY_PATH`、`NOTARY_KEY_ID` 和 `NOTARY_ISSUER`。脚本检查签名和兼容性，提交公证，附加票据并检查 Gatekeeper，在 `build/direct/<构建号>/` 生成 ZIP 和 `SHA256SUMS.txt`。
+3. 在 GitHub Releases 发布与源码标签对应的 ZIP 和校验文件。构建和公证脚本均不发布文件。历史安装包和旧客户端清单独立保留。

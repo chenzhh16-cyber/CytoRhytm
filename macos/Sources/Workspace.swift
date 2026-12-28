@@ -133,7 +133,6 @@ final class Workspace: ObservableObject {
     var showMain: (() -> Void)?
     var report: Report? { project.reportFor(panel) }
     @Published var showingExcel = false
-    @Published var showingGitHub = false
     @Published var cleaning = false
     @Published var overlayDraft:Figure?
     @Published private(set) var gateProjection: GateProjection?
@@ -359,7 +358,7 @@ final class Workspace: ObservableObject {
         clearDraft(); planeTool = next
     }
     func shortcut(_ event: NSEvent) -> Bool {
-        guard frame != nil, busy == nil, failure == nil, gateNaming == nil, !showingExcel, !showingGitHub else { return false }
+        guard frame != nil, busy == nil, failure == nil, gateNaming == nil, !showingExcel else { return false }
         let editor = event.window?.firstResponder as? NSTextView
         let mods = event.modifierFlags.intersection([.command,.control,.option,.shift])
         if editor == nil, mods == [.command], panel == .clusters, !editingExploration,

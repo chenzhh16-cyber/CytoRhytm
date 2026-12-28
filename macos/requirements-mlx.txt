@@ -1,0 +1,3 @@
+# Use the same Metal shaders and arm64 code on every build host (Python 3.11).
+mlx @ https://files.pythonhosted.org/packages/40/cc/6ece81f054644389c63f9f28a21d4f00afd715abae52f5ab2adf31e23aa4/mlx-0.32.5-cp311-cp311-macosx_14_0_arm64.whl#sha256=e36d69a23634d9a9be2ca73cee394481768fa79c0616f106bf8304869fb1bc93
+mlx-metal @ https://files.pythonhosted.org/packages/82/9f/de0f97f5f59cef6335c5a22ce9f262da0f1743f70e7ab080286f5fb3bdee/mlx_metal-0.32.5-py3-none-macosx_14_0_arm64.whl#sha256=c662c3543b9c5da2cbe121269cdf099d14447a48dac2d4d3e96965df3629c787

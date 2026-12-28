@@ -194,7 +194,6 @@ struct Workbench: View {
                 if let f = m.frame { OverlayEditor(m:m,frame:f,original:figure) }
             }
             .sheet(isPresented:$m.showingExcel) { ExcelExportDialog(m:m) }
-            .sheet(isPresented:$m.showingGitHub) { GitHubUpdateSheet(m:m) }
             .alert(m.tr("Couldn’t complete the operation","无法完成操作"),isPresented:Binding(get:{ m.failure != nil },set:{ if !$0 { m.failure = nil } })) {
                 if let detail = m.failure, m.message(detail) != detail {
                     Button(m.tr("Copy details","复制详情")) {

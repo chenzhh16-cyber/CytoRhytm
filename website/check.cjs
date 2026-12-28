@@ -16,9 +16,12 @@ async function test() {
     await p.goto(url);
     await p.waitForFunction(()=>document.querySelectorAll("#dots button").length===6);
     const repo = await p.evaluate(()=>window.CYTO_REPO);
-    const release = await p.evaluate(()=>window.CYTO_RELEASE);
-    assert.equal(await p.getAttribute("[data-download]", "href"),release.download);
-    assert.equal(await p.getAttribute("[data-version-source]", "href"),repo+"/tree/v"+release.version);
+    assert.equal(await p.locator('[data-download], [data-version-source], a[href*=".zip"], a[href*="downloads.labrhytm.com"]').count(),0);
+    assert.match(await p.textContent(".platform"), /macOS 14\+/);
+    assert.equal(await p.getAttribute(".actions .pill","href"),"#silicon");
+    const source = JSON.parse(await p.textContent('script[type="application/ld+json"]')).mainEntity;
+    assert.equal(source.runtimePlatform, "macOS 14+ on Apple silicon");
+    assert.equal(source.downloadUrl, undefined);
     const checkLinks = async base => {
       assert.deepEqual(await p.locator("[data-repo]:not([hidden])").evaluateAll(ls=>ls.map(l=>l.href)),
         base?[base,base+"/blob/main/docs/benchmarks.md",base]:[]);

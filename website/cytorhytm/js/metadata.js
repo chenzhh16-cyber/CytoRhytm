@@ -7,8 +7,7 @@ globalThis.CYTORHYTM_METADATA = (lang, explicit = false) => {
   const source = {
     "@type": "SoftwareSourceCode", name: "CytoRhytm", url: root,
     codeRepository: globalThis.CYTO_REPO, license: "https://opensource.org/license/gpl-3.0",
-    runtimePlatform: "macOS 27+ on Apple silicon", programmingLanguage: ["Swift", "Python", "C"],
-    version: globalThis.CYTO_RELEASE.version, downloadUrl: globalThis.CYTO_RELEASE.download,
+    runtimePlatform: "macOS 14+ on Apple silicon", programmingLanguage: ["Swift", "Python", "C"],
     isAccessibleForFree: true
   };
   const page = {

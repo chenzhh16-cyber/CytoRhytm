@@ -1,8 +1,10 @@
-# CytoRhytm v0.3.3 Mac 工作台
+# CytoRhytm v0.3.4 Mac 工作台
 
-[本地构建](../README.md#v033-原生工作台)使用 Apple Silicon、Python 3.11 和 Xcode 工具链。应用目标为 macOS 14 及以上，目前只验证了本机的 macOS 27.0。构建产物位于 `build/CytoRhytm.app`，使用本机临时签名，尚未公证。内置分析进程独立运行，无需启动 Streamlit 或本地网络服务。
+[本地构建](../README.md#build-for-macos)使用 Apple Silicon、Python 3.11 和 Xcode 工具链。应用目标为 macOS 14 及以上，目前只验证了本机的 macOS 27.0。构建产物位于 `build/CytoRhytm.app`，使用本机临时签名，尚未公证。内置分析进程独立运行，无需启动 Streamlit 或本地网络服务。
 
-[官网下载](https://labrhytm.com/cytorhytm/)的正式版要求 Apple 芯片和 macOS 27 及以上版本。解压后移入「应用程序」。应用仅在你手动选择更新命令时检查版本。选择「CytoRhytm → 检查更新…」可检查官网签名更新，安装前由你确认。旧版已开启的自动检查会在升级后关闭。
+从 0.3.4 开始，Apple 芯片 Mac 共用一个 arm64 安装包，最低系统为 macOS 14。[GitHub Releases](https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest) 提供下载。旧版 0.3.3 仍需 macOS 27。解压后将应用移入「应用程序」。
+
+构建脚本固定使用 macOS 14 版 MLX 与 mlx-metal。复用旧环境时，先执行 `.cytorhytm/bundle-env/bin/python -m pip install --force-reinstall --no-deps -r macos/requirements-mlx.txt`，再执行 `bash macos/build.sh`。构建过程会检查所有内置原生组件的 arm64 最低系统版本和 Metal 着色器文件。也可以单独执行 `python3 macos/check-compatibility.py build/CytoRhytm.app`。
 
 ## 多管分析
 
@@ -22,7 +24,7 @@
 
 - 点应用名右侧的侧栏按钮或按 ⌃⌘S 收起和恢复侧栏。工作区、圈门、统计、排图和细胞周期的侧栏均可收起。
 - 在 **显示** 菜单可直接切换页面。⌥⌘1 至 ⌥⌘8 依次打开工作区、圈门、补偿、UMAP、群体探索、统计、细胞周期、排图。
-- 选择 **CytoRhytm → 检查 GitHub 更新…**，应用会查询公开仓库的最新正式版，在本机比较三段式版本号（如 `v0.3.1`）。此操作不上传项目、不下载或安装软件。直发版的 Sparkle 签名更新仍单独使用官网清单。
+- 选择 **CytoRhytm → 前往 GitHub 下载…**，默认浏览器会打开最新正式版页面。应用不再查询版本、下载或安装更新。
 - 在圈门页用图上方的菜单切换散点图、密度图和直方图，也可用 ⌘1、⌘2、⌘3。点图右上角的侧栏图标切换门路径，点右下角的问号查看当前圈门工具的用法。
 
 ## 从导入到保存

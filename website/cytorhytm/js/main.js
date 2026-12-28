@@ -250,10 +250,6 @@ $("#lang").onchange=e=>{
   }
   translate(e.target.value);
 };
-if (window.CYTO_RELEASE) {
-  $("[data-download]").href=window.CYTO_RELEASE.download;
-  $("[data-version-source]").href=window.CYTO_RELEASE.source;
-}
 if (window.CYTO_REPO) {
   $$("[data-preview]").forEach(a=>a.hidden=true);
   $$("[data-repo]").forEach(a=>{

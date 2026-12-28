@@ -4,6 +4,15 @@ cd "$(dirname "$0")/.."
 export PYINSTALLER_CONFIG_DIR="$PWD/.cytorhytm/pyinstaller-cache"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/cytorhytm-worker.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
+# pip can keep a newer-OS wheel if the package version is unchanged.
+.cytorhytm/bundle-env/bin/python - <<'PY'
+from importlib.metadata import distribution
+for name in ("mlx", "mlx-metal"):
+    package = distribution(name)
+    if not any(line.endswith("-macosx_14_0_arm64") for line in package.read_text("WHEEL").splitlines()):
+        raise SystemExit(f"Wrong {name} platform. Run .cytorhytm/bundle-env/bin/python -m pip install "
+                         "--force-reinstall --no-deps -r macos/requirements-mlx.txt")
+PY
 bash macos/build-som.sh "$stage"
 bash macos/build-polygon.sh "$stage"
 .cytorhytm/bundle-env/bin/python -m PyInstaller --noconfirm --onedir --name CytoEngine \
