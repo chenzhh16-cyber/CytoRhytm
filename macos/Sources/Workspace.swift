@@ -92,13 +92,53 @@ final class AnalysisActivity: ObservableObject {
 final class Workspace: ObservableObject {
     @Published var language = InterfaceLanguage.launch
     var languageDidChange: (() -> Void)?
+    var stopMCP:(() -> Void)?
+    @Published var cellSuggestions = [UUID:[String:CellTypeSuggestion]]()
+    var editEnded:((Bool) -> Void)?
+    var trainingEnded:((Bool) -> Void)?
     func tr(_ en: String, _ zh: String) -> String { language == .english ? en : zh }
     func gateLabel(_ id: String) -> String { id == "All" ? tr("All","全部") : id }
-    func modeLabel(_ d: Project) -> String {
-        let en = ["unmixed":"Compensated / unmixed","already":"Compensated","raw":"Raw","embedded":"Embedded matrix"]
-        let mode = d.wspMatrices?[d.fingerprints.indices.contains(d.selected) ? d.fingerprints[d.selected] : ""] != nil ?
-            tr("WSP matrix","WSP 矩阵") : tr(en[d.mode] ?? d.mode, d.modeLabel)
-        return mode + (d.residual == nil ? "" : tr(" + adjustment"," + 微调"))
+    func modeLabel(_ sample:Sample) -> String {
+        let mode = project.tubeModes?[sample.sha] ?? project.mode
+        let title:String
+        switch sample.matrixSource {
+        case "explicit": title = tr("WSP matrix","WSP 矩阵")
+        case "embedded": title = tr("Embedded matrix applied","已应用文件内补偿")
+        default:
+            switch mode {
+            case "auto":
+                switch sample.automatic {
+                case "processed": title = tr("Compensated / unmixed","已补偿或已解混")
+                case "spectral": title = tr("Spectral · matrix skipped","光谱数据 · 跳过矩阵")
+                case "disabled": title = tr("Disabled by FCS","文件标记不补偿")
+                case "invalid": title = tr("Invalid matrix · skipped","矩阵异常 · 未应用")
+                case "identity": title = tr("Identity matrix · skipped","单位矩阵 · 未应用")
+                default: title = tr("No embedded matrix","无内置矩阵")
+                }
+            case "raw": title = tr("File values","使用文件原值")
+            case "already": title = tr("Compensated","已补偿")
+            default: title = tr("Compensated / unmixed","已补偿或已解混")
+            }
+        }
+        return title + (project.residual == nil ? "" : tr(" + adjustment"," + 微调"))
+    }
+    func setTubeMode(_ mode:String, for sample:Sample) {
+        guard busy == nil, !importing, matrixDraft == nil, project.wspSource == nil,
+              project.wspMatrices?[sample.sha] == nil,
+              let i = project.fingerprints.firstIndex(of:sample.sha),
+              [project.mode,"auto","raw"].contains(mode) else {return}
+        var doc = project
+        var overrides = doc.tubeModes ?? [:]
+        overrides[sample.sha] = mode == doc.mode ? nil : mode
+        doc.tubeModes = overrides.isEmpty ? nil : overrides
+        guard doc.tubeModes != project.tubeModes else {return}
+        // Older clients must not silently discard a per-tube override.
+        doc.schema = max(doc.schema,9)
+        doc.selected = i
+        doc.restoreFocus()
+        load(doc,edit:true) {
+            self.note = self.tr("Gates updated. Saved results unchanged.","已重算圈门，已保存的分析结果保持不变")
+        }
     }
     func switchLanguage(_ value: InterfaceLanguage) {
         guard busy == nil else { return }
@@ -186,6 +226,7 @@ final class Workspace: ObservableObject {
         let mode:String
         let residual:Adjustment?
         let matrices:[String:Adjustment]?
+        let tubeModes:[String:String]?
         let time:[String:WSPTimeAxis]?
         let cluster:UUID?
         let exclusions:[String:AcquisitionFilter]?
@@ -194,6 +235,7 @@ final class Workspace: ObservableObject {
             self.run = run
             paths = doc.paths; fingerprints = doc.fingerprints; mode = doc.mode
             let source = run.source(doc,highlight:filter.gate)
+            tubeModes = source.tubeModes
             residual = source.residual; matrices = source.wspMatrices; time = source.wspTime
             cluster = doc.cluster?.id
             exclusions = filter.gate == nil ? nil : source.exclusions
@@ -201,7 +243,7 @@ final class Workspace: ObservableObject {
         }
         // The cluster picker changes labels, never the original channel plane.
         func sameRows(as other:Self) -> Bool {
-            paths == other.paths && fingerprints == other.fingerprints && mode == other.mode &&
+            paths == other.paths && fingerprints == other.fingerprints && mode == other.mode && tubeModes == other.tubeModes &&
             residual == other.residual && matrices == other.matrices && time == other.time &&
             highlight == other.highlight && (highlight.isEmpty || exclusions == other.exclusions)
         }
@@ -348,14 +390,18 @@ final class Workspace: ObservableObject {
                 if self.foregroundActivity != nil { self.foregroundActivity = nil }
                 self.acceptingChoices = false
                 self.busy = nil
+                let completed = self.editEnded
+                self.editEnded = nil
                 defer { self.resumeChoices() }
                 switch result {
                 case .success(let value):
                     apply(value)
+                    completed?(true)
                     #if UITEST
                     self.lastJobMS = Double(DispatchTime.now().uptimeNanoseconds - start)/1_000_000
                     #endif
                 case .failure(let error):
+                    completed?(false)
                     self.choices.removeAll()
                     if let onError { onError(error) } else { self.failure = error.localizedDescription }
                 }
@@ -384,7 +430,7 @@ final class Workspace: ObservableObject {
 
     // The training worker has its own pipes, scratch directory and cancellation
     // generation. Navigation and gate edits keep using the interactive worker.
-    private func train<T>(_ name:String, work:@escaping (Bridge,Int) throws -> T,
+    func train<T>(_ name:String, work:@escaping (Bridge,Int) throws -> T,
                           apply:@escaping (T,Bool) -> Void) {
         guard !training, busy == nil, !importing else {return}
         trainingRelease?.cancel()
@@ -412,10 +458,13 @@ final class Workspace: ObservableObject {
             return
         }
         let method = trainingActivity?.name ?? ""
+        let completed = trainingEnded
+        trainingEnded = nil
+        defer {completed?(false)}
         trainingActivity = nil
         releaseAfterIdle()
         guard project.fingerprints == before.fingerprints, project.paths == before.paths,
-              project.mode == before.mode, project.residual == before.residual,
+              project.mode == before.mode, project.tubeModes == before.tubeModes, project.residual == before.residual,
               project.wspMatrices == before.wspMatrices, project.wspTime == before.wspTime else {
             staleTraining()
             return
@@ -440,6 +489,8 @@ final class Workspace: ObservableObject {
         trainingRelease?.cancel()
         trainingBridge.cancel()
         guard training else { return }
+        trainingEnded?(true)
+        trainingEnded = nil
         trainingActivity = nil
         note = tr("Cancelled. Previous results retained.","已取消，保留上一次结果")
     }
@@ -454,6 +505,7 @@ final class Workspace: ObservableObject {
         }
         if importing { batch = nil }
         choices.removeAll(); acceptingChoices = false
+        editEnded?(false); editEnded = nil
         bridge.cancel()
         gateNaming = nil
         foregroundActivity = nil
@@ -666,11 +718,12 @@ final class Workspace: ObservableObject {
                 self.hasToolDrafts = !opening && self.panel.isTool
                 if opening { self.lastAnalysis = .umap; self.comparingGroups = false }
             }
-            if self.project.residual != next.residual || self.project.paths.first != next.paths.first {
+            if self.project.residual != next.residual || self.project.tubeModes != next.tubeModes || self.project.paths.first != next.paths.first {
                 self.matrixDraft = nil
                 self.resetMaps()
                 if !self.training { self.cancelTraining() }
             }
+            if opening {self.stopMCP?()}
             self.project = next
             self.parentPreview = parent
             self.frame = f; self.image = bitmap; self.backend = backend
@@ -1011,6 +1064,7 @@ final class Workspace: ObservableObject {
     }
     func newProject() {
         guard !importing, busy == nil, discardOK() else { return }
+        stopMCP?()
         closeMap()
         lastAnalysis = .umap
         hasToolDrafts = false
@@ -1041,7 +1095,7 @@ final class Workspace: ObservableObject {
         let task = ImportBatch(urls, project, panel == .board)
         batch = task
         if ![.board,.gating].contains(panel) { navigate(.gating) }
-        if project.paths.isEmpty { firstTube(task,mode:knownMode ?? "unmixed") }
+        if project.paths.isEmpty { firstTube(task,mode:knownMode ?? Project().mode) }
         else { advance(task) }
     }
     private func firstTube(_ task: ImportBatch, mode: String) {
@@ -1136,7 +1190,13 @@ final class Workspace: ObservableObject {
     private func finishImport(_ task: ImportBatch) {
         batch = nil
         let n = project.paths.count-task.initial.paths.count
-        let message = tr("Imported \(n) of \(task.urls.count) tubes","已导入 \(n) / \(task.urls.count) 管")
+        let skipped = frame?.samples.dropFirst(task.initial.paths.count).filter {
+            $0.automatic == "invalid" && project.mode == "auto"
+        }.count ?? 0
+        var message = tr("Imported \(n) of \(task.urls.count) tubes","已导入 \(n) / \(task.urls.count) 管")
+        if skipped > 0 {
+            message += tr(" · Invalid matrix skipped in \(skipped) tubes"," · \(skipped) 管矩阵异常，未应用补偿")
+        }
         note = message
         if frame?.needsAxisRefresh == true, task.next == task.urls.count, busy == nil,
            !draggingPlot, gateNaming == nil, draft == nil, polygon.isEmpty, pendingMove == nil,
@@ -1357,12 +1417,41 @@ extension Workspace {
             self.note = self.tr("UMAP added to project","UMAP 已加入项目")
         }
     }
+    func removeEmbedding(_ id:UUID) {
+        guard busy == nil, !importing, !training, mapOpen,
+              project.embeddings?.contains(where:{$0.id == id}) == true else {return}
+        var next = project
+        for key in project.dependentFigures(id) {layouts[key] = nil; layoutIssues[key] = nil}
+        next.removeEmbedding(id)
+        // Undo restores gate history only. Do not retain removed coordinates
+        // in its snapshots or let an older snapshot resurrect this result.
+        for i in history.indices {history[i].removeEmbedding(id)}
+        linked = nil; population = nil; pendingMap = nil; pendingPopulation = nil
+        mapFilters[id] = nil; mapCache.removeAll(); populationCache.removeAll()
+        mapRequest = UUID(); populationRequest = UUID()
+        gateProjection = nil; projectionError = nil
+        if var preview = parentPreview {
+            preview.source.removeEmbedding(id)
+            parentPreview = preview
+        }
+        project = next
+        viewport = UUID()
+        if let index = next.embeddingIndex {displayMap(index)}
+        note = tr("UMAP removed from project","已从项目移除 UMAP")
+    }
     // A new fit gets its own ID. Selections, gates and pinned figures stay
     // attached to the exact event keys and coordinates on which they were drawn.
     func recomputeMap(_ id:UUID) {
         guard let old = project.embeddings?.first(where:{$0.id == id}),
               old.options.indices.allSatisfy({project.hasPopulation(old.options.parent,in:$0)}) else {return}
         fitMap(old.options)
+    }
+    func presentMarkerMap(_ index:Int,filter:MapFilter) {
+        guard busy == nil, !importing else {return}
+        if panel == .clusters {closeMap()}
+        panel = .umap
+        editingExploration = false
+        displayMap(index,filter:filter)
     }
     func displayMap(_ index: Int, filter: MapFilter? = nil, cluster:UUID? = nil) {
         guard let runs = project.embeddings, runs.indices.contains(index) else { return }
@@ -1446,7 +1535,7 @@ extension Workspace {
         doc.sampleGroupColors = palette.isEmpty ? nil : palette
         applySampleGroups(doc)
     }
-    private func applySampleGroups(_ updated:Project) {
+    func applySampleGroups(_ updated:Project) {
         var doc = updated
         var pages = doc.pages, changed = false
         for p in pages.indices {
@@ -1609,8 +1698,12 @@ extension Workspace {
         alert.informativeText = tr("Samples and gates are kept.","保留样本与门。")
         alert.addButton(withTitle:tr("Cancel","取消")); alert.addButton(withTitle:tr("Delete","删除"))
         guard alert.runModal() == .alertSecondButtonReturn else {return}
-        project.tables?.removeAll{$0.id == table.id}
-        project.selectedTable = project.tables?.first?.id
+        removeTable(table.id)
+    }
+    func removeTable(_ id:UUID) {
+        let active = project.currentTable?.id == id
+        project.tables?.removeAll{$0.id == id}
+        if active {project.selectedTable = project.tables?.first?.id}
     }
     func analyze(_ options: AnalysisOptions) {
         if options.kind == .clusters { runExplore(options,nil); return }
@@ -1624,6 +1717,15 @@ extension Workspace {
             try worker.analyze(doc,options,token)
         } apply: { report in
             guard self.project.matchesAnalysis(doc,options) else { self.staleTraining(); return }
+            var result = report.result
+            if let frame = self.frame {
+                var labels = [Int:[String]]()
+                for i in options.indices where frame.samples.indices.contains(i) {
+                    labels[i] = frame.samples[i].compensated ?? []
+                }
+                result.compensatedChannels = labels
+            }
+            let report = Report(options:report.options,result:result)
             if let id = tableID {
                 guard let i = self.project.tables?.firstIndex(where:{$0.id == id}) else {return}
                 if self.project.tables?[i].result != nil {

@@ -29,41 +29,71 @@ def number(value, context):
     return float(value)
 
 
-def _matrix(sample, config):
-    if config.get("source") == "embedded":
-        if "matrix" in config or "detectors" in config:
-            raise AnalysisError("内置与外部补偿矩阵不能同时指定")
-        if not sample.spill:
-            raise AnalysisError("文件无 SPILL 或 SPILLOVER 补偿矩阵")
-        if len(set(sample.spill.values())) > 1:
-            raise AnalysisError("内置 SPILL 和 SPILLOVER 不一致，请显式提供矩阵")
-        try:
-            matrix, names = compensate.get_spill(next(iter(sample.spill.values())))
-        except (ValueError, IndexError, OverflowError) as exc:
-            raise AnalysisError("内置补偿矩阵格式错误") from exc
-    elif config.get("source") == "explicit":
-        names = config.get("detectors")
-        raw = config.get("matrix")
-        if not isinstance(raw, list) or any(not isinstance(row, list) for row in raw):
-            raise AnalysisError("需要二维补偿矩阵")
-        matrix = np.array([[number(x, "补偿系数") for x in row] for row in raw])
-    else:
-        raise AnalysisError("未补偿样本必须指定 embedded、explicit 或 none")
+def _validate_matrix(channels, names, matrix):
     if (not isinstance(names, list) or not names or not all(isinstance(x, str) for x in names)
             or len(set(names)) != len(names) or matrix.shape != (len(names), len(names))
             or not np.isfinite(matrix).all()):
         raise AnalysisError("补偿矩阵的通道、尺寸或系数无效")
+    detectors = tuple(c.detector for c in channels)
     indices = []
     for name in names:
-        if name not in sample.detectors:
+        if name not in detectors:
             raise AnalysisError(f"补偿矩阵包含未知探测器 {name}")
-        idx = sample.detectors.index(name)
-        if sample.channels[idx].role != "signal":
+        idx = detectors.index(name)
+        if channels[idx].role != "signal":
             raise AnalysisError(f"补偿矩阵不能包含散射或时间通道 {name}")
         indices.append(idx)
     if np.linalg.matrix_rank(matrix) != len(names):
         raise AnalysisError("补偿矩阵不可逆")
     return names, indices, matrix
+
+
+def _embedded_matrix(channels, values):
+    if not values:
+        raise AnalysisError("文件无 SPILL 或 SPILLOVER 补偿矩阵")
+    if len(set(values)) > 1:
+        raise AnalysisError("内置 SPILL 和 SPILLOVER 不一致，请显式提供矩阵")
+    try:
+        matrix, names = compensate.get_spill(values[0])
+    except (ValueError, IndexError, OverflowError) as exc:
+        raise AnalysisError("内置补偿矩阵格式错误") from exc
+    return _validate_matrix(channels, names, matrix)
+
+
+@lru_cache(maxsize=256)
+def _matrix_status(channels, values):
+    # Cache metadata only. A cached Sample would retain the entire DATA block.
+    try:
+        names, _, matrix = _embedded_matrix(channels, values)
+        if not np.allclose(matrix.diagonal(), 1, rtol=0, atol=1e-6) or np.linalg.cond(matrix) > 1e8:
+            return "invalid"
+        if np.array_equal(matrix, np.eye(len(names))):
+            return "identity"
+    except (AnalysisError, np.linalg.LinAlgError, FloatingPointError):
+        return "invalid"
+    return "embedded"
+
+
+def automatic_mode(sample):
+    if sample.processing_hint:
+        return sample.processing_hint
+    if not sample.spill:
+        return "missing"
+    return _matrix_status(sample.channels, tuple(sample.spill.values()))
+
+
+def _matrix(sample, config):
+    if config.get("source") == "embedded":
+        if "matrix" in config or "detectors" in config:
+            raise AnalysisError("内置与外部补偿矩阵不能同时指定")
+        return _embedded_matrix(sample.channels, tuple(sample.spill.values()))
+    if config.get("source") != "explicit":
+        raise AnalysisError("未补偿样本必须指定 embedded、explicit 或 none")
+    raw = config.get("matrix")
+    if not isinstance(raw, list) or any(not isinstance(row, list) for row in raw):
+        raise AnalysisError("需要二维补偿矩阵")
+    matrix = np.array([[number(x, "补偿系数") for x in row] for row in raw])
+    return _validate_matrix(sample.channels, config.get("detectors"), matrix)
 
 
 def adjust(sample, data, residual):

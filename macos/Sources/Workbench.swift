@@ -151,7 +151,12 @@ struct Workbench: View {
                 } else if let f = m.frame, let s = m.sample {
                     Text("FCS " + s.version); Divider().frame(height:11)
                     Text(m.tr("\(f.channels.count) channels","\(f.channels.count) 个通道")); Divider().frame(height:11)
-                    Text(m.modeLabel(m.project)); Divider().frame(height:11)
+                    if m.panel == .gating {
+                        CompensationMenu(m:m,sample:s)
+                    } else if m.panel != .compensation {
+                        Text(m.modeLabel(s))
+                    }
+                    Divider().frame(height:11)
                     Text(m.mapOpen ? "MLX · Metal" : m.panel == .gating ? m.backend : "CPU")
                 }
             }

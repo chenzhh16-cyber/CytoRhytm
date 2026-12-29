@@ -128,10 +128,10 @@ private struct ChannelPicker: View {
                                 if channel.role == "time" {
                                     Image(systemName:"clock").foregroundStyle(Theme.green)
                                     Text(channel.label).fontWeight(.medium)
-                                } else {Text(channel.marker.isEmpty ? channel.name : channel.marker).fontWeight(.medium)}
+                                } else {Text(channel.marker.isEmpty ? channel.displayName : channel.marker).fontWeight(.medium)}
                                 Spacer(minLength:6)
                                 if channel.role == "time" {Text(m.tr("Acquisition","采集时间")).supporting()}
-                                else if !channel.marker.isEmpty { Text(channel.name).font(.system(size:11)).foregroundStyle(Theme.muted) }
+                                else if !channel.marker.isEmpty { Text(channel.displayName).font(.system(size:11)).foregroundStyle(Theme.muted) }
                                 Image(systemName:"checkmark").font(.system(size:10,weight:.bold)).opacity(selected ? 1 : 0)
                             }.lineLimit(1).truncationMode(.middle).padding(.horizontal,8).frame(height:29)
                             .foregroundStyle(selected ? Theme.green : Theme.ink)

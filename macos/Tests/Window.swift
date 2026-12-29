@@ -861,7 +861,7 @@ extension DesktopDelegate {
                 .filter{$0.pathExtension.lowercased() == "fcs"}.sorted{$0.path < $1.path}
             guard !files.isEmpty else { throw Failure("Test FCS missing") }
             let start = DispatchTime.now().uptimeNanoseconds
-            m.add(files,knownMode:"unmixed")
+            m.add(files)
             for _ in 0..<1800 where m.importing { try await Task.sleep(nanoseconds:100_000_000) }
             try await waitUntilReady()
             guard m.frame?.samples.count == files.count else { throw Failure("Incomplete panel") }
@@ -898,6 +898,101 @@ extension DesktopDelegate {
         guard m.frame?.count == frame.count else { throw Failure("Changed total on signal axes") }
         print("Signal axes",signal.x,signal.y,"outside",m.frame!.outsideCount(histogram:false))
         try capture("signals",in:dir)
+        if let expected = ProcessInfo.processInfo.environment["CYTO_EXPECT_MATRIX"],
+           let sample = m.sample, let view = m.frame {
+            let applied = expected == "embedded"
+            guard sample.matrixSource == expected, signals.allSatisfy({ name in
+                view.channels.first{$0.name == name}?.displayName == (applied ? "Comp-" + name : name)
+            }) else {throw Failure("Unexpected compensation or axis labels")}
+            if applied {
+                m.setTubeMode("raw",for:sample)
+                try await waitUntilReady()
+                guard m.sample?.matrixSource == "none", m.frame?.points != view.points,
+                      m.frame?.channels.allSatisfy({$0.name == $0.displayName}) == true
+                else {throw Failure("Raw signal switch")}
+                try capture("raw",in:dir)
+                m.undo()
+                try await waitUntilReady()
+                guard m.sample?.matrixSource == expected, m.frame?.points == view.points
+                else {throw Failure("Restoring automatic compensation")}
+            }
+            m.navigate(.compensation)
+            try await waitUntilReady()
+            try await Task.sleep(nanoseconds:700_000_000)
+            try capture("compensation",in:dir)
+            if ProcessInfo.processInfo.environment["CYTO_MATRIX_DRAG"] != nil {
+                try await verifyMatrixDrags(dir,signals:signals)
+            }
+        }
+    }
+
+    private func verifyMatrixDrags(_ dir:URL,signals:[String]) async throws {
+        let m = workspace
+        let root = window.contentView!
+        func surface(_ view:NSView,_ id:String) -> NSView? {
+            if view.identifier?.rawValue == id {return view}
+            return view.subviews.lazy.compactMap { surface($0,id) }.first
+        }
+        guard let view = surface(root,"matrix.pointer") else {throw Failure("No matrix preview")}
+        let bounds = view.convert(view.bounds,to:nil)
+        let cx = bounds.midX, cy = root.bounds.height-bounds.midY
+        func check(_ vertical:Double,_ horizontal:Double) throws {
+            guard let d = m.matrixDraft, let x = d.detectors.firstIndex(of:signals[0]),
+                  let y = d.detectors.firstIndex(of:signals[1]),
+                  abs(d.matrix[x][y]-vertical) < 1e-9, abs(d.matrix[y][x]-horizontal) < 1e-9
+            else {throw Failure("Unexpected drag totals, expected \(vertical), \(horizontal)")}
+        }
+        func drag(_ dx:CGFloat,_ dy:CGFloat,_ shot:String? = nil) async throws {
+            mouse(.leftMouseDown,cx,cy)
+            mouse(.leftMouseDragged,cx+dx,cy+dy)
+            if let shot {
+                try await waitUntilReady()
+                try capture(shot,in:dir)
+            }
+            mouse(.leftMouseUp,cx+dx,cy+dy)
+            try await waitUntilReady()
+        }
+        try await drag(1,70,"dragging")
+        try check(0.007,0)
+        try capture("released",in:dir)
+        try await drag(0,40)
+        try check(0.011,0)
+        try await drag(0,-25,"reverse")
+        try check(0.0085,0)
+        try await drag(-60,1)
+        try check(0.0085,0.006)
+        try await drag(15,0)
+        try check(0.0085,0.0045)
+        try capture("accumulated",in:dir)
+        // New origin. Release Shift before the mouse, with no further movement.
+        mouse(.leftMouseDown,cx+30,cy-80)
+        mouse(.leftMouseDragged,cx+30,cy-30,modifiers:[.shift])
+        try await waitUntilReady()
+        mouse(.leftMouseUp,cx+30,cy-30)
+        try await waitUntilReady()
+        try check(0.009,0.0045)
+        if m.frame?.channels.filter({$0.role == "signal"}).prefix(2).map(\.name) == signals {
+            guard let cell = surface(root,"matrix.cell.0.1") else {throw Failure("Missing matrix cell")}
+            let rect = cell.convert(cell.bounds,to:nil)
+            let x = rect.midX, y = root.bounds.height-rect.midY-15
+            guard root.hitTest(NSPoint(x:x,y:root.bounds.height-y)) === cell else {throw Failure("Cell hit test")}
+            for n in 1...2 {
+                mouse(.leftMouseDown,x,y)
+                try await Task.sleep(nanoseconds:40_000_000)
+                for offset in stride(from:5,through:20,by:5) {
+                    mouse(.leftMouseDragged,x,y+CGFloat(offset))
+                    try await Task.sleep(nanoseconds:35_000_000)
+                }
+                try await waitUntilReady()
+                if n == 1 {try capture("small-dragging",in:dir)}
+                mouse(.leftMouseUp,x,y+20)
+                try await waitUntilReady()
+                try check(0.009+Double(n)*0.002,0.0045)
+            }
+            try capture("small-released",in:dir)
+        }
+        guard m.project.residual == nil else {throw Failure("Drag committed before Apply")}
+        print("Repeated matrix drags, reversal and independent axes OK")
     }
 
     private func verifyGateChain(_ url: URL) async throws {
@@ -1117,7 +1212,7 @@ extension DesktopDelegate {
             try await Task.sleep(nanoseconds:10_000_000)
         }
         print("First frame ms",m.firstTubeMS,"importing",m.importing)
-        guard m.frame != nil, m.project.mode == "unmixed" else {throw Failure(m.failure ?? "First tube")}
+        guard m.frame != nil, m.project.mode == "auto" else {throw Failure(m.failure ?? "First tube")}
         if files.count > 2 {
             guard m.importing else { throw Failure("Expected streaming") }
             m.completeGate(Gate(id:"Preview",parent:"All",kind:"rangeX",x:m.project.x,y:m.project.y,bounds:[10000,55000]))

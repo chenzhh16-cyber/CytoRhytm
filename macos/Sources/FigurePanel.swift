@@ -19,6 +19,10 @@ struct FigurePanel:View {
     private var tile:BoardTile? {preview ?? m.layouts[item.id]}
     private var mode:HistogramMode {item.mode ?? .count}
     private var fontScale:Double {m.project.currentLayout.fontScale}
+    private func axisLabel(_ name:String) -> String {
+        let shas = Set(item.overlay?.layers.map(\.sha) ?? [item.sha])
+        return frame.label(name,for:frame.samples.filter{shas.contains($0.sha)})
+    }
     private var legend:[MapKey] {
         if let map = item.map,let run = m.project.embeddings?.first(where:{$0.id == map.run}) {
             if map.filter.color == MapFilter.byCluster, let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
@@ -90,7 +94,7 @@ struct FigurePanel:View {
             .border(st?.showBorder == false ? Color.clear : Theme.border)
             .padding(.leading,left).padding(.trailing,14).padding(.top,7).padding(.bottom,bottom)
             .overlay {
-                FigureAxes(x:x,y:y,xLabel:m.label(item.x),yLabel:item.histogram ? mode.title(m) : m.label(item.y),fontScale:fontScale,style:st)
+                FigureAxes(x:x,y:y,xLabel:axisLabel(item.x),yLabel:item.histogram ? mode.title(m) : axisLabel(item.y),fontScale:fontScale,style:st)
             }
     }
     private func ordinary(_ doc:Project,_ tile:BoardTile) -> some View {
@@ -143,7 +147,7 @@ struct FigurePanel:View {
         let label = item.histogram ? m.tr("Histogram","峰图") : m.tr("Scatter","散点图")
         let n = style.layers.count
         let title = label + "  ·  " + m.tr("\(n) layers","\(n) 个图层")
-        let detail = m.label(item.x) + "  ×  " + (item.histogram ? mode.title(m) : m.label(item.y))
+        let detail = axisLabel(item.x) + "  ×  " + (item.histogram ? mode.title(m) : axisLabel(item.y))
         return VStack(alignment:.leading,spacing:5) {
             heading(title,detail)
             axes(ZStack {

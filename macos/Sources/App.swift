@@ -36,6 +36,19 @@ final class WorkbenchWindow: NSWindow {
 
 final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let workspace = Workspace()
+    private lazy var mcp = MCPService()
+    private var mcpPanel:NSPanel?
+    @MainActor @objc func showMCP() {
+        if mcpPanel == nil {
+            let panel = NSPanel(contentViewController:NSHostingController(rootView:MCPSettings(m:workspace,service:mcp)))
+            panel.title = "CytoRhytm · MCP"
+            panel.styleMask = [.titled,.closable,.utilityWindow]
+            panel.isReleasedWhenClosed = false
+            panel.center()
+            mcpPanel = panel
+        }
+        mcpPanel?.makeKeyAndOrderFront(nil)
+    }
     @MainActor private lazy var updates = GitHubUpdates()
     var window: NSWindow!
     private var closing = false
@@ -93,7 +106,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !workspace.savingProject else { return false }
         if workspace.busy != nil { workspace.cancel() }
         closing = workspace.discardOK()
-        if closing { workspace.cancelTraining(); workspace.boardWindow?.close() }
+        if closing { workspace.stopMCP?(); mcpPanel?.close(); workspace.cancelTraining(); workspace.boardWindow?.close() }
         return closing
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -102,7 +115,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if workspace.busy != nil { workspace.cancel() }
         return (closing || workspace.discardOK()) ? .terminateNow : .terminateCancel
     }
-    func applicationWillTerminate(_ notification: Notification) { workspace.shutdownWorkers() }
+    func applicationWillTerminate(_ notification: Notification) { workspace.stopMCP?(); workspace.shutdownWorkers() }
 
     @objc private func showAbout() {
         let paragraph = NSMutableParagraphStyle()
@@ -138,6 +151,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let app = section("CytoRhytm")
         app.addItem(withTitle:workspace.tr("About CytoRhytm","关于 CytoRhytm"),action:#selector(showAbout),keyEquivalent:"").target = self
+        app.addItem(withTitle:workspace.tr("MCP Connection…","MCP 连接…"),action:#selector(showMCP),keyEquivalent:"").target = self
         app.addItem(.separator())
         app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
                     action:#selector(checkForUpdates),keyEquivalent:"").target = self

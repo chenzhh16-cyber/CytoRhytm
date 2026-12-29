@@ -89,6 +89,7 @@ struct Embedding: Codable, Identifiable, Equatable {
     var tubeGates: [String:TubeStrategy]?
     var exclusions:[String:AcquisitionFilter]?
     var residual: Adjustment?
+    var tubeModes: [String:String]?
     private var validSampleSize:Bool {
         if let quotas = options.tubeLimits {
             return (options.perTube ?? 0) == 0 && quotas.count == options.indices.count && quotas.allSatisfy{(0...Int(Int32.max)).contains($0)}
@@ -100,7 +101,9 @@ struct Embedding: Codable, Identifiable, Equatable {
         return details.count == (options.limit == 0 ? details.available : min(options.limit,details.available))
     }
     func current(_ doc:Project) -> Bool {
-        guard residual == doc.residual, fingerprints.allSatisfy({exclusions?[$0] == doc.exclusions?[$0]}) else {return false}
+        guard residual == doc.residual, fingerprints.allSatisfy({
+            exclusions?[$0] == doc.exclusions?[$0] && tubeModes?[$0] == doc.tubeModes?[$0]
+        }) else {return false}
         guard options.parent != "All" else {return true}
         var original = doc
         original.gates = gates; original.tubeGates = tubeGates
@@ -114,6 +117,7 @@ struct Embedding: Codable, Identifiable, Equatable {
     func source(_ doc:Project, highlight:String?) -> Project {
         var source = doc
         source.residual = residual
+        source.tubeModes = tubeModes
         source.gates = gates
         source.tubeGates = tubeGates
         source.exclusions = exclusions
@@ -231,6 +235,7 @@ struct ClusterRun: Identifiable, Codable, Equatable {
     let fingerprints: [String]
     let parents: [[Gate]]
     let residual: Adjustment?
+    let tubeModes: [String:String]?
     var exclusions:[String:AcquisitionFilter]?
     var heatmapSettings:HeatmapSettings?
     var heatmap:HeatmapSettings {heatmapSettings ?? HeatmapSettings()}
@@ -246,10 +251,12 @@ struct ClusterRun: Identifiable, Codable, Equatable {
         let opts = report.options
         fingerprints = opts.indices.map {doc.fingerprints[$0]}
         parents = opts.indices.map {doc.ancestry(opts.parent, $0)}
-        residual = doc.residual; exclusions = doc.exclusions
+        residual = doc.residual; exclusions = doc.exclusions; tubeModes = doc.tubeModes
     }
     func current(_ doc:Project) -> Bool {
-        residual == doc.residual && fingerprints.allSatisfy({exclusions?[$0] == doc.exclusions?[$0]}) && options.indices.enumerated().allSatisfy { j,i in
+        residual == doc.residual && fingerprints.allSatisfy({
+            exclusions?[$0] == doc.exclusions?[$0] && tubeModes?[$0] == doc.tubeModes?[$0]
+        }) && options.indices.enumerated().allSatisfy { j,i in
             doc.fingerprints.indices.contains(i) && doc.fingerprints[i] == fingerprints[j] &&
             doc.ancestry(options.parent,i) == parents[j] &&
             (options.parent == "All" || parents[j].first?.id == options.parent)
@@ -304,6 +311,8 @@ struct AnalysisResult: Codable, Equatable {
     var training: Int?
     // Freeze the strategy column for saved statistics, even after a local gate edit.
     var independentSamples: [Int]?
+    // Saved statistics and DNA fits retain their original detector labels.
+    var compensatedChannels: [Int:[String]]?
     var backend: String?
     var model: SOMModel?
     var heat: [[Double]]?
@@ -652,9 +661,10 @@ struct Project: Codable, Equatable {
     var schema = 2
     var paths: [String] = []
     var fingerprints: [String] = []
-    var mode = "unmixed"
+    var mode = "auto"
     var exclusions:[String:AcquisitionFilter]?
     var residual: Adjustment?
+    var tubeModes: [String:String]?
     var wspMatrices: [String:Adjustment]?
     var wspTime: [String:WSPTimeAxis]?
     var wspScales: [String:String]?
@@ -846,9 +856,6 @@ struct Project: Codable, Equatable {
         return g.x == x && g.y == y && g.xScale == scales[x] && g.yScale == scales[y] ? g : nil
     }
 
-    var modeLabel: String {
-        ["unmixed":"已补偿 / 解混", "already":"已补偿", "embedded":"文件内补偿", "raw":"未补偿"][mode] ?? mode
-    }
     mutating func shareActiveTree(keepingOverrides: Bool = false) {
         let active = activeGates, histograms = activeHistograms
         gates = active
@@ -896,7 +903,7 @@ struct Project: Codable, Equatable {
     }
     static func validated(_ input: Project) throws -> Project {
         var doc = input
-        guard (2...7).contains(doc.schema), !doc.paths.isEmpty, doc.paths.count == doc.fingerprints.count,
+        guard ((2...7).contains(doc.schema) || doc.schema == 9), !doc.paths.isEmpty, doc.paths.count == doc.fingerprints.count,
               doc.paths.indices.contains(doc.selected), doc.fingerprints.allSatisfy({ $0.count == 64 }),
               doc.paths.allSatisfy({ $0.hasPrefix("/") && $0.lowercased().hasSuffix(".fcs") })
         else { throw Failure("项目版本或样本记录无效") }
@@ -909,6 +916,10 @@ struct Project: Codable, Equatable {
         }) {throw Failure("Invalid group palette")}
         if let filters = doc.exclusions, !Set(filters.keys).isSubset(of:doc.fingerprints) || !filters.values.allSatisfy(\.valid) {
             throw Failure("Invalid acquisition filter")
+        }
+        if let modes = doc.tubeModes, !Set(modes.keys).isSubset(of:doc.fingerprints) ||
+            !modes.values.allSatisfy({ ["auto","raw"].contains($0) }) {
+            throw Failure("Invalid sample compensation settings")
         }
         if let matrices = doc.wspMatrices, !Set(matrices.keys).isSubset(of:doc.fingerprints) {
             throw Failure("Unknown matrix sample")
@@ -1003,10 +1014,15 @@ struct Project: Codable, Equatable {
 struct Channel: Codable, Identifiable {
     let name, marker, role: String
     var unit:String?
+    var compensated:Bool?
     var id: String { name }
+    // Never rename the detector key used by gates, matrices and analysis.
+    var displayName:String {
+        role == "signal" && compensated == true && !name.lowercased().hasPrefix("comp-") ? "Comp-" + name : name
+    }
     var label: String {
         if role == "time" {return name + " (" + (unit ?? "ticks") + ")"}
-        return marker.isEmpty ? name : "\(marker)  ·  \(name)"
+        return marker.isEmpty ? displayName : "\(marker)  ·  \(displayName)"
     }
 }
 struct Stat: Codable, Identifiable, Equatable {
@@ -1020,6 +1036,8 @@ struct Sample: Codable {
     let file, sha, version: String
     var acquired:Int?
     var pending:Bool?
+    var automatic, matrixSource:String?
+    var compensated:[String]?
     var stats: [Stat]
     var label: String { (file as NSString).deletingPathExtension }
 }
@@ -1047,6 +1065,12 @@ struct Frame: Codable {
     var samples: [Sample]
     var hasPendingSamples: Bool { samples.contains { $0.pending == true } }
     let channels: [Channel]
+    func label(_ name:String, for samples:[Sample]) -> String {
+        guard var channel = channels.first(where:{$0.name == name}) else { return name }
+        let count = samples.filter { $0.compensated?.contains(name) == true }.count
+        channel.compensated = count > 0 && count == samples.count
+        return channel.label
+    }
     let x, y: String
     let scales: [String:String]
     var pointToken: String?

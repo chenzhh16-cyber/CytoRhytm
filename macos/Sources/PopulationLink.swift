@@ -86,6 +86,7 @@ struct PopulationLink {
         // Membership comes from the saved row keys. Keep the parent path on
         // the first link so the training worker can reuse its loaded samples.
         plane.residual = run.residual
+        plane.tubeModes = run.tubeModes
         plane.exclusions = run.exclusions
         // Different versions can share channel values only when the ordered
         // sample and event keys match. Labels, colors and counts are rebuilt.

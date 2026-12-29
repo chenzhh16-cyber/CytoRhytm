@@ -17,7 +17,7 @@ import numpy as np
 from flowutils import transforms
 
 from .cache import ColumnCache, GateSnapshot, config_key as _config_key, ram, worker_budget
-from .analysis import prepare, _compensate, adjust, logicle_column
+from .analysis import prepare, _compensate, adjust, automatic_mode, logicle_column
 from .fcs import AnalysisError, PanelPreload, align, channel_bounds, read_sample
 from .gates import gate_column, populations, statistics
 from .run import run, _unique_keys
@@ -72,8 +72,9 @@ def gate_rule(gate, scales):
     return rule
 
 
-def plan_for(project, detectors):
-    if project["mode"] not in COMPENSATION:
+def plan_for(project, panel):
+    detectors = panel.detectors
+    if project["mode"] != "auto" and project["mode"] not in COMPENSATION:
         raise AnalysisError("请选择数据的补偿状态")
     scales = project["scales"]
     if not isinstance(scales, dict) or not scales.keys() <= set(detectors):
@@ -82,7 +83,9 @@ def plan_for(project, detectors):
         scale_rule(scale)
     # Each gate carries the transforms used when drawn. Display changes must never
     # recalculate an existing gate under a different coordinate system.
-    base = COMPENSATION[project["mode"]].copy()
+    # Resolve auto to ordinary CLI configurations, including the first render
+    # and appends where the client doesn't yet know the new fingerprints.
+    base = COMPENSATION.get(project["mode"], {"state": "unknown"}).copy()
     if "residual" in project:
         base["residual"] = project["residual"]
     plan = dict(compensation=base, transforms={},
@@ -98,12 +101,31 @@ def plan_for(project, detectors):
             raise AnalysisError("WSP time axis mismatch")
         plan["time_axes"] = {"s_"+sha[:20]:clock for sha,clock in clocks.items()}
     matrices = project.get("wspMatrices", {})
+    modes = project.get("tubeModes", {})
+    if (not isinstance(modes, dict) or not modes.keys() <= set(project["fingerprints"])
+            or any(m not in ("auto", "raw") for m in modes.values())):
+        raise AnalysisError("样本补偿设置无效")
+    if project["mode"] == "auto" or modes:
+        configs = {}
+        for sample in panel.samples:
+            mode = modes.get(sample.fingerprint, project["mode"])
+            if sample.fingerprint in matrices:
+                continue
+            if mode == "auto":
+                decision = automatic_mode(sample)
+                mode = ("embedded" if decision == "embedded" else
+                        "unmixed" if decision in ("processed", "disabled", "spectral") else "raw")
+            config = COMPENSATION[mode].copy()
+            if "residual" in base:
+                config["residual"] = base["residual"]
+            configs[sample.id] = config
+        plan["per_sample"] = configs
     if matrices:
         if not matrices.keys() <= set(project["fingerprints"]):
             raise AnalysisError("WSP sample matrix mismatch")
-        plan["per_sample"] = {"s_"+sha[:20]:dict(config,state="uncompensated",source="explicit",
+        plan.setdefault("per_sample", {}).update({"s_"+sha[:20]:dict(config,state="uncompensated",source="explicit",
                                **({"residual":base["residual"]} if "residual" in base else {}))
-                              for sha,config in matrices.items()}
+                              for sha,config in matrices.items()})
     overrides = project.get("tubeGates", {})
     if not isinstance(overrides, dict) or not overrides.keys() <= set(project["fingerprints"]):
         raise AnalysisError("项目中的独立门与样本不匹配")
@@ -624,7 +646,7 @@ class Session:
         selected = [hashes[i] for i in indices]
         subset = dict(project, selected=0, focus=parent, paths=[paths[i] for i in indices],
                       fingerprints=selected)
-        for key in ("wspTime", "wspMatrices", "exclusions", "tubeGates"):
+        for key in ("wspTime", "wspMatrices", "tubeModes", "exclusions", "tubeGates"):
             if key in project:
                 subset[key] = {sha:project[key][sha] for sha in selected if sha in project[key]}
         overrides = subset.get("tubeGates", {})
@@ -659,7 +681,7 @@ class Session:
             raise AnalysisError("不支持此项目版本")
         if project["x"] == project["y"] or any(project[k] not in self.panel.detectors for k in ("x", "y")):
             raise AnalysisError("请指定面板中的两个不同通道")
-        return plan_for(project, self.panel.detectors)
+        return plan_for(project, self.panel)
 
     def evaluate(self, project, *, loaded=None, progress=None, deferred=None, worker_limit=6, publish=True,
                  prefetch_axes=False):
@@ -684,7 +706,7 @@ class Session:
             panel_bytes = sum(k[3] for k in key)
             axes = (project["x"] or "FSC-A", project["y"] or "SSC-A")
             prefetch = (prefetch_axes and self.gate_store is not None and panel_bytes >= SHARED_PANEL_BYTES
-                        and project["mode"] in ("raw","already","unmixed")
+                        and project["mode"] in ("auto","raw","already","unmixed")
                         and not any(project.get(k) for k in ("residual","wspMatrices","wspTime")))
             if prefetch:
                 # Reserve space for new tubes only. Keep the selected tube's
@@ -832,7 +854,15 @@ class Session:
 
     def summary(self, i):
         s = self.panel.samples[i]
+        details = self.prepared[i].compensation
+        detectors = list(details.get("detectors", []))
+        residual = details.get("residual")
+        if residual:
+            for j, name in enumerate(residual["detectors"]):
+                if name not in detectors and any(row[j] != 0 for k,row in enumerate(residual["matrix"]) if k != j):
+                    detectors.append(name)
         return dict(file=s.name, sha=s.fingerprint, version=s.version,
+                    automatic=automatic_mode(s), matrixSource=details["source"], compensated=detectors,
                     stats=self.summaries[i], acquired=len(s.raw))
 
     def gate_summary(self, project):
@@ -1020,11 +1050,13 @@ class Session:
                 histogram = bins.tolist()
                 histogram_piled = int(outside.sum())
         points.tofile(self.directory / "points.f32")
+        rows = summaries()
+        compensated = set(rows[selected]["compensated"])
         result = dict(axes=axes, histogram=histogram, count=count, pointCount=len(points),
                     piled=int(outside.sum()), histogramPiled=histogram_piled,
                     x=project["x"], y=project["y"], scales=project["scales"],
-                    samples=summaries(),
-                    channels=[dict(name=c.detector, marker=c.marker, role=c.role,
+                    samples=rows,
+                    channels=[dict(name=c.detector, marker=c.marker, role=c.role, compensated=c.detector in compensated,
                                    unit=("s" if self.panel.samples[selected].timestep or self.prepared[selected].time_axis else c.unit or "ticks") if c.role == "time" else c.unit)
                               for c in self.panel.samples[0].channels])
 

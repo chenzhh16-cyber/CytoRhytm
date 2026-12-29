@@ -117,7 +117,7 @@ struct WorkbenchHeader: View {
                         .disabled(m.project.tables?.contains(where:{$0.result != nil}) != true)
                     Button(m.tr("Export current table to CSV…","导出当前表 CSV…")) { m.export() }.disabled(!m.readyToExport)
                 } else if m.panel != .layout {
-                    Button(m.panel == .compensation ? m.tr("Export applied matrix CSV","导出已应用矩阵 CSV") : m.tr("Export CSV","导出 CSV")) { m.export() }.disabled(!m.readyToExport)
+                    Button(m.panel == .compensation ? m.tr("Export residual matrix CSV","导出残余微调矩阵 CSV") : m.tr("Export CSV","导出 CSV")) { m.export() }.disabled(!m.readyToExport)
                 }
                 if m.panel == .clusters {
                     Button(m.tr("Event labels CSV","逐事件簇标签 CSV")) { m.exportResult(events:true) }.disabled(m.report == nil)

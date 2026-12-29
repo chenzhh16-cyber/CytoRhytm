@@ -370,7 +370,7 @@ final class Bridge {
         let details = try JSONDecoder().decode(FitDetails.self,from:reply)
         let run = try Embedding(id:UUID(),options:opts,details:details,
             fingerprints:opts.indices.map{doc.fingerprints[$0]},gates:doc.gates,
-            xy:take("umap.f32"),keys:take("keys.u32"),tubeGates:doc.tubeGates,exclusions:doc.exclusions,residual:doc.residual)
+            xy:take("umap.f32"),keys:take("keys.u32"),tubeGates:doc.tubeGates,exclusions:doc.exclusions,residual:doc.residual,tubeModes:doc.tubeModes)
         try run.validate(doc)
         return run
     }
@@ -403,6 +403,7 @@ final class Bridge {
         try labels.write(to:url,options:.atomic)
         var source = doc
         source.residual = run.residual
+        source.tubeModes = run.tubeModes
         let command = run.result.heat == nil ? "markerHeatmap" : "markerMedians"
         let data = try send(command,source,token,analysis:run.options)
         let reply = try JSONDecoder().decode(Reply.self,from:data)

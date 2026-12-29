@@ -9,7 +9,7 @@ extension Project {
     // projection when a single compatible run exists. Never use the last tab.
     func originalMap(for name:String) -> UUID? {
         guard let gate = activeGates.first(where:{$0.id == name && $0.kind == "membership"}) else {return nil}
-        if let id = gate.embeddingID {return id}
+        if let id = gate.embeddingID {return availableMaps.contains(where:{$0.id == id}) ? id : nil}
         guard gate.origin != nil else {return nil}
         let candidates = availableMaps.filter{$0.options.parent == gate.parent}
         return candidates.count == 1 ? candidates[0].id : nil
@@ -26,7 +26,7 @@ extension Project {
             guard let origin = item.origin,let first = origin.split(separator:"/").first else {return nil}
             return UUID(uuidString:String(first))
         }.first
-        let cluster = clusterRuns?.first{$0.id == clusterID && $0.residual == residual}
+        let cluster = clusterRuns?.first{$0.id == clusterID && $0.residual == residual && $0.tubeModes == tubeModes}
         var source = self
         source.focus = gate
         var figure = Figure(source,selected)

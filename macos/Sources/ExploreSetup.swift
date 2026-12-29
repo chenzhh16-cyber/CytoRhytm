@@ -28,6 +28,9 @@ struct ExploreWorkbench: View {
                         }
                     }
                     Spacer(minLength:0)
+                    if m.mapOpen, let i = m.project.embeddingIndex, let run = m.project.embeddings?[i] {
+                        RemoveEmbeddingButton(m:m,run:run)
+                    }
                     if m.mapOpen ? m.project.embeddingIndex != nil : m.project.cluster != nil {
                         Button { m.copyExploration = true; m.editingExploration = true } label: {
                             Label(m.tr("Edit a copy","复制并调整"),systemImage:"doc.on.doc")
@@ -424,8 +427,8 @@ private struct ExploreSetup: View {
     private func channel(_ c:Channel) -> some View {
         HStack(spacing:4) {
             VStack(alignment:.leading,spacing:1) {
-                Text(c.marker.isEmpty ? c.name : c.marker).lineLimit(1).fontWeight(.medium)
-                if !c.marker.isEmpty {Text(c.name).supporting().lineLimit(1)}
+                Text(c.marker.isEmpty ? c.displayName : c.marker).lineLimit(1).fontWeight(.medium)
+                if !c.marker.isEmpty {Text(c.displayName).supporting().lineLimit(1)}
             }.frame(maxWidth:.infinity,alignment:.leading).help(c.label)
             if mapping { Toggle("UMAP " + c.label,isOn:check(c.name,$map)).labelsHidden().frame(width:48) }
             if clustering { Toggle(m.tr("Cluster","分群") + c.label,isOn:check(c.name,$cluster)).labelsHidden().frame(width:48) }

@@ -191,7 +191,7 @@ struct MapResults: View {
     }
     private func channel(_ id: String) -> String {
         let c = frame.channels.first{$0.name == id}
-        return c?.marker.isEmpty == false ? c!.marker : id
+        return c?.marker.isEmpty == false ? c!.marker : c?.displayName ?? id
     }
     private var top: some View {
         HStack(spacing:12) {

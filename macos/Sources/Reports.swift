@@ -2,6 +2,14 @@ import SwiftUI
 
 private func number(_ value: Double) -> String { value.formatted(.number.precision(.fractionLength(0...2))) }
 
+private extension Report {
+    func channelLabel(_ name:String, _ index:Int, _ m:Workspace) -> String {
+        guard var channel = m.frame?.channels.first(where:{$0.name == name}) else {return name}
+        channel.compensated = result.compensatedChannels?[index]?.contains(name)
+        return channel.label
+    }
+}
+
 struct ReportView: View {
     @ObservedObject var m: Workspace
     let settings: AnalysisOptions
@@ -130,7 +138,7 @@ struct ReportSheet: View {
                         ctx.stroke(line,with:.color(Theme.ink),lineWidth:1.85)
                     }
                 }.frame(height:148).border(Theme.border)
-                HStack { Text(number(low)); Spacer(); Text(m.label(opts.features[0])+" · "+m.tr("Linear","线性")); Spacer(); Text(number(high)) }.supporting()
+                HStack { Text(number(low)); Spacer(); Text(report.channelLabel(opts.features[0],f.index,m)+" · "+m.tr("Linear","线性")); Spacer(); Text(number(high)) }.supporting()
             }
             if let parts = f.fractions, let peaks = f.peaks, f.valid {
                 HStack(spacing:24) {
@@ -226,7 +234,7 @@ struct PopulationTable: View {
         let tube = (file as NSString).deletingPathExtension
         let gate = m.gateLabel(row.gate ?? opts.parent)
         ForEach(0..<(freq ? 1 : opts.features.count),id:\.self) { j in
-            let name = freq ? row.parentGate.map(m.gateLabel) ?? "—" : m.label(opts.features[j])
+            let name = freq ? row.parentGate.map(m.gateLabel) ?? "—" : report.channelLabel(opts.features[j],row.index,m)
             if search.isEmpty || (file+" "+gate+" "+name).localizedCaseInsensitiveContains(search) {
                 HStack(spacing:12) {
                     nameCell(tube,width:nameWidth,full:file)

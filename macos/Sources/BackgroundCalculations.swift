@@ -150,7 +150,7 @@ extension Workspace {
 
 extension Project {
     func samePanelInputs(_ other:Project) -> Bool {
-        paths == other.paths && fingerprints == other.fingerprints && mode == other.mode &&
+        paths == other.paths && fingerprints == other.fingerprints && mode == other.mode && tubeModes == other.tubeModes &&
         residual == other.residual && wspMatrices == other.wspMatrices && wspTime == other.wspTime &&
         exclusions == other.exclusions
     }
@@ -158,7 +158,7 @@ extension Project {
         samePanelInputs(other) && fingerprints.indices.allSatisfy { gatesFor($0) == other.gatesFor($0) }
     }
     func matchesAnalysis(_ original:Project,_ options:AnalysisOptions) -> Bool {
-        guard mode == original.mode, residual == original.residual,
+        guard mode == original.mode, tubeModes == original.tubeModes, residual == original.residual,
               wspMatrices == original.wspMatrices, wspTime == original.wspTime else {return false}
         if options.kind == .statistics && (options.methods ?? ["graphGeoMean"]).contains(where:{["mode","graphGeoMean"].contains($0)}) &&
             options.features.contains(where:{scales[$0] != original.scales[$0]}) {return false}

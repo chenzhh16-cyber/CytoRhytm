@@ -28,6 +28,39 @@ final class MatrixEditor: ObservableObject {
     }
 }
 
+struct CompensationMenu: View {
+    @ObservedObject var m:Workspace
+    let sample:Sample
+    private var mode:String { m.project.tubeModes?[sample.sha] ?? m.project.mode }
+    private var warning:Bool { mode == "auto" && sample.automatic == "invalid" }
+    var body:some View {
+        if m.project.wspSource != nil || sample.matrixSource == "explicit" {
+            Text(m.modeLabel(sample))
+        } else {
+            Menu {
+                Text(sample.label)
+                Picker(m.tr("Base compensation","基础补偿"),selection:Binding(get:{mode},set:{m.setTubeMode($0,for:sample)})) {
+                    if !["auto","raw"].contains(m.project.mode) {
+                        Text(m.tr("Project default","项目原设置")).tag(m.project.mode)
+                    }
+                    Text(m.tr("Automatic","自动识别")).tag("auto")
+                    Text(m.tr("Skip embedded matrix","跳过文件内矩阵")).tag("raw")
+                }.pickerStyle(.inline)
+                Divider()
+                Text(m.tr("This tube only. Gates recalculate. Residual adjustments stay active.",
+                          "仅重算本管圈门，保留残余微调。"))
+            } label: {
+                HStack(spacing:4) {
+                    Image(systemName:warning ? "exclamationmark.triangle" : "square.grid.3x3")
+                    Text(m.modeLabel(sample))
+                }.foregroundStyle(warning ? Color.orange : Theme.green)
+            }.menuStyle(.borderlessButton).fixedSize()
+                .disabled(m.importing || m.busy != nil || m.matrixDraft != nil || m.gateNaming != nil)
+                .help(m.tr("Change base compensation for this tube","切换本管的基础补偿设置"))
+        }
+    }
+}
+
 struct CompensationView: View {
     @ObservedObject var m: Workspace
     let frame: Frame
@@ -40,13 +73,7 @@ struct CompensationView: View {
     @State private var typed = ["",""]
     @State private var overlay = false
     @State private var fine = false
-    @State private var dragStart: (vertical:Bool,value:Double)?
-    private var span: Double {
-        let peak = draft.matrix.enumerated().reduce(0.0) { acc,row in
-            max(acc,row.element.enumerated().filter{$0.offset != row.offset}.map{abs($0.element)}.max() ?? 0)
-        }
-        return max(0.02,pow(2,ceil(log2(max(0.02,peak)/0.02)))*0.02)
-    }
+    @State private var stroke: MatrixStroke?
     @State private var undo: [Adjustment] = []
     @FocusState private var typing: Int?
     private var names: [String] { draft.detectors }
@@ -93,24 +120,39 @@ struct CompensationView: View {
         next.matrix[index == 0 ? x : y][index == 0 ? y : x] = value
         change(next)
     }
-    // Lock to the dominant axis at mouse-down. Cross-axis jitter should never
-    // edit the reciprocal coefficient as a side effect.
-    private func drag(_ offset: CGSize, _ i: Int, _ j: Int) {
-        if dragStart == nil {
+    // A stroke owns its origin and axis. The draft, not the arrow, owns
+    // the cumulative coefficient. A new stroke can start anywhere.
+    private func drag(_ origin:CGPoint, _ offset:CGSize, _ i:Int, _ j:Int, small:Bool, shift:Bool) {
+        if stroke == nil {
             guard max(abs(offset.height),abs(offset.width)) >= 2 else {return}
             select(i,j)
             let vertical = abs(offset.height) >= abs(offset.width)
-            dragStart = (vertical,vertical ? draft.matrix[i][j] : draft.matrix[j][i])
-            remember()
+            stroke = MatrixStroke(origin:origin,small:small,vertical:vertical,
+                                  initial:vertical ? draft.matrix[i][j] : draft.matrix[j][i])
         }
-        guard let start = dragStart else {return}
-        let k = fine || NSEvent.modifierFlags.contains(.shift) ? 0.00001 : 0.0001
-        let delta = start.vertical ? offset.height : -offset.width
-        let v = ((start.value + Double(delta)*k)*1e7).rounded()/1e7
-        let a = start.vertical ? i : j, b = start.vertical ? j : i
-        guard draft.matrix[a][b] != v else { return }
-        draft.matrix[a][b] = v
+        guard var active = stroke else {return}
+        let distance = active.vertical ? offset.height : -offset.width
+        guard distance != active.distance else {return}
+        // Shift affects only new movement. Releasing it at mouse-up must
+        // never multiply all the preceding fine movement by ten.
+        active.change += Double(distance-active.distance) * (fine || shift ? 0.00001 : 0.0001)
+        active.distance = distance
+        stroke = active
+        let a = active.vertical ? i : j, b = active.vertical ? j : i
+        let value = abs(active.change) < 1e-12 ? active.initial : ((active.initial + active.change)*1e7).rounded()/1e7
+        guard draft.matrix[a][b] != value else {return}
+        draft.matrix[a][b] = value
         updateField(); preview()
+    }
+    private func finishDrag() {
+        guard let active = stroke else {return}
+        stroke = nil
+        let a = active.vertical ? x : y, b = active.vertical ? y : x
+        if draft.matrix[a][b] != active.initial {
+            var prior = draft
+            prior.matrix[a][b] = active.initial
+            undo = Array((undo + [prior]).suffix(32))
+        }
     }
     private func coefficient(_ index:Int) -> some View {
         let a = index == 0 ? x : y, b = index == 0 ? y : x
@@ -118,7 +160,7 @@ struct CompensationView: View {
         let arrow = index == 0 ? (value >= 0 ? "↓" : "↑") : (value >= 0 ? "←" : "→")
         return HStack(spacing:4) {
             Text(arrow + (index == 0 ? " X→Y" : " Y→X")).fontWeight(.semibold)
-                .foregroundStyle(index == 0 ? Theme.green : MatrixArrows.amber)
+                .foregroundStyle(index == 0 ? Theme.green : MatrixArrow.amber)
             TextField("0",text:$typed[index]).multilineTextAlignment(.trailing).monospacedDigit()
                 .frame(minWidth:45,maxWidth:78).focused($typing,equals:index)
                 .foregroundStyle(parsed(index) == nil ? Color.red : Theme.ink)
@@ -133,17 +175,24 @@ struct CompensationView: View {
                 .buttonStyle(.plain).help(m.tr("Zero this coefficient","当前系数归零"))
         }.font(.system(size:12))
     }
-    private func short(_ index: Int) -> String {
+    private func label(_ name:String) -> String {
+        frame.label(name,for:[frame.samples[tube]])
+    }
+    private func title(_ index:Int, compact:Bool = false) -> some View {
         let name = names[index]
         let marker = frame.channels.first{$0.name == name}?.marker ?? ""
-        return marker.isEmpty ? name : marker
+        let compensated = frame.samples[tube].compensated?.contains(name) == true
+        // A shared prefix and instrument suffix can hide every distinguishing
+        // character in a 64 pt cell. Give the prefix its own line in headers.
+        return VStack(spacing:0) {
+            if compensated && !compact && !name.lowercased().hasPrefix("comp-") {
+                Text("Comp-").font(.system(size:9,weight:.medium)).foregroundStyle(Theme.green)
+            }
+            Text(marker.isEmpty ? name : marker).font(.system(size:11.5,weight:.medium))
+                .lineLimit(1).minimumScaleFactor(0.82).truncationMode(.tail).foregroundStyle(Theme.muted)
+        }.help(label(name))
     }
-    private func title(_ index: Int) -> some View {
-        Text(short(index)).font(.system(size:11.5,weight:.medium))
-            .lineLimit(1).truncationMode(.middle).foregroundStyle(Theme.muted)
-            .help(m.label(names[index]))
-    }
-    private func item(_ i: Int, _ j: Int, _ side: CGFloat, _ scale: Double) -> some View {
+    private func item(_ i: Int, _ j: Int, _ side: CGFloat) -> some View {
         let active = (x == i && y == j) || (x == j && y == i)
         let diagonal = i == j
         let v = draft.matrix[i][j], h = draft.matrix[j][i]
@@ -151,27 +200,30 @@ struct CompensationView: View {
             ZStack {
                 if let data = editor.result {
                     MatrixScatter(data:data,x:i,y:j)
-                    if !diagonal { MatrixArrows(vertical:v,horizontal:h,span:scale,small:true) }
                 }
             }.padding(4)
             if diagonal {
-                title(i).frame(height:15)
+                title(i,compact:true).frame(height:15)
             } else {
                 HStack(spacing:3) {
                     Text((v < 0 ? "↑" : "↓")+String(format:"%.3g",abs(v)*100)).foregroundStyle(v == 0 ? Theme.muted : Theme.green)
-                    Text((h < 0 ? "→" : "←")+String(format:"%.3g",abs(h)*100)).foregroundStyle(h == 0 ? Theme.muted : MatrixArrows.amber)
+                    Text((h < 0 ? "→" : "←")+String(format:"%.3g",abs(h)*100)).foregroundStyle(h == 0 ? Theme.muted : MatrixArrow.amber)
                 }.font(.system(size:10,weight:.medium)).lineLimit(1).minimumScaleFactor(0.68)
                     .monospacedDigit().frame(height:15)
             }
         }.frame(width:side,height:side)
         .background(active ? Theme.pale : diagonal ? Theme.background : Color.white,in:RoundedRectangle(cornerRadius:5))
         .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(active ? Theme.green : Theme.grid,lineWidth:active ? 1.6 : 1))
-        .contentShape(Rectangle())
-        .onTapGesture { select(i,j) }
-        .simultaneousGesture(DragGesture(minimumDistance:3).onChanged { d in
-            if !diagonal { drag(d.translation,i,j) }
-        }.onEnded { _ in dragStart = nil })
-        .help(diagonal ? m.label(names[i]) : m.label(names[i])+" × "+m.label(names[j]))
+        .overlay {
+            if x == i, y == j, let stroke, stroke.small { MatrixArrow(stroke:stroke) }
+        }
+        .overlay {
+            if !diagonal {
+                MatrixDrag(identifier:"matrix.cell.\(i).\(j)",begin:{select(i,j)},
+                           move:{drag($0,$1,i,j,small:true,shift:$2)},finish:finishDrag)
+            }
+        }
+        .help(diagonal ? label(names[i]) : label(names[i])+" × "+label(names[j]))
     }
     private var grid: some View {
         VStack(alignment:.leading,spacing:12) {
@@ -181,13 +233,12 @@ struct CompensationView: View {
                 Spacer()
                 Button(m.tr("Reset matrix","重置矩阵")) { change(Adjustment(names)) }.buttonStyle(ActionStyle(plain:true)).disabled(draft.identity)
             }
-            let scale = span
             HStack(spacing:13) {
                 Text(m.tr("Columns X · Rows Y","列 X · 行 Y")).supporting()
                 Text("↕ X→Y %").foregroundStyle(Theme.green)
-                Text("↔ Y→X %").foregroundStyle(MatrixArrows.amber)
+                Text("↔ Y→X %").foregroundStyle(MatrixArrow.amber)
                 Spacer()
-                Text(m.tr("Arrow scale","箭头量程") + String(format:" ±%g%%",scale*100)).supporting()
+                Text(m.tr("Drag again to adjust · ⇧ Fine","松手保留数值，继续拖动可累加 · ⇧ 微调")).supporting()
             }.font(.system(size:12,weight:.medium))
             GeometryReader { geo in
                 let side = max(64,min(126, floor(min((geo.size.width-87)/CGFloat(n),(geo.size.height-33)/CGFloat(n)))-3))
@@ -197,7 +248,7 @@ struct CompensationView: View {
                             ForEach(names.indices,id:\.self) { i in
                                 LazyHStack(spacing:3) {
                                     title(i).frame(width:81,alignment:.trailing)
-                                    ForEach(0...i,id:\.self) { j in item(j,i,side,scale) }
+                                    ForEach(0...i,id:\.self) { j in item(j,i,side) }
                                 }.frame(height:side)
                             }
                         } header: {
@@ -214,11 +265,11 @@ struct CompensationView: View {
     private var pair: some View {
         HStack(spacing:10) {
             Picker("X",selection:Binding(get:{x},set:{ select($0,$0 == y ? x : y) })) {
-                ForEach(names.indices,id:\.self) { i in Text(m.label(names[i])).tag(i) }
+                ForEach(names.indices,id:\.self) { i in Text(label(names[i])).tag(i) }
             }
             Button { select(y,x) } label: { Image(systemName:"arrow.left.arrow.right") }.buttonStyle(.plain)
             Picker("Y",selection:Binding(get:{y},set:{ select($0 == x ? y : x,$0) })) {
-                ForEach(names.indices,id:\.self) { i in Text(m.label(names[i])).tag(i) }
+                ForEach(names.indices,id:\.self) { i in Text(label(names[i])).tag(i) }
             }
         }
     }
@@ -227,10 +278,12 @@ struct CompensationView: View {
             let size = max(1,min(geo.size.height-28,geo.size.width-54))
             ZStack(alignment:.topLeading) {
                 MatrixScatter(data:data,x:x,y:y,large:true,overlay:overlay)
-                    .overlay {MatrixArrows(vertical:draft.matrix[x][y],horizontal:draft.matrix[y][x],span:span)}
+                    .overlay {
+                        if let stroke, !stroke.small { MatrixArrow(stroke:stroke) }
+                    }
                     .background(.white).border(Theme.border).contentShape(Rectangle())
                     .overlay {
-                        MatrixDrag(move:{ drag($0,x,y) },finish:{dragStart = nil})
+                        MatrixDrag(move:{ drag($0,$1,x,y,small:false,shift:$2) },finish:finishDrag)
                     }
                     .frame(width:size,height:size)
                 ForEach(data.axes[x].ticks.indices,id:\.self) { i in
@@ -258,6 +311,7 @@ struct CompensationView: View {
                     ForEach(frame.samples[tube].stats){ s in Text(m.gateLabel(s.id)).tag(s.id) }
                 }
             }
+            CompensationMenu(m:m,sample:frame.samples[tube]).font(.caption)
             pair
             HStack(spacing:12) {
                 coefficient(0)
@@ -360,29 +414,34 @@ private struct MatrixScatter: View {
     }
 }
 
-private struct MatrixArrows: View {
-    let vertical, horizontal, span: Double
-    var small = false
+private struct MatrixStroke {
+    let origin:CGPoint
+    let small,vertical:Bool
+    let initial:Double
+    var distance:CGFloat = 0
+    var change:Double = 0
+}
+
+private struct MatrixArrow: View {
+    let stroke:MatrixStroke
     static let amber = Color(red:0.76,green:0.32,blue:0.04)
-    var body: some View {
-        Canvas { context,size in
-            let o = CGPoint(x:size.width/2,y:size.height/2)
-            let maxLength = min(size.width,size.height)*0.42
-            for i in 0...1 {
-                let value = i == 0 ? vertical : horizontal
-                guard value != 0 else {continue}
-                let length = abs(value)/span*maxLength
-                var c = context
-                c.translateBy(x:o.x,y:o.y)
-                c.rotate(by:.degrees(i == 0 ? (value > 0 ? 90 : -90) : (value > 0 ? 180 : 0)))
-                let head = min(length*0.55,small ? 3 : 8)
-                var path = Path()
-                path.move(to:.zero); path.addLine(to:CGPoint(x:length,y:0))
-                path.addLine(to:CGPoint(x:length-head,y:-head*0.66))
-                path.move(to:CGPoint(x:length,y:0)); path.addLine(to:CGPoint(x:length-head,y:head*0.66))
-                c.stroke(path,with:.color(.white.opacity(0.96)),style:StrokeStyle(lineWidth:small ? 3.2 : 5,lineCap:.round,lineJoin:.round))
-                c.stroke(path,with:.color(i == 0 ? Theme.green : Self.amber),style:StrokeStyle(lineWidth:small ? 1.6 : 2.6,lineCap:.round,lineJoin:.round))
-            }
+    var body:some View {
+        Canvas { c,size in
+            let small = stroke.small, vertical = stroke.vertical
+            let delta = vertical ? stroke.distance : -stroke.distance
+            let start = vertical ? stroke.origin.y : stroke.origin.x
+            let limit = vertical ? size.height : size.width
+            let length = min(abs(delta),delta > 0 ? limit-start : start)
+            guard length > 0 else {return}
+            c.translateBy(x:stroke.origin.x,y:stroke.origin.y)
+            c.rotate(by:.degrees(vertical ? (delta > 0 ? 90 : -90) : (delta > 0 ? 0 : 180)))
+            let head = min(length*0.55,small ? 4 : 8)
+            var path = Path()
+            path.move(to:.zero); path.addLine(to:CGPoint(x:length,y:0))
+            path.addLine(to:CGPoint(x:length-head,y:-head*0.66))
+            path.move(to:CGPoint(x:length,y:0)); path.addLine(to:CGPoint(x:length-head,y:head*0.66))
+            c.stroke(path,with:.color(.white.opacity(0.96)),style:StrokeStyle(lineWidth:small ? 3.2 : 5,lineCap:.round,lineJoin:.round))
+            c.stroke(path,with:.color(vertical ? Theme.green : Self.amber),style:StrokeStyle(lineWidth:small ? 1.6 : 2.6,lineCap:.round,lineJoin:.round))
         }.allowsHitTesting(false)
     }
 }
@@ -390,21 +449,26 @@ private struct MatrixArrows: View {
 // Track the first mouse-down in window coordinates. Preview updates must not
 // change the drag origin, including when the window is becoming key.
 private struct MatrixDrag: NSViewRepresentable {
-    let move: (CGSize) -> Void
+    var identifier = "matrix.pointer"
+    var begin:() -> Void = {}
+    let move: (CGPoint,CGSize,Bool) -> Void
     let finish: () -> Void
     final class Surface: NSView {
         var handlers: MatrixDrag?
-        var origin: CGPoint?
+        var origin: (window:CGPoint,local:CGPoint)?
+        override var isFlipped:Bool {true}
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func resetCursorRects() { addCursorRect(bounds,cursor:.crosshair) }
         override func mouseDown(with event:NSEvent) {
             handlers?.finish()
-            origin = event.locationInWindow
+            handlers?.begin()
+            origin = (event.locationInWindow, convert(event.locationInWindow,from:nil))
         }
         override func mouseDragged(with event:NSEvent) {
             guard let origin else {return}
-            handlers?.move(CGSize(width:event.locationInWindow.x-origin.x,
-                                  height:origin.y-event.locationInWindow.y))
+            let offset = CGSize(width:event.locationInWindow.x-origin.window.x,
+                                height:origin.window.y-event.locationInWindow.y)
+            handlers?.move(origin.local,offset,event.modifierFlags.contains(.shift))
         }
         override func mouseUp(with event:NSEvent) {
             mouseDragged(with:event)
@@ -413,9 +477,10 @@ private struct MatrixDrag: NSViewRepresentable {
         }
     }
     func makeNSView(context:Context) -> Surface {
-        let view = Surface()
-        view.identifier = NSUserInterfaceItemIdentifier("matrix.pointer")
-        return view
+        Surface()
     }
-    func updateNSView(_ view:Surface,context:Context) {view.handlers = self}
+    func updateNSView(_ view:Surface,context:Context) {
+        view.identifier = NSUserInterfaceItemIdentifier(identifier)
+        view.handlers = self
+    }
 }

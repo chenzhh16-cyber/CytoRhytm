@@ -53,6 +53,8 @@ class Sample:
     spill: dict[str, str]
     raw: np.ndarray | ColumnMatrix = field(repr=False)
     acquired: np.ndarray | ColumnMatrix = field(repr=False)
+    # Retain only the processing hint, not arbitrary FCS metadata.
+    processing_hint: str | None = None
 
     @property
     def id(self):
@@ -670,6 +672,36 @@ def freeze_correction(data):
     return data
 
 
+def _processing_hint(filename, text, channels):
+    """Veto automatic compensation before examining a possibly stale SPILL."""
+    def key(value):
+        return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+    flags = {key(k): v.strip().casefold() for k, v in text.items()}
+    yes, no = {"1", "true", "yes", "on"}, {"0", "false", "no", "off"}
+    if any(flags.get(k) in yes for k in ("unmixed", "isunmixed", "unmixingapplied",
+                                          "spectrallyunmixed", "spectralunmixingapplied",
+                                          "compensated", "iscompensated", "compensationapplied")):
+        return "processed"
+    labels = [filename, text.get("fil", ""), text.get("smno", ""), flags.get("samplename", ""),
+              flags.get("datatype", ""), flags.get("processing", ""), flags.get("exporttype", "")]
+    if any(re.search(r"(?i)(?<![a-z])(?:unmixed|compensated)(?![a-z])|已解混|已补偿", s) for s in labels):
+        return "processed"
+    if any(re.match(r"(?i)^(?:comp(?:ensated)?|unmixed)[- _]", s)
+           for c in channels for s in (c.detector, c.marker)):
+        return "processed"
+    if flags.get("applycompensation") in no:
+        return "disabled"
+    # Spectral exports can retain a square residual matrix alongside unmixed
+    # events. An instrument name alone is a reason for review, not proof.
+    instrument = " ".join(flags.get(k, "") for k in ("cyt", "cytometer", "sys", "software", "creator"))
+    if (re.search(r"aurora|spectroflo|cytek|northern lights|facsdiscover|id7000|sa3800|spectral", instrument)
+            or any(("unmix" in k or k in ("spectral", "spectralmatrix")) and v and v not in no
+                   for k, v in flags.items())):
+        return "spectral"
+    return None
+
+
 def _read(path: Path, preload, workspace, expected):
     with path.open("rb", buffering=0) as stream:
         header = stream.read(58)
@@ -699,7 +731,8 @@ def _read(path: Path, preload, workspace, expected):
         if snapshot and snapshot.path is not None:
             snapshot.publish(raw._source, fingerprint)
     spill = {k: f.text[k] for k in ("spillover", "spill") if k in f.text}
-    return Sample(path.name, fingerprint, f.version, channels, step, spill, raw, acquired)
+    return Sample(path.name, fingerprint, f.version, channels, step, spill, raw, acquired,
+                  _processing_hint(path.name, f.text, channels))
 
 
 def read_sample(path, *, preload=(), workspace=None, expected=None):

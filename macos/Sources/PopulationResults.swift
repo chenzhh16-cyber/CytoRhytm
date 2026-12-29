@@ -137,6 +137,7 @@ struct PopulationResults: View {
                     .help(m.tr("Reuse SOM nodes and add a new result","复用原网格，新增一版分群结果"))
             }
             Spacer(minLength:1)
+            CellSuggestionMenu(m:m,run:run)
             Text(summary).supporting().lineLimit(1).help(options.features.joined(separator:", "))
             Button {name = run.name; rename = true} label: {Image(systemName:"info.circle").barIcon()}
                 .buttonStyle(.plain).popover(isPresented:$rename) { details }

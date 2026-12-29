@@ -5,7 +5,7 @@ enum Smoke {
     static func main() throws {
         signal(SIGPIPE, SIG_IGN)
         let args = CommandLine.arguments
-        guard args.count > 3, ["unmixed","already","raw","embedded"].contains(args[2]) else {
+        guard args.count > 3, ["auto","unmixed","already","raw","embedded"].contains(args[2]) else {
             throw Failure("Usage: BridgeTest new-folder mode sample.fcs [sample.fcs]")
         }
         let folder = URL(fileURLWithPath: args[1])
@@ -39,6 +39,36 @@ enum Smoke {
         }
         d = f.applying(to: d)
         print("Cancel + restart OK", f.count, f.channels.count, d.x, d.y)
+        if d.mode == "auto" {
+            guard Project().mode == "auto",
+                  Channel(name:"Comp-PE-A",marker:"",role:"signal",compensated:true).label == "Comp-PE-A"
+            else {throw Failure("Automatic import default or duplicated Comp- prefix")}
+            for i in d.paths.indices {
+                var doc = d
+                doc.selected = i
+                let view = try b.render(doc,token)
+                let sample = view.samples[i]
+                guard let applied = sample.compensated, let decision = sample.automatic,
+                      (decision == "embedded") == (sample.matrixSource == "embedded"),
+                      view.channels.allSatisfy({ c in
+                          let expected = applied.contains(c.name) ? "Comp-" + c.name : c.name
+                          return c.displayName == expected && c.label.contains(expected) && c.id == c.name
+                      }) else {throw Failure("Incorrect compensation label")}
+                print("Automatic",decision,view.channels.filter{$0.compensated == true}.map(\.displayName))
+                if !applied.isEmpty {
+                    doc.tubeModes = [sample.sha:"raw"]
+                    doc.schema = 9
+                    let override = folder.appendingPathComponent("override.cytorhytm")
+                    try doc.save(override)
+                    let loaded = try Project.open(override)
+                    let raw = try b.render(loaded,token)
+                    guard loaded == doc, raw.channels.allSatisfy({$0.displayName == $0.name}),
+                          raw.samples[i].matrixSource == "none",
+                          raw.samples.indices.allSatisfy({$0 == i || raw.samples[$0].compensated == f.samples[$0].compensated})
+                    else {throw Failure("Per-tube compensation override")}
+                }
+            }
+        }
         // Exercise nonempty gates using the full observed range.
         d.fullRange = true
         let full = try b.render(d, token)

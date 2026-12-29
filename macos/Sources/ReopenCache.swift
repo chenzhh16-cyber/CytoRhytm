@@ -59,6 +59,8 @@ struct ReopenCache {
         inputs.fingerprints = doc.fingerprints
         inputs.selected = doc.selected
         inputs.mode = doc.mode
+        inputs.tubeModes = doc.tubeModes
+        if doc.mode == "auto" || doc.tubeModes != nil { inputs.paths = doc.paths }
         inputs.residual = doc.residual
         inputs.wspMatrices = doc.wspMatrices
         inputs.wspTime = doc.wspTime
@@ -80,7 +82,7 @@ struct ReopenCache {
     private func checksum(_ doc: Project,_ bytes: Data) throws -> Data {
         var hash = SHA256()
         // Invalidate clipped XY and edge bins without evicting compatible masks.
-        hash.update(data:Data("panel-axis-v2".utf8))
+        hash.update(data:Data("panel-axis-v3".utf8))
         hash.update(data:try plotKey(doc))
         hash.update(data:bytes)
         return Data(hash.finalize())

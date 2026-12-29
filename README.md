@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文) · [Features](#what-it-does) · [Try the demo](#build-for-macos) · [Core algorithms](#core-algorithms) · [Validation](#validation) · [Architecture](docs/architecture.md) · [Roadmap](ROADMAP.md) · [Command line](#command-line) · [Contribute](#join-the-project) · [License](#license)
 
-**CytoRhytm is a native macOS app for flow cytometry.** Open FCS files, gate populations, run FlowSOM or K-means clustering, and compute joint UMAPs on the Apple silicon GPU. All data and computation stay offline on your Mac.
+**CytoRhytm is a native macOS app for flow cytometry.** Open FCS files, gate populations, run FlowSOM or K-means clustering, and compute joint UMAPs on the Apple silicon GPU. Analysis runs locally. Optional [MCP sharing](docs/mcp.md) lets a connected AI client inspect summaries and plots. Clients may forward results to their model providers.
 
 **Free and open source, forever.** Every feature in the official app is free for everyone. We’ll publish the source for every release under [GNU GPLv3](#license). No subscriptions or paid editions.
 
@@ -99,7 +99,7 @@ The synthetic panel contains six signal channels, two scatter channels and a DNA
 <summary>Gating, statistics and project files</summary>
 
 - **Export → Export to R / Python…** creates a folder with a compressed event table, sample and channel metadata, gate statistics, cluster counts and standalone readers. It retains all acquired events. Only mapped rows carry UMAP coordinates. Run `Rscript import.R` or `python3 import.py` inside the folder to verify the export.
-- The Mac app treats FCS files as compensated or unmixed by default and skips the embedded matrix. For raw data, review the [CLI compensation settings](docs/engine.md) before analysis. Raw spectral unmixing is outside the scope of this version.
+- New Mac projects check each FCS file and apply a valid embedded spillover matrix unless the file indicates prior compensation, spectral processing or disabled compensation. Look for `Comp-` on corrected detectors. Check the status in Gating and use **Skip embedded matrix** for unmarked files you know are already processed. Spectral files must already be unmixed. See [compensation settings](docs/engine.md).
 - Gates are shared by default. Choose an independent strategy for an individual tube. **Analysis → Compensation** allows matrix adjustments. Scatter and fluorescence axes share an automatic range across tubes and child gates. Offscreen events retain their gate membership and do not contribute to edge bins. Choose **Full range** to check for rare events, or **Logicle** to include nonpositive values. **Statistics** reports arithmetic means and medians on corrected linear values, independent of display scaling and clipping.
 - Saved statistics retain their original values. Recalculate a table after gate edits. Ordinary layout plots update with the gates. Export multiple tables to one Excel workbook or save a layout as PNG. Read-only FlowJo workspace import reports unmatched FCS files, unsupported gates and count discrepancies.
 - **Cell cycle** provides an exploratory DNA-content fit for singlets. Its current validation uses synthetic distributions.
@@ -151,7 +151,7 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 [主要功能](#主要功能) · [本地构建](#build-for-macos) · [核心算法](#核心算法) · [一起参与](#一起参与) · [LabRhytm](#用-labrhytm-设计流式实验) · [工作台指南](docs/macos.md) · [技术架构](docs/architecture.md) · [开发计划](ROADMAP.md)
 
-**CytoRhytm 是一款为 Apple 芯片 Mac 开发的原生流式细胞术分析软件。** 从读取 FCS、圈门、FlowSOM/K-means 分群到用 GPU 做多管联合 UMAP，数据和计算都离线留在本机。
+**CytoRhytm 是一款为 Apple 芯片 Mac 开发的原生流式细胞术分析软件。** 从读取 FCS、圈门、FlowSOM/K-means 分群到用 GPU 做多管联合 UMAP，分析在本机完成。手动开启 [MCP 共享](docs/mcp.md) 后，外部 AI 客户端可以读取摘要和图像，并可能将结果发送给模型服务商。
 
 **永久免费，永久开源。** 官方版的所有功能对每个人免费开放，无需订阅，不设付费版。每次发布，我们都会按 [GNU GPLv3](#license) 公开对应版本的源码。
 
@@ -222,7 +222,7 @@ CytoRhytm 的核心分析采用流式细胞术、机器学习和统计学中已�
 
 **比较群体比例时，用各管父门内的全部事件作分母。** 这里 A 管的分母是 52,000，B 管的分母是 64,000。UMAP 预览每管抽取 50,000 个事件，框选和 UMAP 导出只覆盖抽中的事件。将 UMAP 抽样设为全量，可对全部 116,000 个事件联合降维。
 
-新项目默认按已补偿或已解混处理，跳过内置矩阵。未经补偿的文件请先核对[命令行补偿设置](docs/engine.md)。在 **分析 → 补偿** 中可以微调矩阵。默认共用门树，也可为单管设置独立策略。
+新项目逐管识别并应用有效的文件内补偿矩阵，补偿后的通道显示 `Comp-`。检测到已补偿、已解混、光谱数据或文件明确禁用补偿时会跳过。若已处理的文件缺少识别标记，可在圈门页底部选择 **跳过文件内矩阵**。在 **分析 → 补偿** 中可微调残余溢出。详见[补偿设置](docs/macos.md)。默认共用门树，也可为单管设置独立策略。
 
 在 **分析 → 分群** 中可选择 FlowSOM 或 K-means。编辑门后，原统计表保留历史结果，可另算新表。普通排图随门更新，支持 Excel、CSV 和 PNG 导出。导入 FlowJo WSP 时，工作台会列出未匹配的样本、不支持的门及重算计数差异，保留原工作区文件。
 
