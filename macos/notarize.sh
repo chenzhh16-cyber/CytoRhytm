@@ -13,6 +13,10 @@ trap cleanup EXIT
 app="$stage/CytoRhytm.app"
 info=$app/Contents/Info.plist
 account=org.cytorhytm.desktop
+# Install macos/requirements-dmg.txt in a packaging-only environment.
+dmg_python="${DMG_PYTHON:-python3}"
+"$dmg_python" -c 'import dmgbuild'
+swift ../../macos/Installer.swift "$stage"
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     auth=(--keychain-profile "$NOTARY_PROFILE")
 else
@@ -30,17 +34,19 @@ version=$(plutil -extract CFBundleShortVersionString raw "$info")
 [[ ! -e "$build" ]] || { echo "Build $build already has artifacts. Use a fresh build number." >&2; exit 1; }
 # Staple the app separately so it remains verifiable after a drag install.
 # Only the disk image and its digest are published.
-ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$stage/submit.zip"
-xcrun notarytool submit "$stage/submit.zip" "${auth[@]}" --wait
+# Repackaging can reuse Apple's ticket for the exact same signed executable.
+# Stapling, ticket validation and Gatekeeper checks are always required.
+if [[ "${CYTORHYTM_REUSE_APP_TICKET:-0}" != 1 ]]; then
+    ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$stage/submit.zip"
+    xcrun notarytool submit "$stage/submit.zip" "${auth[@]}" --wait
+fi
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose "$app"
-mkdir "$stage/files" "$stage/install"
-mv "$app" "$stage/install/"
-ln -s /Applications "$stage/install/Applications"
+mkdir "$stage/files"
 archive="CytoRhytm-$version-$build-arm64.dmg"
 image="$stage/files/$archive"
-hdiutil create -quiet -fs HFS+ -volname CytoRhytm -srcfolder "$stage/install" -format UDZO "$image"
+"$dmg_python" ../../macos/installer.py "$app" "$image" "$stage/Install.png"
 codesign --force --sign "$identity" --timestamp "$image"
 codesign --verify --strict "$image"
 xcrun notarytool submit "$image" "${auth[@]}" --wait
