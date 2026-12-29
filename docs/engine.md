@@ -1,6 +1,20 @@
 # v0.1 分析内核
 
-用 Python 3.11 在项目根目录运行。首次安装和合成示例见 [README](../README.md)。使用独立的 `.venv-engine` 环境，分析期间无需网络。现阶段从命令行使用，图形工作台仍为模拟原型。
+用 Python 3.11 在项目根目录运行。首次安装和合成示例见 [README](../README.md)。使用独立的 `.venv-engine` 环境，分析期间无需网络。命令行与 Mac 工作台共用圈门内核。
+
+## 跨平台复核
+
+[Engine CI](../.github/workflows/engine.yml) 在 macOS arm64、Ubuntu 和 Windows 上运行 CPU 测试和同一份 CLI 示例。macOS 还编译并检查多边形和 SOM 两个 C 库。Linux 和 Windows 使用 NumPy/SciPy 路径。CI 不验证桌面界面、Metal 或 MLX UMAP。两项依赖 POSIX 权限和文件映射行为的桌面缓存测试只在 macOS 和 Linux 运行。
+
+在已激活的 Python 3.11 虚拟环境中，以下命令适用于三个系统。要在 Mac 上同时复核原生加速，先运行 `bash macos/build-polygon.sh` 和 `bash macos/build-som.sh`。
+
+```sh
+python -m pip install -r requirements-engine.txt
+python -m tests.check_cli_parity --out .cytorhytm/cli-report.json
+python -X utf8 -m unittest discover -s tests -v
+```
+
+脚本用两份通道顺序不同的合成 FCS 调用 `inspect` 和 `analyze`，逐行核对事件键、门归属与计数。两管各有 6 个事件，Cells、Subset 和 Q2 分别为 5、4 和 2。脚本将通道、事件和统计三张表规范化为 JSON，与同一份参考摘要比较。输出路径会被覆盖。该对照只涵盖示例中的分析方案。
 
 ## 检查自己的数据
 

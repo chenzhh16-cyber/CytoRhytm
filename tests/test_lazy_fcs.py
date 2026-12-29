@@ -1,6 +1,7 @@
 """Bitwise checks on the lazy path, including unrequested channels."""
 from hashlib import sha256
 import gc
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -100,6 +101,7 @@ class LazyFCSTests(unittest.TestCase):
             self.assertEqual(Session(self.root).execute("render", doc), lazy)
         self.assertEqual((self.root / "points.f32").read_bytes(), points)
 
+    @unittest.skipUnless(os.name == "posix", "Desktop cache requires POSIX permissions and unlink of live maps")
     @patch.object(fcs, "ram", return_value=8 << 30)
     @patch.object(fcs, "MAP_BYTES", 1)
     @patch("engine.desktop.SHARED_PANEL_BYTES", 1)
@@ -160,6 +162,7 @@ class LazyFCSTests(unittest.TestCase):
         self.assertEqual(np.asarray(sample.acquired).tobytes(), FlowData(self.path).as_array(True).tobytes())
         self.assertFalse(list(self.root.glob("*.f32")))
 
+    @unittest.skipUnless(os.name == "posix", "Desktop cache requires POSIX permissions and unlink of live maps")
     @patch.object(fcs, "ram", return_value=8 << 30)
     @patch.object(fcs, "MAP_BYTES", 1)
     def test_import_defers_marker_copy_for_clone_and_sequential_fallback(self, _ram):
