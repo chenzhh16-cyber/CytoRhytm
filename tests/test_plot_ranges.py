@@ -1,4 +1,5 @@
 """Native XY, histogram and append invariants against generated FCS only."""
+import gc
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,6 +21,12 @@ class PlotRangeTests(TestCase):
         self.rng = np.random.default_rng(218)
         self.doc = dict(schema=2, paths=[], fingerprints=[], selected=0, mode="already",
                         gates=[], focus="All", scales={}, x="", y="", density=True)
+
+    def tearDown(self):
+        # Windows keeps a mapped .f32 file locked until all views are gone.
+        # Drop the session and collect cycles before TemporaryDirectory cleanup.
+        self.session = None
+        gc.collect()
 
     def add(self, x, y, top=262144, reverse=False):
         path = self.root / f"{len(self.doc['paths'])}.fcs"
