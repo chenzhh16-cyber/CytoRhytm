@@ -151,7 +151,36 @@ struct Embedding: Codable, Identifiable, Equatable {
 
 enum Panel: String, Codable, CaseIterable {
     case board, gating, compensation, umap, clusters, statistics, cycle, layout
+    case assay, proliferation, differential, quality
+
+    var isTool: Bool {
+        switch self {
+        case .assay, .proliferation, .differential, .quality: return true
+        default: return false
+        }
+    }
+    var isAnalysis: Bool {
+        isTool || [.compensation, .umap, .clusters, .cycle].contains(self)
+    }
+    var shortcut: String {
+        switch self {
+        case .board: return "1"
+        case .gating: return "2"
+        case .compensation: return "3"
+        case .umap: return "4"
+        case .clusters: return "5"
+        case .statistics: return "6"
+        case .cycle: return "7"
+        case .layout: return "8"
+        case .assay: return "a"
+        case .proliferation: return "p"
+        case .differential: return "d"
+        case .quality: return "k"
+        }
+    }
 }
+enum SOMMode: String, Codable { case standard, fast }
+
 struct AnalysisOptions: Codable, Equatable {
     let kind: Panel, indices: [Int], features: [String], parent: String
     var k: Int = 6
@@ -171,6 +200,7 @@ struct AnalysisOptions: Codable, Equatable {
     var sourceID: UUID?
     var mergedGroups: [Int]?
     var tubeLimits: [Int]?
+    var metaMode: SOMMode?
     var isSOM: Bool { algorithm == "flowsom" }
     var method: String { isSOM ? "FlowSOM" : "K-means" }
     func group(_ j:Int) -> String { (isSOM ? "M" : "C") + String(j+1) }
@@ -204,7 +234,12 @@ struct ClusterRun: Identifiable, Codable, Equatable {
     var exclusions:[String:AcquisitionFilter]?
     var heatmapSettings:HeatmapSettings?
     var heatmap:HeatmapSettings {heatmapSettings ?? HeatmapSettings()}
-    var options: AnalysisOptions { report.options }
+    var options: AnalysisOptions {
+        // Stored runs predating consensus always used the fast trainer.
+        var saved = report.options
+        if saved.isSOM && saved.metaMode == nil { saved.metaMode = .fast }
+        return saved
+    }
     var result: AnalysisResult { report.result }
     init(_ report: Report, _ doc: Project, name: String) {
         self.report = report; self.name = name
@@ -267,6 +302,8 @@ struct AnalysisResult: Codable, Equatable {
     var assignments: Data?
     var statAxes: [StatAxis]?
     var training: Int?
+    // Freeze the strategy column for saved statistics, even after a local gate edit.
+    var independentSamples: [Int]?
     var backend: String?
     var model: SOMModel?
     var heat: [[Double]]?
@@ -375,12 +412,22 @@ struct Report: Codable, Equatable {
     let options: AnalysisOptions, result: AnalysisResult
 }
 
+struct GroupComparisonSettings: Codable, Equatable {
+    var gate, method, channel: String?
+    var reference: Int?
+    var excluded = Set<String>()
+    var paired = false
+    var rank = false
+    var plot = "sd"
+}
+
 struct StatTable: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
     var options: AnalysisOptions
     var result: AnalysisResult?
     var waiting: Bool?
+    var comparison: GroupComparisonSettings?
     var report: Report? { result.map{Report(options:options,result:$0)} }
 }
 
@@ -613,6 +660,7 @@ struct Project: Codable, Equatable {
     var wspScales: [String:String]?
     var wspGroups: [String:[String]]?
     var sampleGroups: [String:String]?
+    var biologicalIDs: [String:String]?
     // Named groups survive when the last sample moves out. Legacy projects
     // have only fingerprint assignments and keep their original palette.
     var sampleGroupColors: [String:UInt32]?
@@ -671,6 +719,11 @@ struct Project: Codable, Equatable {
     mutating func restoreFocus() {
         if !hasPopulation(focus) { focus = "All" }
     }
+    // Copy the shared tree on the first edit, even if more tubes are still
+    // being imported. Subsequent edits only touch this sample's fingerprint.
+    mutating func beginLocalGateEdit() {
+        if !independent && fingerprints.indices.contains(selected) { isolate(true) }
+    }
     mutating func isolate(_ enabled: Bool) {
         let sha = fingerprints[selected]
         if enabled {
@@ -707,6 +760,7 @@ struct Project: Codable, Equatable {
     }
     mutating func keepResults(from doc:Project) {
         keepExploration(from:doc)
+        biologicalIDs = doc.biologicalIDs
         tables = doc.tables; selectedTable = doc.selectedTable
         reports = doc.reports; cycleRuns = doc.cycleRuns; selectedCycle = doc.selectedCycle
         schema = max(schema,doc.schema)
@@ -795,11 +849,15 @@ struct Project: Codable, Equatable {
     var modeLabel: String {
         ["unmixed":"已补偿 / 解混", "already":"已补偿", "embedded":"文件内补偿", "raw":"未补偿"][mode] ?? mode
     }
-    mutating func shareActiveTree() {
+    mutating func shareActiveTree(keepingOverrides: Bool = false) {
         let active = activeGates, histograms = activeHistograms
         gates = active
         histogramGateIDs = histograms
-        tubeGates = nil
+        if keepingOverrides {
+            isolate(false)
+        } else {
+            tubeGates = nil
+        }
         restoreFocus()
     }
     // Root through the focused gate followed by its complete subtree.
@@ -836,8 +894,8 @@ struct Project: Codable, Equatable {
         if activeHistograms?.isEmpty == true { activeHistograms = nil }
         if removed.contains(focus) { focus = node.parent }
     }
-    static func open(_ url: URL) throws -> Project {
-        var doc = try JSONDecoder().decode(Project.self, from: Data(contentsOf: url))
+    static func validated(_ input: Project) throws -> Project {
+        var doc = input
         guard (2...7).contains(doc.schema), !doc.paths.isEmpty, doc.paths.count == doc.fingerprints.count,
               doc.paths.indices.contains(doc.selected), doc.fingerprints.allSatisfy({ $0.count == 64 }),
               doc.paths.allSatisfy({ $0.hasPrefix("/") && $0.lowercased().hasSuffix(".fcs") })
@@ -939,17 +997,10 @@ struct Project: Codable, Equatable {
         }
         return doc
     }
-    func save(_ url: URL) throws {
-        guard url.pathExtension.lowercased() == "cytorhytm", !paths.contains(url.path) else {
-            throw Failure("请保存为 .cytorhytm 项目文件")
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(self).write(to: url, options: .atomic)
-    }
+
 }
 
-struct Channel: Decodable, Identifiable {
+struct Channel: Codable, Identifiable {
     let name, marker, role: String
     var unit:String?
     var id: String { name }
@@ -958,27 +1009,27 @@ struct Channel: Decodable, Identifiable {
         return marker.isEmpty ? name : "\(marker)  ·  \(name)"
     }
 }
-struct Stat: Decodable, Identifiable, Equatable {
+struct Stat: Codable, Identifiable, Equatable {
     var gate_id: String
     let parent_id: String?
     let count, parent_count: Int
     let pct_parent, pct_all: Double?
     var id: String { gate_id }
 }
-struct Sample: Decodable {
+struct Sample: Codable {
     let file, sha, version: String
     var acquired:Int?
     var pending:Bool?
     var stats: [Stat]
     var label: String { (file as NSString).deletingPathExtension }
 }
-struct Tick: Decodable { let label: String; let position: Double }
+struct Tick: Codable { let label: String; let position: Double }
 struct MapColorScale: Decodable, Equatable {
     let channel, scale: String
     let values: [Double]
     let inset: Double
 }
-struct Domain: Decodable {
+struct Domain: Codable {
     let low, high: Double
     let minimum, maximum: Double
     let ticks: [Tick]
@@ -987,7 +1038,7 @@ struct Domain: Decodable {
     func value(_ fraction: Double) -> Double { low + fraction * (high-low) }
     func fraction(_ value: Double) -> Double { (value-low)/(high-low) }
 }
-struct Frame: Decodable {
+struct Frame: Codable {
     let histogram: [Int]
     let pointCount: Int
     var piled, histogramPiled: Int?
@@ -998,8 +1049,13 @@ struct Frame: Decodable {
     let channels: [Channel]
     let x, y: String
     let scales: [String:String]
-    let pointToken: String?
+    var pointToken: String?
     var points = Data()
+    var needsAxisRefresh = false
+    // The XY file keeps one slot per gate row, including offscreen events.
+    func visibleCount(histogram showingHistogram: Bool) -> Int {
+        count - outsideCount(histogram:showingHistogram)
+    }
     func outsideCount(histogram showingHistogram: Bool) -> Int {
         showingHistogram ? (histogramPiled ?? 0) : (piled ?? 0)
     }
@@ -1014,7 +1070,7 @@ struct Frame: Decodable {
             for i in tube.gates.indices { tube.gates[i].freezeAxes(scales) }
             doc.tubeGates?[sha] = tube
         }
-        if scales.values.contains("wide") { doc.schema = max(3,doc.schema) }
+        if scales.values.contains("wide") || scales.values.contains("scatterAsinh") { doc.schema = max(3,doc.schema) }
         return doc
     }
 }

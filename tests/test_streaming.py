@@ -105,6 +105,33 @@ class StreamingTests(unittest.TestCase):
                     group = x[labels[:, 2] == j]
                     np.testing.assert_array_equal(profile, group.mean(0, dtype=float) if len(group) else np.zeros(4))
 
+    def test_pipeline_order_failure_and_retry(self):
+        # Exercise several full blocks and an uneven tail in both tubes.
+        doc = json.loads(create(self.root/"pipelined", (21001, 19005)).read_text())
+        s = Session(self.root)
+        s.evaluate(doc)
+        caller = get_ident()
+        def fit(progress=None):
+            result = clustering.cluster(s, dict(self.opts, stability=False), progress=progress)
+            return result, [(self.root/f).read_bytes() for f in ("clusters.u32","nodes.u16","distance.f32")]
+        expected = fit()
+        events = []
+        def report(stage, *args, **kwargs):
+            self.assertEqual(get_ident(),caller)
+            if stage == "assign":
+                events.append(args[0])
+        def fail_next(session, keys, *args, **kwargs):
+            if keys[0,1] == 5000 and get_ident() != caller:
+                raise AnalysisError("prefetch failed")
+            return reduction.gather(session,keys,*args,**kwargs)
+        with patch.object(clustering,"BLOCK",5000), patch.object(clustering,"worker_budget",return_value=2):
+            with patch.object(clustering,"gather",side_effect=fail_next), self.assertRaisesRegex(AnalysisError,"prefetch failed"):
+                fit(report)
+            self.assertEqual(events,[0,5000])
+            events.clear()
+            self.assertEqual(fit(report),expected)
+        self.assertEqual(events,[0,5000,10000,15000,20000,21001,26001,31001,36001,40006])
+
     def test_exact_phenotype_interpolation(self):
         keys, _ = reduction.select_rows(self.s, dict(self.opts, perTube=152))
         labels = np.arange(len(keys)) % 3

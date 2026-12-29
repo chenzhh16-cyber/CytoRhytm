@@ -72,6 +72,26 @@ class LazyFCSTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         lazy[:, 0][0] = 10
 
+    def test_panel_preload_scales_and_memory_fallback(self):
+        header = self.header.replace(b"$P3G/1.0", b"$P3G/2.5").replace(b"1,2,3,4", b"4,3,2,1")
+        self.write(header, self.values.astype(">f4").tobytes())
+        expected = FlowData(self.path).as_array(True)
+        for limited in (False, True):
+            with self.subTest(limited=limited):
+                preload = fcs.PanelPreload(("FSC-A","SSC-A"), 1<<40 if limited else 1,
+                                           lambda n: np.array([0, n-1]), 0 if limited else 1<<20)
+                data = fcs.read_sample(self.path, preload=preload).acquired
+                if limited:
+                    self.assertIsNone(data.probe)
+                    self.assertFalse(data._columns)
+                else:
+                    self.assertEqual(data.probe.tobytes(), expected[[0,-1]].tobytes())
+                    self.assertFalse(data.probe.flags.writeable)
+                    self.assertEqual(data._columns[0].dtype,np.float32)
+                np.testing.assert_array_equal(fcs.channel_bounds(data), fcs.channel_bounds(expected))
+                for i in range(data.shape[1]):
+                    self.assertEqual(data[:,i].tobytes(), expected[:,i].tobytes())
+
     def test_snapshot_and_preparation(self):
         for disk in (True, False):
             with self.subTest(disk=disk), patch.object(fcs, "ram", return_value=1 if disk else 2**30), \

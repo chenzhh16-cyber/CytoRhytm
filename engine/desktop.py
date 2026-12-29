@@ -18,7 +18,7 @@ from flowutils import transforms
 
 from .cache import ColumnCache, GateSnapshot, config_key as _config_key, ram, worker_budget
 from .analysis import prepare, _compensate, adjust, logicle_column
-from .fcs import AnalysisError, align, read_sample
+from .fcs import AnalysisError, PanelPreload, align, channel_bounds, read_sample
 from .gates import gate_column, populations, statistics
 from .run import run, _unique_keys
 
@@ -42,6 +42,7 @@ SCALES = {
     "logicle": dict(kind="logicle", **LOGICLE),
     "wide": dict(kind="logicle", **dict(LOGICLE, w=1.25)),
     "asinh": dict(kind="asinh", cofactor=COFACTOR),
+    "scatterAsinh": dict(kind="asinh", cofactor=2.**18),
 }
 
 
@@ -121,8 +122,9 @@ def transform_axis(raw, scale, inverse=False):
         if inverse:
             return transforms.logicle_inverse(raw, None, **parameters)
         return logicle_column(raw, **parameters)
-    if scale == "asinh":
-        return np.sinh(raw)*COFACTOR if inverse else np.arcsinh(raw/COFACTOR)
+    if scale in ("asinh", "scatterAsinh"):
+        cofactor = SCALES[scale]["cofactor"]
+        return np.sinh(raw)*cofactor if inverse else np.arcsinh(raw/cofactor)
     if scale == "log10":
         return 10.0**raw if inverse else np.log10(raw)
     return raw
@@ -142,32 +144,86 @@ def initial_scale(sample, index):
     return "logicle"
 
 
-def panel_limits(sample, name, scale):
-    """Stable channel-unit viewport anchored to the reference tube, even on append."""
-    channel = sample.channels[sample.detectors.index(name)]
-    if channel.role == "time" and scale == "log10":
-        duration = channel.value_range * (sample.timestep or 1.)
-        return [1., max(10., duration)]
-    if channel.role == "time" or scale.startswith("wsp:"):
-        return None  # acquisition duration and imported scales have their own domains
-    top = channel.value_range
-    if channel.amplification[0] > 0:
-        decades, base = channel.amplification
-        top = base * 10. ** decades if decades < 100 else LOGICLE["t"]
-    if channel.gain > 0:
-        top /= channel.gain
-    if not 1 < top <= 2**32:
-        top = LOGICLE["t"]
-    if scale == "log10":
-        return [1., max(10., top)]
-    if scale in ("logicle", "wide"):
-        # Anchor the negative region in transform space. A rare negative tail
-        # must not move zero, and Wide already reserves more space below zero.
-        lower = transform_axis(np.array([0. if scale == "wide" else -.05]), scale, inverse=True)[0]
-        return [float(lower), max(top, 1e4)]
-    if scale == "asinh":
-        return [-min(1000., top * .1), top]
-    return [0. if channel.role in ("fsc", "ssc") else -top * .02, top]
+# Only the viewport estimator samples. Histogram, XY and all masks use every row.
+AXIS_PROBE = 8192
+AXIS_PROBE_BYTES = 64 << 20
+
+
+@lru_cache(maxsize=32)
+def _probe_rows(n):
+    if n <= AXIS_PROBE:
+        return slice(0, n)
+    # One row per acquisition interval. Jitter avoids aliasing periodic events.
+    rows = ((np.arange(AXIS_PROBE) + np.random.default_rng(347).random(AXIS_PROBE))
+            * (n / AXIS_PROBE)).astype(np.intp)
+    rows[0], rows[-1] = 0, n - 1
+    return rows
+
+
+def _tube_limits(values, scale, edges=None):
+    """Estimate in display units, without assuming $PnR bounds corrected events."""
+    if not len(values):
+        return None
+    ordered = np.sort(values)
+    n = len(ordered)
+    trim = max(1, n // 20) if n >= 8 else 0
+    left, right = float(ordered[trim]), float(ordered[-1-trim])
+    # Recover tails (including small separated populations) within a few body
+    # widths. A lone saturation spike must not set the entire linear viewport.
+    # Allow a wider search in compressed fluorescence scales around zero.
+    floor = {"logicle": .23, "wide": .23, "asinh": 2.4, "log10": 1.5}.get(scale, 0.)
+    if n >= 100:
+        # A burst of saturation can reach the 5th or 95th percentile. Only
+        # rein it in when it is far beyond the central 80% of the sample.
+        a, b = float(ordered[n//10]), float(ordered[-1-n//10])
+        inner = max(b-a, floor)
+        if inner > 0:
+            left, right = max(left, a-4*inner), min(right, b+4*inner)
+    span = max(right-left, floor)
+    if span == 0:
+        # Quantized/zero-heavy channels can have a real second population
+        # despite a zero central span. Ignore isolated extremes on either side.
+        span = max(abs(left)*.1, 1.)
+        if n >= 4:
+            span = max(span, left-float(ordered[1]), float(ordered[-2])-right)
+    lo = ordered.searchsorted(left - 4*span)
+    hi = ordered.searchsorted(right + 4*span, side="right")
+    if n >= 20 and right > left:
+        # Do not let a single isolated event exploit the nonlinear search floor.
+        if ordered[lo+1]-ordered[lo] > 2*(right-left):
+            lo += 1
+        if ordered[hi-1]-ordered[hi-2] > 2*(right-left):
+            hi -= 1
+    low, high = float(ordered[lo]), float(ordered[hi-1])
+    # Keep real tails just outside the probe without opening the viewport
+    # to a distant single spike. Edge measurements use the same scale.
+    if edges is not None and high > low:
+        allowance = .2 * (high-low)
+        if low-allowance <= edges[0] < low:
+            low = float(edges[0])
+        if high < edges[1] <= high+allowance:
+            high = float(edges[1])
+    if low == high:
+        pad = max(span*.2, abs(low)*.025)
+    else:
+        pad = (high-low)*.02
+    # An excluded spike obscures the true end of that tail. Leave a little
+    # extra room on that side only for ordinary events missed by the probe.
+    low -= pad * (3 if edges is not None and edges[0] < low else 1)
+    high += pad * (3 if edges is not None and edges[1] > high else 1)
+    # Include zero if nearby. A narrow positive population far from zero
+    # should still occupy a useful fraction of the plot.
+    if scale != "log10":
+        zero = {"logicle": LOGICLE["w"]/LOGICLE["m"], "wide": SCALES["wide"]["w"]/LOGICLE["m"]}.get(scale, 0.)
+        if low > zero and low-zero < .04*(high-low):
+            low = zero - pad
+        elif high < zero and zero-high < .04*(high-low):
+            high = zero + pad
+    # Round outwards to stabilize equivalent tubes as a batch arrives.
+    # Tick placement is independent. Coarse decade rounding here previously
+    # added another 5–15% of empty space around a tightly fitted population.
+    step = 10. ** (np.floor(np.log10(high-low))-2)
+    return float(np.floor(low/step)*step), float(np.ceil(high/step)*step)
 
 
 _SUPER = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
@@ -210,12 +266,14 @@ def axis_info(values, scale, limits=None, *, fit=False):
         pos = raw
     else:
         positive = 10.0 ** np.arange(-12, 39)
+        if scale == "scatterAsinh":
+            positive = np.sort(np.concatenate([positive, 2*positive, 5*positive]))
         if scale == "log10":
             raw = positive if high-low > 3 else np.sort(np.concatenate([positive,2*positive,5*positive]))
         else:
             raw = np.concatenate((-positive[::-1], [0], positive))
         pos = transform_axis(raw, scale)
-        multiples = (positive[:, None] * np.arange(2, 10)).ravel()
+        multiples = (10.0 ** np.arange(-12, 39)[:, None] * np.arange(2, 10)).ravel()
         if scale != "log10":
             multiples = np.concatenate((-multiples[::-1], multiples))
         # Thin the crowded linear region near zero, particularly in Logicle.
@@ -229,9 +287,9 @@ def axis_info(values, scale, limits=None, *, fit=False):
     for i in sorted(range(len(raw)), key=lambda j: abs(raw[j])):
         u = (pos[i] - low) / (high - low)
         if 0 <= u <= 1 and all(abs(t["position"]-u) > .085 for t in ticks):
-            n = float(raw[i])
+            n = float(raw[i]) or 0.0  # A negative lower bound can make ceil return -0.
             label = f"{n/1e6:g}M" if abs(n) >= 1e6 else f"{n/1e3:g}k" if abs(n) >= 1e3 else f"{n:g}"
-            ticks.append(dict(position=float(u), label=label if scale == "linear" else decade_label(n)))
+            ticks.append(dict(position=float(u), label=label if scale in ("linear","scatterAsinh") else decade_label(n)))
     minor = [u for u in minor if all(abs(u-t["position"]) > .006 for t in ticks)]
     return dict(low=float(low), high=float(high), minimum=float(raw_limits[0]), maximum=float(raw_limits[1]),
                 ticks=ticks, minorTicks=minor)
@@ -256,7 +314,18 @@ def plot_axis(col, valid, scale, *, root=None, limits=None, gate_fit=False):
     if len(all_values):
         lower = min(lower, float(all_values.min()))
         upper = max(upper, float(all_values.max()))
-    rail = transform_axis(np.linspace(lower, upper, 129), scale, inverse=True)
+    # Reserve most slider travel for the visible region even with an extreme
+    # outlier. Still make both ends of the entire tube reachable.
+    start, end = info["low"], info["high"]
+    if upper-lower > 3*(end-start):
+        before = 16 if lower < start else 0
+        after = 16 if upper > end else 0
+        steps = np.concatenate((np.linspace(lower, start, before, endpoint=False),
+                                np.linspace(start, end, 129-before-after),
+                                np.linspace(end, upper, after+1)[1:]))
+    else:
+        steps = np.linspace(lower, upper, 129)
+    rail = transform_axis(steps, scale, inverse=True)
     if np.isfinite(rail).all():
         info["rail"] = rail.tolist()
     return info
@@ -340,18 +409,26 @@ class Session:
     extrema: tuple = ()
     columns: object = None
     initial_axis: object = None
+    panel_axes: dict = field(default_factory=dict)
+    axis_probes: dict = field(default_factory=dict)
+    axis_bounds: dict = field(default_factory=dict)
     views: OrderedDict = field(default_factory=OrderedDict)
     rule_keys: tuple = ()
     training_scope: tuple | None = None
     umap_cache: dict = field(default_factory=dict)
     cluster_cache: dict = field(default_factory=dict)
     gate_store: Path | None = None
+    focused_rows: tuple | None = None
 
     def cache_columns(self):
         # Bounded per-session cache. Skip transforms on unused channels, especially
         # on first load of an unmixed panel with many fluorescence parameters.
         session = weakref.proxy(self)
         self.views.clear()
+        self.focused_rows = None
+        self.panel_axes.clear()
+        self.axis_probes.clear()
+        self.axis_bounds.clear()
         self.umap_cache.clear()
         self.cluster_cache.clear()
 
@@ -363,14 +440,116 @@ class Session:
         # Gate edits leave the initial viewport intact. Cleaning changes All,
         # so include its settings in the key without retaining old event masks.
         @lru_cache(maxsize=128)
-        def initial_axis(index, name, scale, _exclusions):
-            col, valid = lookup(index, name, scale)
-            limits = panel_limits(session.panel.samples[0], name, scale)
+        def initial_axis(index, name, scale, _exclusions, _panel_size):
+            col, valid = session.display_column(index, name, scale)
+            limits = session.panel_limits(index, name, scale)
             return plot_axis(col, valid, scale, limits=limits,
                              root=session.masks[index]["All"] if limits is None else None)
 
         self.columns = lookup
         self.initial_axis = initial_axis
+
+    def display_column(self, index, name, scale):
+        col, valid = self.columns(index, name, scale)
+        if scale.startswith(("wsp:log:", "wsp:biex:")):
+            # WSP gates use the original saturated transform. It maps the
+            # entire overflow to a single endpoint, unsuitable for drawing.
+            prepared = self.prepared[index]
+            raw = prepared.corrected[:, prepared.sample.detectors.index(name)]
+            if scale.startswith("wsp:log:"):
+                valid = raw >= float(scale.split(":")[2])
+            else:
+                lo, hi = transform_axis(np.array([0.,4096.]), scale, inverse=True)
+                valid = (raw >= lo) & (raw <= hi)
+        return col, valid
+
+    def _signal_probes(self, start, name, scale):
+        """Batch only already-cached, unfiltered viewport samples by channel."""
+        if scale not in ("logicle", "wide") or (len(self.prepared)-start)*AXIS_PROBE < 131072:
+            return {}
+        parts = {}
+        for i in range(start, len(self.prepared)):
+            if self.exclusions[i]:
+                continue
+            prepared = self.prepared[i]
+            probe = self.axis_probes.get(i)
+            if probe is None:
+                probe = getattr(prepared.corrected, "probe", None)
+            if probe is not None:
+                parts[i] = probe[:, prepared.sample.detectors.index(name)]
+        if sum(map(len,parts.values())) < 131072:
+            return {}
+        cuts = np.cumsum([len(p) for p in parts.values()])[:-1]
+        values = transform_axis(np.concatenate(list(parts.values())), scale)
+        return dict(zip(parts, np.split(values, cuts)))
+
+    def panel_limits(self, index, name, scale):
+        """One common domain across tubes and gates, extended lazily on append."""
+        sample = self.prepared[index].sample
+        if sample.channels[sample.detectors.index(name)].role == "time":
+            clock = self.prepared[index].time_axis
+            if scale == "linear" and clock and "minimum" in clock:
+                return clock["minimum"], clock["maximum"]
+            return None
+        if scale.startswith("wsp:"):
+            return None
+        key = name, scale
+        start, bounds = self.panel_axes.get(key, (0, None))
+        transformed = self._signal_probes(start, name, scale)
+        for i in range(start, len(self.prepared)):
+            prepared = self.prepared[i]
+            rows = _probe_rows(len(prepared.corrected))
+            if self.exclusions[i]:
+                # Probe only the cleaned root, never a child gate. If cleaning
+                # leaves few rows, sample directly from the retained sequence.
+                root = self.masks[i]["All"]
+                if self.masks[i].records["All"].count <= AXIS_PROBE or root[rows].sum() < 256:
+                    kept = np.flatnonzero(root)
+                    rows = kept[_probe_rows(len(kept))]
+                else:
+                    rows = rows[root[rows]]
+            # Gather all channels while each large tube is still warm. Switching
+            # axes later must not fault in thousands of scattered pages per tube.
+            # The compact copy belongs to this preparation, never to a gate.
+            probe = self.axis_probes.get(i)
+            if probe is None:
+                probe = getattr(prepared.corrected, "probe", None)
+            channel = prepared.sample.detectors.index(name)
+            axis_sample = getattr(prepared.corrected, "axis_samples", {}).get(channel)
+            if (probe is None and axis_sample is None and len(self.prepared) > 1 and not self.exclusions[i]
+                    and len(prepared.corrected) > 4 * AXIS_PROBE
+                    and sum(p.nbytes for p in self.axis_probes.values())
+                    + AXIS_PROBE * len(prepared.sample.channels) * 8 <= AXIS_PROBE_BYTES):
+                probe = self.axis_probes[i] = prepared.corrected[rows, :]
+            if i in transformed:
+                pair = transformed[i], None
+            elif (probe is not None or axis_sample is not None) and not self.exclusions[i]:
+                raw = probe[:, channel] if probe is not None else axis_sample
+                if scale == "log10":
+                    raw = raw[raw > 0]
+                pair = transform_axis(raw, scale), None
+            else:
+                pair = self.columns.subset(i, name, scale, rows)
+            if pair is None:
+                pair = gate_column(prepared, name, scale_rule(scale), rows=rows)
+            col, valid = pair
+            edges = None
+            if len(prepared.corrected) > AXIS_PROBE and not self.exclusions[i]:
+                if i not in self.axis_bounds:
+                    self.axis_bounds[i] = channel_bounds(prepared.corrected)
+                raw_edges = self.axis_bounds[i][:, channel]
+                if scale != "log10" or raw_edges[0] > 0:
+                    edges = transform_axis(raw_edges, scale)
+            extent = _tube_limits(col if valid is None else col[valid], scale, edges)
+            if extent is not None:
+                bounds = extent if bounds is None else (min(bounds[0], extent[0]), max(bounds[1], extent[1]))
+        self.panel_axes[key] = len(self.prepared), bounds
+        if bounds is None:
+            return None
+        raw = transform_axis(np.array(bounds), scale, inverse=True)
+        if np.isfinite(raw).all() and raw[1] > raw[0] and (scale != "log10" or raw[0] > 0):
+            return raw
+        return None
 
     def compute(self, index, gates, exclusion=None, *, packed=False, previous=None, snapshot=None, axis_pool=None):
         def scale_name(rule):
@@ -386,7 +565,8 @@ class Session:
         def subset(name, rule, rows):
             return self.columns.subset(index, name, scale_name(rule), rows)
         return populations(self.prepared[index], gates, column=get, subset=subset, exclusion=exclusion,
-                           packed=packed, previous=previous, snapshot=snapshot, axis_pool=axis_pool)
+                           packed=packed, previous=previous, snapshot=snapshot, axis_pool=axis_pool,
+                           focused_rows=self.focused_rows)
 
 
     def loaded_samples(self):
@@ -481,7 +661,8 @@ class Session:
             raise AnalysisError("请指定面板中的两个不同通道")
         return plan_for(project, self.panel.detectors)
 
-    def evaluate(self, project, *, loaded=None, progress=None, deferred=None, worker_limit=6, publish=True):
+    def evaluate(self, project, *, loaded=None, progress=None, deferred=None, worker_limit=6, publish=True,
+                 prefetch_axes=False):
         self.training_scope = None
         if project.get("schema") not in (2, 3):
             raise AnalysisError("不支持此项目版本")
@@ -500,12 +681,32 @@ class Session:
             previous = self.loaded_samples() if loaded is None else loaded
             fingerprints = dict(zip(paths, project["fingerprints"]))
             store = self.column_store(key)
+            panel_bytes = sum(k[3] for k in key)
+            axes = (project["x"] or "FSC-A", project["y"] or "SSC-A")
+            prefetch = (prefetch_axes and self.gate_store is not None and panel_bytes >= SHARED_PANEL_BYTES
+                        and project["mode"] in ("raw","already","unmixed")
+                        and not any(project.get(k) for k in ("residual","wspMatrices","wspTime")))
+            if prefetch:
+                # Reserve space for new tubes only. Keep the selected tube's
+                # full precision display columns and existing storage policy.
+                remaining = AXIS_PROBE_BYTES - sum(p.nbytes for p in self.axis_probes.values())
+                for sample in previous.values():
+                    probe = getattr(sample.acquired, "probe", None)
+                    if probe is not None:
+                        remaining -= probe.nbytes
+                    remaining -= sum(a.nbytes for a in getattr(sample.acquired, "axis_samples", {}).values())
+                new = sum(k not in previous for k in key)
+                preload = PanelPreload(axes, panel_bytes, _probe_rows, max(0,remaining)//max(new,1))
+                primary = PanelPreload(axes, panel_bytes, _probe_rows, preload.probe_budget, primary=True)
 
             def read(path):
-                axes = (project["x"] or "FSC-A", project["y"] or "SSC-A") if path == paths[selected] else ()
+                if prefetch and path != paths[selected]:
+                    return read_sample(path, preload=preload,
+                                       workspace=self.gate_store, expected=fingerprints.get(path))
+                current = (primary if prefetch else axes) if path == paths[selected] else ()
                 if store is None:
-                    return read_sample(path, preload=axes) if axes else read_sample(path)
-                return read_sample(path, preload=axes, workspace=store, expected=fingerprints.get(path))
+                    return read_sample(path, preload=current) if current else read_sample(path)
+                return read_sample(path, preload=current, workspace=store, expected=fingerprints.get(path))
 
             verified = read_keys(key, previous, read, progress=progress)
             for k in key:
@@ -550,6 +751,13 @@ class Session:
             if changing:
                 self.masks = ()
                 self.cache_columns()
+            memory = ram()
+            if self.gate_store is not None and memory <= 8 << 30:
+                # Rebalance on initial load and append. With 8 GiB, share
+                # 1 GiB between compact axes and decoded columns, keeping
+                # at least 256 MiB for switching tubes and extra markers.
+                compact = sum(getattr(s.acquired, "preload_bytes", 0) for s in samples)
+                self.columns.resize(max(memory // 32, min(memory // 16, memory // 8 - compact)))
         rules = tuple(plan.get("sample_gates", {}).get(s.id, plan["gates"]) for s in samples)
         # Editing an isolated tube should not invalidate every other population.
         filters = tuple(plan.get("exclusions", {}).get(s.id) for s in samples)
@@ -614,6 +822,11 @@ class Session:
                                 for i in range(len(masks)))
         self.extrema = tuple(self.extrema[i] if i < len(self.masks) and self.rule_keys[i][1] == keys[i][1]
                              else {} for i in range(len(masks)))
+        # Cleaning another tube may change even the selected tube's viewport.
+        if any(old[1] != new[1] for old, new in zip(self.rule_keys, keys)):
+            self.panel_axes.clear()
+            self.initial_axis.cache_clear()
+            self.views.clear()
         self.exclusions = deepcopy(filters)
         self.masks, self.rules, self.rule_keys = masks, deepcopy(rules), keys
 
@@ -621,6 +834,36 @@ class Session:
         s = self.panel.samples[i]
         return dict(file=s.name, sha=s.fingerprint, version=s.version,
                     stats=self.summaries[i], acquired=len(s.raw))
+
+    def gate_summary(self, project):
+        return self.gate_summaries(project, [project["selected"]])[0]
+
+    def gate_summaries(self, project, indices):
+        """Validate a bounded batch before updating any live masks."""
+        if (not isinstance(indices, list) or not 1 <= len(indices) <= 4
+                or any(type(i) is not int or not 0 <= i < len(self.masks) for i in indices)
+                or len(set(indices)) != len(indices)):
+            raise AnalysisError("圈门批次无效")
+        plan = self._validated_plan(project)
+        rules, keys = list(self.rules), list(self.rule_keys)
+        pending = []
+        for i in indices:
+            if (i >= len(project["fingerprints"]) or i >= len(project["paths"])
+                    or source_key(Path(project["paths"][i])) != self.key[i]):
+                raise AnalysisError("样本列表已变化，请重新应用门树")
+            sample = self.panel.samples[i]
+            if project["fingerprints"][i] != sample.fingerprint:
+                raise AnalysisError("样本指纹与当前门树不一致")
+            exclusion = plan.get("exclusions", {}).get(sample.id)
+            if self.base[i] != _preparation_key(plan, sample) or self.exclusions[i] != exclusion:
+                raise AnalysisError("样本的补偿或清洗设置已变化，请重新应用门树")
+            rules[i] = plan.get("sample_gates", {}).get(sample.id, plan["gates"])
+            keys[i] = _config_key(rules[i]), _config_key(exclusion)
+            if self.rule_keys[i] != keys[i]:
+                pending.append(i)
+        if pending:
+            self._gate_batch(pending, tuple(rules), self.exclusions, tuple(keys), None)
+        return [self.summary(i) for i in indices]
 
     def matrix_preview(self, project, residual):
         """Freeze row membership at the committed gate while editing a copy."""
@@ -653,7 +896,8 @@ class Session:
 
     def execute(self, command, project, draft=None, *, point_tokens=None, selected_only=False, progress=None):
         deferred = set() if selected_only and command in ("render", "preview") else None
-        plan = self.evaluate(project, deferred=deferred, progress=progress)
+        plan = self.evaluate(project, deferred=deferred, progress=progress,
+                             prefetch_axes=command in ("render","append","appendBatch"))
 
         def summaries():
             rows = [self.summary(i) for i in range(len(self.prepared))]
@@ -666,9 +910,22 @@ class Session:
         selected = project["selected"]
         focused = project["focus"]
         if command == "appendBatch":
-            return dict(samples=[self.summary(i) for i in range(len(project["fingerprints"]), len(self.prepared))])
+            # Let the Mac refresh once at batch end only if this viewport grew.
+            auto = {}
+            if not project.get("fullRange") and not project.get("fitGate"):
+                for name in (project["x"], project["y"]):
+                    if name and name not in project.get("ranges", {}):
+                        limits = self.panel_limits(selected, name, project["scales"].get(name, "linear"))
+                        if limits is not None:
+                            auto[name] = list(limits)
+            return dict(samples=[self.summary(i) for i in range(len(project["fingerprints"]), len(self.prepared))],
+                        autoLimits=auto)
         if command == "append":
             return self.summary(len(self.prepared)-1)
+        if command == "handoff":
+            from .handoff import export
+            export(self, plan)
+            return {}
         if command == "export":
             # No UI-supplied destination in this process. The app publishes complete exports only.
             target = self.directory / "export"
@@ -697,7 +954,7 @@ class Session:
         # A gate edit below the displayed parent often changes only counts.
         # Reuse pixels only if the exact membership, axes and viewport match
         # and Swift still owns the original, immutable mapping.
-        view = (self.masks[selected].records[focused].token,
+        view = (self.masks[selected].records[focused].token, len(self.prepared),
                 _config_key([project[k] for k in ("x","y","scales")]),
                 _config_key([project.get(k) for k in ("ranges","fitGate","fullRange")]))
         if point_tokens is not None and view in self.views:
@@ -705,27 +962,38 @@ class Session:
             if prior["pointToken"] in point_tokens:
                 self.views.move_to_end(view)
                 return dict(prior, samples=summaries())
-        mask = self.masks[selected][focused]
+        masks = self.masks[selected]
+        record = masks.records[focused]
+        count = record.count
+        # Share the exact ordered event indices between axis switches and
+        # the next child gate. A changed parent always has a new token.
+        gate_fit = project.get("fitGate") is True
+        if not gate_fit and count == masks.n:
+            mask = slice(None)
+        elif not gate_fit and count < .75 * masks.n and count * np.dtype(np.intp).itemsize <= 16 << 20:
+            if self.focused_rows is None or self.focused_rows[0] is not record.token:
+                self.focused_rows = record.token, np.flatnonzero(masks[focused])
+            mask = self.focused_rows[1]
+        else:
+            mask = masks[focused]
         axes = []
-        count = int(mask.sum())
         points = np.empty((count, 2), dtype="<f4")
         outside = np.zeros(count, dtype=bool)
         ranges = project.get("ranges", {})
-        gate_fit = project.get("fitGate") is True
         fit = gate_fit or not project.get("fullRange", False)
         exclusions = _config_key(self.exclusions[selected])
         for i, name in enumerate((project["x"], project["y"])):
             scale = project["scales"].get(name, "linear")
-            col, valid = self.columns(selected, name, scale)
+            col, valid = self.display_column(selected, name, scale)
             if gate_fit and (mask if valid is None else mask & valid).any():
                 info = plot_axis(col, valid, scale, root=mask, gate_fit=True)
             elif fit and (gate_fit or ranges.get(name) is None):
-                info = self.initial_axis(selected, name, scale, exclusions)
+                info = self.initial_axis(selected, name, scale, exclusions, len(self.prepared))
             else:
                 info = plot_axis(col, valid, scale, limits=ranges.get(name))
             axes.append(info)
-            # Clip only detached display blocks, keeping the scratch space
-            # independent of the number of events in a full-tube scatter.
+            # Preserve one XY slot per gate row. Mark offscreen coordinates
+            # before float32 rounding so near misses cannot land on an edge.
             low, high = info["low"], info["high"]
             values = col if count == len(col) else col[mask]
             if valid is not None:
@@ -735,16 +1003,18 @@ class Session:
             for first in range(0, count, 131072):
                 rows = slice(first, first + 131072)
                 block = values[rows]
-                outside[rows] |= (block < low) | (block > high)
-                shown = np.clip(block, low, high)
+                hidden = (block < low) | (block > high)
                 if valid is not None:
-                    invalid = ~valid[rows]
-                    outside[rows] |= invalid
-                    shown[invalid] = low
+                    hidden |= ~valid[rows]
+                outside[rows] |= hidden
                 if i == 0:
-                    bins += np.histogram(shown, bins=HISTOGRAM_BINS, range=(low, high))[0]
-                shown -= low
+                    # numpy already excludes out-of-range values. Only a
+                    # transform's invalid placeholders need explicit removal.
+                    visible = block[valid[rows]] if valid is not None else block
+                    bins += np.histogram(visible, bins=HISTOGRAM_BINS, range=(low, high))[0]
+                shown = block - low
                 shown /= high - low
+                shown[hidden] = -1.
                 points[rows, i] = shown
             if i == 0:
                 histogram = bins.tolist()
@@ -770,6 +1040,13 @@ class Session:
         if message["protocol"] != PROTOCOL:
             raise AnalysisError("请更新应用和分析内核")
         project = message["project"]
+        if message["command"] == "gateSummary":
+            return self.gate_summary(project)
+        if message["command"] == "gateSummaries":
+            return dict(samples=self.gate_summaries(project, message.get("toolInput")))
+        if message["command"] == "groupComparison":
+            from .group_comparison import compare
+            return compare(message["toolInput"])
         if message["command"] == "wsp":
             from .wsp import import_workspace
             return import_workspace(self, Path(message["workspacePath"]), message.get("sampleFolder"), progress=progress)
@@ -782,6 +1059,21 @@ class Session:
             return profile(self,project,message["color"])
         if message["command"] == "matrix":
             return self.matrix_preview(project, message["adjustment"])
+        if message["command"] in ("assay", "proliferation", "differential", "quality"):
+            command = message["command"]
+            if command == "assay":
+                from .assay import run
+            elif command == "proliferation":
+                from .proliferation import run
+            elif command == "differential":
+                from .differential import run
+            else:
+                from .quality import run
+            options = message.get("toolInput")
+            if not isinstance(options, dict):
+                raise AnalysisError("缺少分析设置")
+            self.evaluate(project)
+            return {"result": run(self, project, options)}
         if message["command"] in ("markerMedians", "markerHeatmap"):
             from .clustering import saved_medians
             opts = message["analysis"]

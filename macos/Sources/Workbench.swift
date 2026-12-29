@@ -28,7 +28,8 @@ private struct AnalysisProgressRow: View {
         case "umapEpochs": return m.tr("Optimization epochs","坐标优化轮数")
         case "som": return m.tr("Training steps","训练步数")
         case "kmeans": return m.tr("Iterations","迭代轮数")
-        case "meta": return m.tr("Grouping SOM nodes…","正在合并 SOM 节点…")
+        case "meta": return activity.update.total == nil ? m.tr("Grouping SOM nodes…","正在合并 SOM 节点…")
+            : m.tr("Consensus rounds","共识聚类轮数")
         case "assign": return m.tr("Assigning all events…","正在为全部事件分群…")
         case "agreement": return m.tr("Comparing partitions…","正在比较分群一致性…")
         case "profiles": return m.tr("Summarizing populations…","正在汇总群体特征…")
@@ -64,6 +65,7 @@ private struct AnalysisProgressRow: View {
 
 struct Workbench: View {
     @ObservedObject var m: Workspace
+    @ObservedObject var updates: GitHubUpdates
     @State private var targeted = false
     @State private var collapsed = false
     @State private var pathHidden = false
@@ -94,6 +96,31 @@ struct Workbench: View {
             }
         }.canvasPane()
     }
+    @ViewBuilder private func updateNotice(_ status: GitHubUpdate) -> some View {
+        HStack(spacing:9) {
+            switch status {
+            case .checking:
+                ProgressView().controlSize(.small)
+                Text(m.tr("Checking GitHub for updates…","正在检查 GitHub 更新…"))
+            case .newer(let version):
+                Image(systemName:"arrow.down.circle.fill")
+                Text(m.tr("CytoRhytm \(version) available","发现新版本 \(version)")).fontWeight(.medium)
+                Link(m.tr("View on GitHub","前往 GitHub 下载"),destination:DesktopDelegate.releasesURL)
+            case .current:
+                Text(m.tr("CytoRhytm \(updates.installed) is up to date","CytoRhytm \(updates.installed) 已是最新版本"))
+            case .ahead(let version):
+                Text(m.tr("This build is newer than GitHub release \(version)","当前版本高于 GitHub 正式版 \(version)"))
+            case .unavailable:
+                Text(m.tr("Couldn’t check for updates","暂时无法检查更新"))
+                Link(m.tr("View on GitHub","查看 GitHub 发布页"),destination:DesktopDelegate.releasesURL)
+            }
+            if status != .checking {
+                Button(action:updates.dismiss) {
+                    Image(systemName:"xmark").frame(width:22,height:22).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(m.tr("Dismiss","关闭"))
+            }
+        }.font(.system(size:12)).foregroundStyle(Theme.green).fixedSize()
+    }
     private var footer: some View {
         HStack(spacing:10) {
             if m.gateNaming != nil {
@@ -107,21 +134,26 @@ struct Workbench: View {
             } else if let busy = m.busy {
                 ProgressView().controlSize(.small)
                 Text(busy)
-                Button(m.tr("Cancel","取消"),action:m.cancel).buttonStyle(.plain).foregroundStyle(Theme.green).keyboardShortcut(.cancelAction)
+                if !m.savingProject {
+                    Button(m.tr("Cancel","取消"),action:m.cancel).buttonStyle(.plain).foregroundStyle(Theme.green).keyboardShortcut(.cancelAction)
+                }
             } else {
                 BackgroundStatus(tasks:m.calculations,m:m)
             }
             if m.analysisActivity == nil { Spacer() }
-            if m.analysisActivity == nil, let f = m.frame, let s = m.sample {
-
-                if m.project.wspSource != nil {
+            if m.analysisActivity == nil {
+                if m.frame != nil, m.project.wspSource != nil {
                     Button {m.showImportReview()} label: {Label("WSP",systemImage:"info.circle")}
                         .buttonStyle(.plain).foregroundStyle(Theme.green)
                 }
-                Text("FCS " + s.version); Divider().frame(height:11)
-                Text(m.tr("\(f.channels.count) channels","\(f.channels.count) 个通道")); Divider().frame(height:11)
-                Text(m.modeLabel(m.project)); Divider().frame(height:11)
-                Text(m.mapOpen ? "MLX · Metal" : m.panel == .gating ? m.backend : "CPU")
+                if let status = updates.notice {
+                    updateNotice(status)
+                } else if let f = m.frame, let s = m.sample {
+                    Text("FCS " + s.version); Divider().frame(height:11)
+                    Text(m.tr("\(f.channels.count) channels","\(f.channels.count) 个通道")); Divider().frame(height:11)
+                    Text(m.modeLabel(m.project)); Divider().frame(height:11)
+                    Text(m.mapOpen ? "MLX · Metal" : m.panel == .gating ? m.backend : "CPU")
+                }
             }
         }.font(.system(size:11.5)).foregroundColor(Theme.muted).frame(height:31).padding(.horizontal,21)
             .background(.white).overlay(alignment:.top) { Rectangle().fill(Theme.border).frame(height:1) }
@@ -129,6 +161,7 @@ struct Workbench: View {
     var body: some View {
         VStack(spacing:0) {
             WorkbenchHeader(m:m,collapsed:$collapsed).disabled(!m.canNavigate)
+            if m.panel.isAnalysis { AnalysisNavigation(m:m) }
             Group {
                 if m.panel == .board {
                     BoardView(m:m)
@@ -142,6 +175,8 @@ struct Workbench: View {
                     StatisticsWorkbench(m:m,frame:f)
                 } else if let f = m.frame, m.panel == .clusters || m.panel == .umap {
                     ExploreWorkbench(m:m,frame:f)
+                } else if m.panel.isTool {
+                    Color.white
                 } else if let f = m.frame, m.panel != .gating {
                     MapWorkbench(m:m,frame:f).id(m.panel)
                 } else if let f = m.frame {
@@ -169,6 +204,10 @@ struct Workbench: View {
                             Label(m.tr("简体中文","English"),systemImage:"globe")
                         }.buttonStyle(.plain).foregroundStyle(Theme.muted).padding(.top,5)
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                }
+            }.overlay {
+                if let f = m.frame, !f.hasPendingSamples {
+                    AnalysisTools(m:m,frame:f).id(m.toolContext)
                 }
             }.disabled(!m.canNavigate || (m.busy != nil && m.panel != .gating))
             footer
@@ -201,6 +240,7 @@ struct Workbench: View {
             .sheet(item:$m.overlayDraft) { figure in
                 if let f = m.frame { OverlayEditor(m:m,frame:f,original:figure) }
             }
+            .sheet(isPresented:$m.managingStorage) { LocalDataManager(m:m) }
             .sheet(isPresented:$m.showingExcel) { ExcelExportDialog(m:m) }
             .alert(m.tr("Couldn’t complete the operation","无法完成操作"),isPresented:Binding(get:{ m.failure != nil },set:{ if !$0 { m.failure = nil } })) {
                 if let detail = m.failure, m.message(detail) != detail {

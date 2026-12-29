@@ -5,7 +5,7 @@ mode="${1:-}"
 dest=build
 optimization=(-O -whole-module-optimization)
 case "$mode" in
-  --test) name="BridgeTest"; sources=(macos/Sources/Model.swift macos/Sources/Bridge.swift macos/Tests/Smoke.swift) ;;
+  --test) name="BridgeTest"; sources=(-D BRIDGETEST macos/Sources/Model.swift macos/Sources/ProjectStorage.swift macos/Sources/DataInventory.swift macos/Sources/Bridge.swift macos/Sources/ReopenCache.swift macos/Tests/Smoke.swift) ;;
   --map-test) name="MapTest"; sources=(-D MAPTEST macos/Sources/*.swift macos/Tests/Maps.swift); optimization=(-Onone -whole-module-optimization) ;;
   --swift) name=CytoRhytm; sources=(macos/Sources/*.swift) ;;
   --release) name=CytoRhytm; dest=build/direct; sources=(macos/Sources/*.swift) ;;

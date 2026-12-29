@@ -31,6 +31,18 @@ class PopulationTests(unittest.TestCase):
         assignments = np.fromfile(self.folder/"clusters.u32",dtype="<u4").reshape(-1,3)
         return result,assignments
 
+    def test_flowsom_modes(self):
+        default, ids = self.group()
+        self.assertEqual(default["backend"], "cytorhytm-online-som-consensus-v1")
+        fast, _ = self.group(metaMode="fast")
+        self.assertEqual(fast["backend"], "cytorhytm-online-som-average-v1")
+        self.assertNotEqual(default["model"]["codes"], fast["model"]["codes"])
+        explicit, again = self.group(metaMode="standard")
+        np.testing.assert_array_equal(ids, again)
+        self.assertEqual(default["model"], explicit["model"])
+        with self.assertRaises(AnalysisError):
+            self.group(metaMode="invalid")
+
     def test_fit_and_mapping(self):
         r,a = self.group(stability=True)
         self.assertEqual(r["training"],700)

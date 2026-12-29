@@ -3,11 +3,11 @@ import SwiftUI
 struct WorkbenchHeader: View {
     @ObservedObject var m: Workspace
     @Binding var collapsed: Bool
-    private let analyses: [Panel] = [.compensation,.umap,.clusters,.cycle]
     private var projectTitle: String {
         m.savedURL?.deletingPathExtension().lastPathComponent ?? m.tr("Untitled","未命名项目")
     }
     private var hasRail: Bool {
+        if m.panel.isTool {return false}
         if m.mapOpen {return m.linked != nil && !m.editingExploration}
         return ![Panel.compensation,.clusters].contains(m.panel) && (m.frame != nil || m.panel == .board)
     }
@@ -36,8 +36,11 @@ struct WorkbenchHeader: View {
             Button(m.tr("Import FCS…","导入 FCS…"),action:m.importPanel)
             Button(m.tr("Import FlowJo workspace…","导入 FlowJo 工作区…"),action:m.pickWorkspace)
             Divider()
-            Button(m.tr("Save","保存")) {m.save()}.disabled(m.frame == nil)
-            Button(m.tr("Save as…","另存为…")) {m.save(asNew:true)}.disabled(m.frame == nil)
+            Button(m.tr("Save","保存")) {m.save(inBackground:true)}.disabled(m.frame == nil)
+            Button(m.tr("Save as…","另存为…")) {m.save(asNew:true,inBackground:true)}.disabled(m.frame == nil)
+            Button(m.tr("Package project and results…","打包项目和分析结果…"),action:m.packageProject)
+                .disabled(m.frame == nil || m.busy != nil)
+            Button(m.tr("Manage local data…","管理本机数据…"),action:m.showLocalData).disabled(m.busy != nil)
         } label: {
             HStack(spacing:8) {
                 Image(systemName:"folder").foregroundStyle(Theme.muted)
@@ -61,25 +64,15 @@ struct WorkbenchHeader: View {
         .disabled((m.frame == nil || m.importing) && panel != .board && panel != .gating)
     }
     private var navigation: some View {
-        let active = analyses.contains(m.panel)
+        let active = m.panel.isAnalysis
         return HStack(spacing:5) {
             tab(.board)
             tab(.gating)
-            Menu {
-                Button(m.tr("Data cleaning…","数据清洗…")) {m.cleaning = true}
-                Divider()
-                ForEach(analyses,id:\.self) { panel in
-                    Button {m.navigate(panel)} label: {
-                        if m.panel == panel {Label(m.name(panel),systemImage:"checkmark")}
-                        else {Text(m.name(panel))}
-                    }
-                }
-            } label: {
-                HStack(spacing:5) {
-                    Text(m.tr("Analysis","分析")).font(.system(size:13.5,weight:active ? .semibold : .medium))
-                    Image(systemName:"chevron.down").font(.system(size:9,weight:.medium))
-                }.padding(.horizontal,10).frame(height:Theme.header).tabIndicator(active)
-            }.quietMenu().disabled(m.frame == nil || m.importing)
+            Button { m.navigate(m.lastAnalysis) } label: {
+                Text(m.tr("Analysis","分析")).font(.system(size:13.5,weight:active ? .semibold : .medium))
+                    .padding(.horizontal,10).frame(height:Theme.header).tabIndicator(active)
+            }.buttonStyle(.plain).disabled(m.frame == nil || m.importing)
+                .help(m.tr("Open analysis","打开分析") + " · " + m.name(m.lastAnalysis))
             tab(.statistics)
             tab(.layout)
         }.fixedSize()
@@ -93,7 +86,7 @@ struct WorkbenchHeader: View {
             Menu {
                 Button(m.tr("Import FCS…","导入 FCS…"),action:m.importPanel).disabled(m.importing)
                 Button(m.tr("Open project…","打开项目…")) { m.open() }.disabled(m.importing)
-                Button(m.tr("Save project","保存项目")) { m.save() }.disabled(m.importing || m.frame == nil)
+                Button(m.tr("Save project","保存项目")) { m.save(inBackground:true) }.disabled(m.importing || m.frame == nil)
                 Divider()
                 Section(m.tr("Language","界面语言")) {
                     Button { m.switchLanguage(.english) } label: {
@@ -105,6 +98,13 @@ struct WorkbenchHeader: View {
                 }
             } label: { Image(systemName:"ellipsis").barIcon() }
                 .quietMenu().help(m.tr("More · Language / 简体中文","更多 · 界面语言 / English"))
+            if !m.panel.isTool && !(m.panel == .statistics && m.comparingGroups) {
+                exportMenu
+            }
+        }.fixedSize()
+    }
+    private var exportMenu: some View {
+        HStack(spacing:7) {
             Divider().frame(height:17).padding(.horizontal,4)
             Menu {
                 if m.panel != .board && (m.linked != nil || m.population?.embedding != nil) {
@@ -122,6 +122,7 @@ struct WorkbenchHeader: View {
                 if m.panel == .clusters {
                     Button(m.tr("Event labels CSV","逐事件簇标签 CSV")) { m.exportResult(events:true) }.disabled(m.report == nil)
                 }
+                Button(m.tr("Export to R / Python…","导出到 R / Python…")) { m.exportHandoff() }
                 if m.panel != .compensation && m.panel != .board {
                     Button(m.panel == .umap ? m.tr("UMAP and channel plot · PNG…","UMAP 与通道图一起导出…") : m.tr("Export PNG","导出 PNG 图片")) { m.savePNG(for:m.panel) }.disabled(!m.readyToExport)
                 }

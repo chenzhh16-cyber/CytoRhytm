@@ -5,7 +5,7 @@ import numpy as np
 
 from .cache import worker_budget
 from .desktop import transform_axis
-from .fcs import AnalysisError
+from .fcs import AnalysisError, ColumnMatrix
 
 BINS = 1024
 INTENSITY = {"mean", "median", "graphGeoMean", "mode", "sd", "cv", "robustSD", "robustCV",
@@ -53,21 +53,30 @@ def channel_stats(raw, scale, bounds, percentile, methods, *, plotted=None):
     return item
 
 
+def _batch_rows(n):
+    # A bounded slice can reuse an interactive column but never inserts a
+    # one-shot statistics column into the tube's display cache.
+    return slice(0, n)
+
+
 def extrema(session, i, col):
     cache = session.extrema[i]
     if col not in cache:
-        raw = session.prepared[i].corrected[:, col]
+        data = session.prepared[i].corrected
         masks = session.masks[i]
-        if masks.records["All"].count != masks.n:
-            raw = raw[masks["All"]]
-        cache[col] = float(raw.min()), float(raw.max())
+        full = masks.records["All"].count == masks.n
+        if full and isinstance(data, ColumnMatrix) and data.bounds is not None and data.unscaled_column(col) is not None:
+            cache[col] = tuple(map(float, data.bounds[:, col]))
+        else:
+            raw = data[_batch_rows(masks.n) if full else masks["All"], col]
+            cache[col] = float(raw.min()), float(raw.max())
     return cache[col]
 
 
 def _gate_metrics(data, columns, axes, masks, gate, percentile, methods):
     """Share one read-only selection per gate. Preserve the requested channel order."""
     n = masks.records[gate].count
-    rows = slice(None) if n == masks.n else masks[gate]
+    rows = _batch_rows(n) if n == masks.n else masks[gate]
 
     def calculate(col, axis):
         values = np.ascontiguousarray(data[rows, col])
@@ -99,7 +108,7 @@ def _tube_metrics(data, columns, axes, masks, gates, percentile, methods):
 
     def calculate(col, axis):
         scale, bounds = axis["scale"], axis["bounds"]
-        raw = np.ascontiguousarray(data[:, col])
+        raw = np.ascontiguousarray(data[_batch_rows(masks.n), col])
         plotted = transform_axis(raw, scale) if expensive(scale) and bounds[0] != bounds[1] else None
         items = []
         for gate in gates:

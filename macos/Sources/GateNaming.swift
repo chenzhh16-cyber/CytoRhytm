@@ -124,6 +124,7 @@ final class GateNaming: ObservableObject, Identifiable {
 extension Project {
     mutating func appendGates(_ children: [Gate]) {
         guard let first = children.first else {return}
+        beginLocalGateEdit()
         activeGates.append(contentsOf:children)
         focus = children.count == 1 ? first.id : first.parent
         if children.count > 1 { schema = max(schema,3) }
@@ -191,7 +192,7 @@ struct GateNamingEditor: View {
                 Image(systemName:request.pending ? "pencil.circle.fill" : "checkmark.circle.fill").foregroundStyle(Theme.green)
                 Text(request.quadrants ? m.tr("Name quadrants","象限命名") : m.tr("Name gate","子门命名"))
                 Spacer()
-                Text(request.gate.kind == "membership" ? m.tr("Mapped events · This tube","有坐标的事件 · 仅本管") : m.scopeNote).supporting()
+                Text(request.gate.kind == "membership" ? m.tr("Mapped events · This tube","有坐标的事件 · 仅本管") : m.tr("This tube only","仅当前管")).supporting()
             }.font(.system(size:16,weight:.semibold))
             if request.quadrants {
                 RegionPicker(m:m,region:$region)

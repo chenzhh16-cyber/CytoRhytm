@@ -61,7 +61,7 @@ class AnalysisProgressTests(unittest.TestCase):
                 if algorithm == "flowsom":
                     _, recut = self.track(self.request("report", analysis=dict(opts, k=5),
                                                        prototype=actual["model"]))
-                    self.assertIn(("meta", None, None, {}), recut)
+                    self.assertEqual([i for s, i, n, _ in recut if s == "meta" and n == 100], list(range(101)))
                     self.assertFalse(any(s == "som" or info for s, _, _, info in recut))
 
     def test_umap_pipe_survives_diagnostic_redirect_and_throttling(self):

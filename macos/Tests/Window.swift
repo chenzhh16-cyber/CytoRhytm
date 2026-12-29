@@ -109,7 +109,11 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if ProcessInfo.processInfo.environment["CYTO_GROUPS"] != nil {
+                if let channels = ProcessInfo.processInfo.environment["CYTO_REAL_AXES"] {
+                    try await verifyImportAxes(dir, signals:channels.components(separatedBy:","))
+                } else if ProcessInfo.processInfo.environment["CYTO_ANALYSIS_UI"] != nil {
+                    try await verifyAnalysisTools(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_GROUPS"] != nil {
                     try await verifyGroupHighlights(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_SAMPLE_SORT"] != nil {
                     try await verifySampleSort(dir)
@@ -313,10 +317,10 @@ extension DesktopDelegate {
         let m = workspace
         try await waitUntilReady()
         guard m.frame?.samples.count == 2, m.project.selected == 0 else {throw Failure("Expected two tubes")}
-        func foreground() async throws {
+        func foreground(pending:Bool = true) async throws {
             for _ in 0..<500 where m.busy != nil { try await Task.sleep(nanoseconds:10_000_000) }
             if let message = m.failure {throw Failure(message)}
-            guard m.busy == nil, m.gateNaming == nil, m.calculations.contains(.gates),
+            guard m.busy == nil, m.gateNaming == nil, (!pending || m.calculations.contains(.gates)),
                   m.sample?.pending != true else {throw Failure("Foreground waited for other tubes")}
         }
         let hold = DispatchSemaphore(value:0)
@@ -328,6 +332,9 @@ extension DesktopDelegate {
                                 vertices:vertices))
             guard let request = m.gateNaming,request.pending else {throw Failure("Immediate naming")}
             m.finishNaming(request,name:name,region:0)
+            try await foreground(pending:false)
+            guard m.project.independent, m.project.gatesFor(1).last?.id != name else {throw Failure("Unexpected shared gate")}
+            m.shareTree()
             try await foreground()
             guard m.project.focus == name, let frame = m.frame, frame.count > 0,
                   frame.samples[0].stats.last?.id == name,frame.samples[0].stats.last?.count == frame.count,
@@ -344,6 +351,9 @@ extension DesktopDelegate {
         var moved = m.project.activeGates.last!
         moved.vertices = moved.vertices?.map { [$0[0]+5000,$0[1]] }
         m.moveGate(moved)
+        try await foreground(pending:false)
+        guard m.project.independent, m.project.gatesFor(0).last != moved else {throw Failure("Move propagated")}
+        m.shareTree()
         try await foreground()
         guard m.frame?.samples[0].pending == true, m.project.activeGates.last == moved else {throw Failure("Edit")}
         m.navigate(.umap)
@@ -394,12 +404,12 @@ extension DesktopDelegate {
         gate.bounds![0] += 8000
         m.moveGate(gate)
         for _ in 0..<400 where m.busy != nil {try await Task.sleep(nanoseconds:10_000_000)}
-        guard m.training, m.busy == nil, m.project.gates.first == gate,
+        guard m.training, m.busy == nil, m.project.activeGates.first == gate,
               m.frame?.pointToken == frame.pointToken, m.frame?.points == frame.points,
               m.frame?.samples[0].stats != frame.samples[0].stats else {throw Failure("Membership vs plane reuse")}
         barrier.signal()
         try await waitUntilReady()
-        guard m.project.cluster == nil, m.project.gates.first == gate else {throw Failure("Stale parent committed")}
+        guard m.project.cluster == nil, m.project.activeGates.first == gate else {throw Failure("Stale parent committed")}
         let fit = FitOptions(indices:[0,1],features:features,limit:8000,parent:"All",epochs:80)
         m.fitMap(fit)
         m.stepTube(1)
@@ -418,7 +428,7 @@ extension DesktopDelegate {
         m.runExplore(opts,nil)
         try await waitUntilReady()
         guard let run = m.project.cluster, run.current(m.project), m.population?.id == run.id,
-              m.project.gates != initial.gates else {throw Failure("Restart failed")}
+              m.project.gatesFor(0) != initial.gatesFor(0) else {throw Failure("Restart failed")}
         print("Background gate edit, plane reuse, stale rejection, navigation during UMAP, cancellation and restart OK")
         m.navigate(.gating)
         let stats = AnalysisOptions(kind:.statistics,indices:[0,1],features:[],parent:gate.id,
@@ -469,7 +479,7 @@ extension DesktopDelegate {
         pause.signal()
         try await waitUntilReady()
         guard m.project.selected == 1, m.project.y == "Green-A",
-              m.project.activeGates.last?.id == "Continue", m.gateNaming == nil else {
+              m.project.gatesFor(0).last?.id == "Continue", m.project.activeGates.last?.id != "Continue", m.gateNaming == nil else {
             throw Failure("Navigation or pending gate name lost")
         }
         print("Navigation accepted while counting, edited name preserved OK")
@@ -595,8 +605,10 @@ extension DesktopDelegate {
                   m.note == m.tr("Cancelled. Previous results retained.","已取消，保留上一次结果")
             else { throw Failure("Cancel state or document changed") }
         }
-        let downloads = NSApp.mainMenu?.items.first?.submenu?.items.filter { $0.title.contains("GitHub") }
-        guard downloads?.count == 1, downloads?.first?.action == #selector(openGitHubReleases),
+        let appMenu = NSApp.mainMenu?.items.first?.submenu?.items ?? []
+        guard appMenu.contains(where: { $0.action == #selector(checkForUpdates) }),
+              appMenu.contains(where: { $0.action == #selector(toggleAutomaticChecks(_:)) }),
+              appMenu.contains(where: { $0.action == #selector(openGitHubReleases) }),
               Self.releasesURL.absoluteString == "https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest"
         else { throw Failure("GitHub Releases menu") }
         window.setContentSize(NSSize(width:1040,height:645))
@@ -762,6 +774,228 @@ extension DesktopDelegate {
         print("Gate fit, manual ranges, statistics, channel scales and layout verified")
     }
 
+    // Use examples/make_workbench.py --with-time and an isolated project folder.
+    private func verifyAnalysisTools(_ dir:URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        guard let frame = m.frame, frame.samples.count >= 2, !frame.hasPendingSamples else {throw Failure("Demo unavailable")}
+        let indices = Array(frame.samples.indices)
+        let boundary = indices.count / 2
+        func waitForComparison() async throws {
+            for _ in 0..<300 {
+                if let report = m.displayedComparison {
+                    guard report.summaries.map(\.n) == [boundary,indices.count-boundary],
+                          report.tests.first?.method == "welchT" else { throw Failure("Comparison values") }
+                    try await waitUntilReady()
+                    return
+                }
+                try await Task.sleep(nanoseconds:100_000_000)
+            }
+            throw Failure("Comparison did not finish")
+        }
+        let original = m.project
+        m.switchLanguage(.chinese)
+        window.setContentSize(NSSize(width:1370,height:820))
+        for panel in Panel.allCases.filter(\.isAnalysis) {
+            m.navigate(panel)
+            try await waitUntilReady()
+            guard m.panel == panel, m.lastAnalysis == panel else { throw Failure("Analysis routing") }
+            try capture("zh-"+panel.rawValue,in:dir)
+        }
+        struct QCInput: Encodable { let mode = "acquisition", channel = "Blue-A", bins = 10 }
+        struct QCReply: Decodable {
+            struct Tube: Decodable {let total:Int}
+            let tubes:[Tube]
+        }
+        m.navigate(.quality)
+        var counts = [Int]()
+        m.runTool("quality",QCInput()) { (r:QCReply) in counts = r.tubes.map(\.total) }
+        m.navigate(.gating)
+        try await waitUntilReady()
+        guard counts == frame.samples.compactMap(\.acquired), m.lastAnalysis == .quality, original == m.project else {
+            throw Failure("Analysis result lost on navigation")
+        }
+        m.navigate(m.lastAnalysis)
+        try await waitUntilReady()
+        var stale = false
+        m.runTool("quality",QCInput()) { (_:QCReply) in stale = true }
+        m.assignSampleGroup("Control",to:Set(indices.prefix(boundary)))
+        try await waitUntilReady()
+        guard !stale else { throw Failure("Stale result accepted") }
+        m.assignSampleGroup("Treatment",to:Set(indices.dropFirst(boundary)))
+        m.setBiologicalIDs(Dictionary(uniqueKeysWithValues:indices.map { (m.project.fingerprints[$0],"S\($0+1)") }))
+        m.navigate(.statistics)
+        m.analyze(AnalysisOptions(kind:.statistics,indices:indices,features:["Blue-A"],parent:"Region A",
+                                  populations:["Region A"],methods:["pctParent","median"]))
+        try await waitUntilReady()
+        guard m.project.currentTable?.result != nil else {throw Failure("Missing table")}
+        m.comparingGroups = true
+        try await waitForComparison()
+        try capture("zh-comparison",in:dir)
+        m.displayedComparison = nil
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.switchLanguage(.english)
+        for panel in Panel.allCases.filter({$0.isAnalysis || $0 == .statistics}) {
+            m.navigate(panel)
+            try await waitUntilReady()
+            if panel == .statistics {try await waitForComparison()}
+            try capture("compact-"+panel.rawValue,in:dir)
+        }
+        let context = m.toolContext
+        var next = m.project
+        next.gates = []
+        next.focus = "All"
+        m.load(next)
+        try await waitUntilReady()
+        guard context != m.toolContext else {throw Failure("Tool state survived gate change")}
+        print("Analysis routing, tool worker, stale result rejection and group comparison OK")
+    }
+
+    private func verifyImportAxes(_ dir: URL, signals: [String]) async throws {
+        let m = workspace
+        try await Task.sleep(nanoseconds:700_000_000)
+        m.switchLanguage(.chinese)
+        if let source = ProcessInfo.processInfo.environment["CYTO_BATCH"] {
+            let folder = URL(fileURLWithPath:source,isDirectory:true)
+            let files = try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+                .filter{$0.pathExtension.lowercased() == "fcs"}.sorted{$0.path < $1.path}
+            guard !files.isEmpty else { throw Failure("Test FCS missing") }
+            let start = DispatchTime.now().uptimeNanoseconds
+            m.add(files,knownMode:"unmixed")
+            for _ in 0..<1800 where m.importing { try await Task.sleep(nanoseconds:100_000_000) }
+            try await waitUntilReady()
+            guard m.frame?.samples.count == files.count else { throw Failure("Incomplete panel") }
+            print("Tubes",files.count,"first ms",m.firstTubeMS,"batch ms",Double(DispatchTime.now().uptimeNanoseconds-start)/1e6)
+        }
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1370,height:820))
+        try await waitUntilReady()
+        let original = m.project
+        guard let frame = m.frame, signals.count == 2,
+              signals.allSatisfy({ original.scales[$0] != nil }) else { throw Failure("Missing axes") }
+        print("Initial axes",original.x,original.y,"outside",frame.outsideCount(histogram:false))
+        if let path = ProcessInfo.processInfo.environment["CYTO_TEST_GATE_CHAIN"] {
+            try await verifyGateChain(URL(fileURLWithPath:path))
+            return
+        }
+        if ProcessInfo.processInfo.environment["CYTO_GATE_BATCH"] != nil {
+            try await verifySharedPolygon(dir)
+            return
+        }
+        try capture("scatter",in:dir)
+        var linear = original
+        linear.scales[linear.x] = "linear"
+        linear.scales[linear.y] = "linear"
+        m.load(linear)
+        try await waitUntilReady()
+        guard m.frame?.count == frame.count else { throw Failure("Changed total on linear axes") }
+        try capture("linear",in:dir)
+        var signal = original
+        signal.x = signals[0]
+        signal.y = signals[1]
+        m.load(signal)
+        try await waitUntilReady()
+        guard m.frame?.count == frame.count else { throw Failure("Changed total on signal axes") }
+        print("Signal axes",signal.x,signal.y,"outside",m.frame!.outsideCount(histogram:false))
+        try capture("signals",in:dir)
+    }
+
+    private func verifyGateChain(_ url: URL) async throws {
+        let m = workspace
+        let gates = try JSONDecoder().decode([Gate].self,from:Data(contentsOf:url))
+        guard gates.count > 1, let initial = m.frame else { throw Failure("Expected nested gates") }
+        func finish(_ action: String, _ start: UInt64) async throws {
+            for _ in 0..<3000 where m.busy != nil { try await Task.sleep(nanoseconds:5_000_000) }
+            if let message = m.failure { throw Failure(message) }
+            guard m.busy == nil, m.gateNaming == nil, !m.calculations.active, let frame = m.frame,
+                  frame.samples.dropFirst().map(\.stats) == initial.samples.dropFirst().map(\.stats)
+            else { throw Failure("Unexpected background work or another tube changed") }
+            print(action, (DispatchTime.now().uptimeNanoseconds-start)/1_000_000, frame.count)
+        }
+        for gate in gates {
+            guard m.project.focus == gate.parent else { throw Failure("Wrong parent") }
+            if gate.x != m.project.x || gate.y != m.project.y {
+                var doc = m.project
+                doc.x = gate.x; doc.y = gate.y
+                let start = DispatchTime.now().uptimeNanoseconds
+                m.load(doc)
+                try await finish("Switch", start)
+            }
+            var draft = gate
+            draft.id = "Preview"
+            let start = DispatchTime.now().uptimeNanoseconds
+            m.completeGate(draft)
+            guard let request = m.gateNaming else { throw Failure("Gate naming missing") }
+            m.finishNaming(request,name:gate.id,region:0)
+            try await finish("Child", start)
+            guard m.project.focus == gate.id else { throw Failure("Gate focus") }
+        }
+        let expected = try m.bridge.queue.sync { try m.bridge.summaries(m.project,m.bridge.ticket()) }
+        guard expected.map(\.stats) == m.frame?.samples.map(\.stats) else { throw Failure("Nested counts") }
+    }
+
+    private func verifySharedPolygon(_ dir: URL) async throws {
+        let m = workspace
+        guard let first = m.frame, first.samples.count > 1 else { throw Failure("Expected a batch") }
+        let start = DispatchTime.now().uptimeNanoseconds
+        func ms() -> Int {Int((DispatchTime.now().uptimeNanoseconds-start)/1_000_000)}
+        func foreground() async throws {
+            for _ in 0..<3000 where m.busy != nil {try await Task.sleep(nanoseconds:10_000_000)}
+            if let message = m.failure {throw Failure(message)}
+            guard m.busy == nil, m.sample?.pending != true else {throw Failure("Foreground timeout")}
+        }
+        let points = [[0.09,0.04],[0.35,0.04],[0.65,0.43],[0.55,0.78],[0.18,0.5]]
+        let vertices = points.map { [first.axes[0].value($0[0]),first.axes[1].value($0[1])] }
+        m.completeGate(Gate(id:"Preview",parent:"All",kind:"polygon",x:m.project.x,y:m.project.y,vertices:vertices))
+        guard let request = m.gateNaming else {throw Failure("No naming field")}
+        try await foreground()
+        print("First tube ms",ms(),"count",m.frame?.count ?? -1)
+        m.finishNaming(request,name:"Cells",region:0)
+        try await foreground()
+        guard m.project.focus == "Cells", m.gateNaming == nil else {throw Failure("Rename failed")}
+        let confirmed = ms()
+        print("Confirmed ms",confirmed,"pending",m.frame!.samples.filter{$0.pending == true}.count)
+        fflush(stdout)
+        guard !m.calculations.active, m.project.independent, m.project.gates.isEmpty,
+              m.frame!.samples.dropFirst().allSatisfy({$0.pending != true && $0.stats.count == 1})
+        else {throw Failure("Gate propagated without an explicit apply")}
+        try await Task.sleep(nanoseconds:250_000_000)
+        try capture("local-gate",in:dir)
+        let applied = ms()
+        m.shareTree()
+        try await foreground()
+        let switching = ms()
+        m.choose(sample:1)
+        try await foreground()
+        guard m.project.selected == 1, m.sample?.stats.last?.id == "Cells" else {throw Failure("Switch failed")}
+        print("Tube switch ms",ms()-switching)
+        fflush(stdout)
+        for _ in 0..<18000 where m.calculations.active {
+            if let message = m.failure {throw Failure(message)}
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        print("Apply to all ms",ms()-applied)
+        try await waitUntilReady()
+        guard let finished = m.frame, !finished.hasPendingSamples,
+              finished.samples.allSatisfy({ $0.stats.last?.id == "Cells" }) else {throw Failure("Unfinished counts")}
+        print("Batch complete ms",ms(),"counts",finished.samples.map{$0.stats.last!.count})
+        try capture("gated",in:dir)
+        let expected = try m.bridge.queue.sync { try m.bridge.summaries(m.project,m.bridge.ticket()) }
+        guard expected.map(\.stats) == finished.samples.map(\.stats) else {throw Failure("Wrong counts")}
+        m.choose(focus:"All")
+        try await foreground()
+        var shifted = m.project.activeGates[0]
+        shifted.vertices = vertices.map { [$0[0]+(first.axes[0].high-first.axes[0].low)*0.08,$0[1]] }
+        m.moveGate(shifted)
+        try await foreground()
+        guard m.project.independent, !m.calculations.active, m.project.gatesFor(1)[0] == shifted,
+              m.project.gatesFor(0)[0] != shifted, m.frame!.samples[0].stats == expected[0].stats,
+              m.frame!.samples[1].stats != expected[1].stats else {throw Failure("Move leaked across tubes")}
+        try await Task.sleep(nanoseconds:250_000_000)
+        try capture("local-adjustment",in:dir)
+        print("Local adjustment after sharing OK")
+    }
+
     private func inspectWorkbench(_ dir: URL) async throws {
         let m = workspace
         try await Task.sleep(nanoseconds:700_000_000)
@@ -780,11 +1014,11 @@ extension DesktopDelegate {
         try await click(Theme.rail+38,area.midY - 42)
         guard m.tool == .polygon else { throw Failure("Vertical toolbar") }
         try capture("gating-cn",in:dir)
-        try await click(252,38)
+        try await click(252,Theme.header / 2)
         let expanded = try plotRect()
         guard expanded.midX < area.midX-75 else {throw Failure("Sidebar collapse")}
         try capture("focus",in:dir)
-        try await click(252,38)
+        try await click(252,Theme.header / 2)
         guard abs(try plotRect().midX - area.midX)<1 else {throw Failure("Sidebar restore")}
         if !m.project.activeGates.isEmpty {
             try await click(1361,90)
@@ -811,8 +1045,10 @@ extension DesktopDelegate {
         guard let menu = NSApp.mainMenu?.items.compactMap({ $0.submenu }).first(where: {
             $0.items.contains { $0.action == #selector(switchPanel(_:)) }
         }) else { throw Failure("Missing View menu") }
-        for (index, panel) in Panel.allCases.enumerated() {
-            guard let item = menu.items.first(where:{$0.keyEquivalent == String(index+1) && $0.keyEquivalentModifierMask == [.command,.option]})
+        guard Set(Panel.allCases.map(\.shortcut)).count == Panel.allCases.count,
+              Panel.allCases.prefix(8).map(\.shortcut) == (1...8).map(String.init) else {throw Failure("Panel shortcut collision")}
+        for panel in Panel.allCases {
+            guard let item = menu.items.first(where:{$0.keyEquivalent == panel.shortcut && $0.keyEquivalentModifierMask == [.command,.option]})
                 else { throw Failure("Missing panel shortcut") }
             guard let action = item.action, NSApp.sendAction(action,to:item.target,from:item) else {throw Failure("Panel menu action")}
             try await waitUntilReady()
@@ -904,7 +1140,11 @@ extension DesktopDelegate {
             return
         }
         if files.count > 2 {
-            guard f.samples.allSatisfy({$0.stats.last?.id == "Cells"}) else { throw Failure("Gates during import") }
+            guard f.samples[0].stats.last?.id == "Cells", f.samples.dropFirst().allSatisfy({$0.stats.count == 1}) else {
+                throw Failure("Local gate during import")
+            }
+            m.shareTree(); try await waitUntilReady()
+            guard m.frame!.samples.allSatisfy({$0.stats.last?.id == "Cells"}) else { throw Failure("Explicit share") }
         }
         m.choose(sample:1,focus:"All"); try await waitUntilReady()
         m.toggleStrategy(); try await waitUntilReady()
@@ -1946,7 +2186,7 @@ extension DesktopDelegate {
         try await Task.sleep(nanoseconds:950_000_000)
         try await waitUntilReady()
         let title = m.savedURL?.deletingPathExtension().lastPathComponent ?? "Sample"
-        guard let initial = m.frame, m.project.gates.isEmpty else { throw Failure("Expected ungated input") }
+        guard let initial = m.frame, m.project.activeGates.isEmpty else { throw Failure("Expected ungated input") }
         guard m.language == InterfaceLanguage.launch, NSApp.mainMenu?.items[1].submenu?.title == m.tr("File","文件") else {
             throw Failure("Expected preferred language at launch")
         }
@@ -1961,7 +2201,7 @@ extension DesktopDelegate {
         let lower = initial.axes[0].value(-100)
         m.completeGate(Gate(id:"Preview",parent:"All",kind:"rangeX",x:initial.x,y:initial.y,bounds:[lower-1,lower]))
         try await waitUntilReady()
-        guard m.draft != nil, m.gateNaming == nil, m.project.gates.isEmpty, m.history.isEmpty else {throw Failure("Empty gate")}
+        guard m.draft != nil, m.gateNaming == nil, m.project.activeGates.isEmpty, m.history.isEmpty else {throw Failure("Empty gate")}
         try await press("\u{1b}",53)
         try capture("initial",in: dir)
         let plot = try plotRect()
@@ -1974,7 +2214,7 @@ extension DesktopDelegate {
         try await Task.sleep(nanoseconds:50_000_000)
         mouse(.leftMouseUp,x0+dx0,y0+dy0)
         try await waitUntilReady()
-        guard let created = m.gateNaming, m.project.gates.count == 1,
+        guard let created = m.gateNaming, m.project.activeGates.count == 1,
               m.project.focus == created.suggested(0), m.dirty, m.history.count == 1,
               !created.available("all",region:0), !created.available("@test",region:0),
               !created.available("SAMPLE_ID",region:0), !created.available(String(repeating:"a",count:49),region:0)
@@ -1985,7 +2225,7 @@ extension DesktopDelegate {
         guard let gated = m.frame, gated.axes.map(\.low) == initial.axes.map(\.low),
               gated.axes.map(\.high) == initial.axes.map(\.high) else { throw Failure("Gate changed plot range") }
         guard let parent = m.parentPreview, parent.count == initial.count, parent.source.focus == "All",
-              parent.image != nil, parent.gate == m.project.gates.last else { throw Failure("Wrong parent") }
+              parent.image != nil, parent.gate == m.project.activeGates.last else { throw Failure("Wrong parent") }
         var adjusted = m.project
         adjusted.ranges = [initial.x: [1000, 50000], initial.y: [1000, 60000]]
         let restored = adjusted.plane(for:"All",definedBy:parent.gate)
@@ -2020,21 +2260,21 @@ extension DesktopDelegate {
         try await click(corner.x,far.y)
         try await click(corner.x,corner.y)
         let poly = try await nameGate("Ignored",escape:true)
-        guard poly > 0, poly <= n, m.project.gates.count == 2, m.project.focus != "Ignored" else { throw Failure("Polygon or Esc") }
+        guard poly > 0, poly <= n, m.project.activeGates.count == 2, m.project.focus != "Ignored" else { throw Failure("Polygon or Esc") }
         m.showParent(); try await waitUntilReady()
         try capture("polygon",in:dir)
         try await drag(corner.x,far.y,to:corner.x+33,far.y-30,checkMove:true)
-        guard m.gateNaming == nil, m.sample?.stats.last?.count != poly, m.project.gates.count == 2 else { throw Failure("Vertex drag") }
+        guard m.gateNaming == nil, m.sample?.stats.last?.count != poly, m.project.activeGates.count == 2 else { throw Failure("Vertex drag") }
         m.undo(); try await waitUntilReady()
         m.undo(); try await waitUntilReady()
-        guard m.project.gates.count == 1, m.project.focus == "Test gate" else {throw Failure("Undo polygon")}
+        guard m.project.activeGates.count == 1, m.project.focus == "Test gate" else {throw Failure("Undo polygon")}
         try await click(corner.x,corner.y)
         try await press("\u{1b}",53)
         guard m.polygon.isEmpty, m.gateNaming == nil else {throw Failure("Escape unfinished polygon")}
         try await press("q",12)
         try await click((corner.x+far.x)/2,(corner.y+far.y)/2)
-        guard let q = m.gateNaming, q.counts.count == 4, q.counts.reduce(0,+) == n, m.project.gates.count == 5,
-              m.project.gates.suffix(4).allSatisfy({ $0.quadrantGroup == q.id }) else { throw Failure("Quadrant sum") }
+        guard let q = m.gateNaming, q.counts.count == 4, q.counts.reduce(0,+) == n, m.project.activeGates.count == 5,
+              m.project.activeGates.suffix(4).allSatisfy({ $0.quadrantGroup == q.id }) else { throw Failure("Quadrant sum") }
         try await nameGate(captureIn:dir)
         print("Selection",n,"polygon",poly,"quadrants",q.counts)
         try capture("quadrant",in:dir)
@@ -2044,8 +2284,8 @@ extension DesktopDelegate {
         try await click((corner.x+far.x)/2,(corner.y+far.y)/2)
         if q.counts[2] > 0 {
             let hits = try await nameGate()
-            guard hits == q.counts[2], m.project.gates.last?.region == "Q3",
-                  m.project.gates.last?.quadrantGroup == nil else {throw Failure("Single quadrant")}
+            guard hits == q.counts[2], m.project.activeGates.last?.region == "Q3",
+                  m.project.activeGates.last?.quadrantGroup == nil else {throw Failure("Single quadrant")}
             m.undo(); try await waitUntilReady()
         } else {m.clearDraft()}
         m.choose(focus:"All")
@@ -2053,10 +2293,10 @@ extension DesktopDelegate {
         let rootPlot = try plotRect()
         let x = rootPlot.minX + rootPlot.width*0.1, y = rootPlot.minY + rootPlot.height*0.27
         let dx = rootPlot.width*0.42, dy = rootPlot.height*0.62
-        let original = m.project.gates.first?.bounds
+        let original = m.project.activeGates.first?.bounds
         try await drag(x+dx,y+dy,to:x+dx-48,y+dy-35)
         guard let resized = m.sample?.stats.last?.count, resized < n, m.gateNaming == nil,
-              m.project.gates.first?.bounds?.first == original?.first else { throw Failure("Saved corner resize") }
+              m.project.activeGates.first?.bounds?.first == original?.first else { throw Failure("Saved corner resize") }
         m.undo(); try await waitUntilReady()
         guard m.sample?.stats.last?.count == n else { throw Failure("Restore corner") }
         try await press("e",14)
@@ -2133,11 +2373,11 @@ extension DesktopDelegate {
         guard NSApp.mainMenu?.items[1].submenu?.title == "File", m.sample?.stats.last?.count == vertical else { throw Failure("Toggle back") }
         try capture("small-en",in:dir)
         let compact = try plotRect()
-        let interval = m.project.gates.last
+        let interval = m.project.activeGates.last
         window.setContentSize(NSSize(width:w,height:645))
         try await waitUntilReady()
         let wide = try plotRect()
-        guard compact.width == wide.width, m.project.gates.last == interval, m.sample?.stats.last?.count == vertical else {
+        guard compact.width == wide.width, m.project.activeGates.last == interval, m.sample?.stats.last?.count == vertical else {
             throw Failure("Changing only window width stretched the gate")
         }
         m.undo(); try await waitUntilReady()
@@ -2196,17 +2436,17 @@ extension DesktopDelegate {
         try await waitUntilReady()
         let r = try plotRect()
         let cx = r.minX + r.width*0.31, cy = r.minY + r.height*0.58
-        let original = m.project.gates, stats = m.sample!.stats
+        let original = m.project.activeGates, stats = m.sample!.stats
         mouse(.mouseMoved,cx,cy)
         try await waitUntilReady()
         try capture("hover",in:dir)
         try await drag(cx,cy,to:cx+45,cy,checkMove:true)
         print("Saved drag ms",m.lastJobMS,stats.map{$0.count},m.sample!.stats.map{$0.count})
-        guard m.project.gates.first != original.first, m.project.gates.last == original.last,
+        guard m.project.activeGates.first != original.first, m.project.activeGates.last == original.last,
               m.sample?.stats.last?.count != stats.last?.count else { throw Failure("Move saved gate and update descendants") }
         m.undo()
         try await waitUntilReady()
-        guard m.project.gates == original, m.sample?.stats == stats else {throw Failure("Restore saved gate")}
+        guard m.project.activeGates == original, m.sample?.stats == stats else {throw Failure("Restore saved gate")}
         mouse(.leftMouseDown,cx,cy,clicks:2)
         mouse(.leftMouseUp,cx,cy,clicks:2)
         try await waitUntilReady()

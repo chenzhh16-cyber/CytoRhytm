@@ -85,7 +85,8 @@ struct DataExport {
                 for row in r.rows {
                     let sample = frame.samples[row.index]
                     let status = row.missing == true ? "missing" : row.count == 0 ? "empty" : "ok"
-                    let scope = doc.strategy(row.index) == nil ? "shared" : "independent"
+                    let independent = r.independentSamples?.contains(row.index) ?? (doc.strategy(row.index) != nil)
+                    let scope = independent ? "independent" : "shared"
                     for j in 0..<max(1,o.features.count) {
                         let feature = o.features.isEmpty ? "" : o.features[j]
                         let marker = frame.channels.first{$0.name == feature}?.marker ?? ""
@@ -172,7 +173,7 @@ private struct Printable: View {
             } else if panel == .gating {
                 let outside = frame.outsideCount(histogram:m.project.isHistogram)
                 Text((m.sample?.label ?? "")+" · "+m.gateLabel(m.project.focus)+" · "+frame.count.formatted() +
-                     (outside > 0 ? m.tr(" · On edges "," · 贴边显示 ")+outside.formatted() : "")).font(.headline)
+                     (outside > 0 ? m.tr(" · Outside "," · 图外 ")+outside.formatted() : "")).font(.headline)
                 PlotBoard(model:m,frame:frame,printing:true).frame(width:760,height:720)
             } else if panel == .layout {
                 LayoutPrint(m:m,frame:frame)
@@ -249,8 +250,50 @@ extension Workspace {
         }
     }
     @MainActor func export() {
+        if panel.isTool || (panel == .statistics && comparingGroups) {
+            if busy == nil && !importing { analysisExportRequest = UUID() }
+            return
+        }
         guard readyToExport, busy == nil else { return }
         if panel == .layout { savePNG(for:.layout) } else if panel == .gating { exportGates() } else {exportResult()}
+    }
+    @MainActor func exportHandoff() {
+        guard frame != nil, busy == nil, !importing else { return }
+        let doc = project
+        let runs = HandoffSelection(doc)
+        let chooser = NSOpenPanel()
+        chooser.canChooseDirectories = true
+        chooser.canChooseFiles = false
+        chooser.canCreateDirectories = true
+        chooser.title = tr("Export to R / Python","导出到 R / Python")
+        let included = [tr("all samples and gates","全部样本和门"),
+                        runs.umap == nil ? nil : "UMAP",
+                        runs.cluster == nil ? nil : tr("cluster labels","聚类标签")].compactMap { $0 }
+        let contents = included.joined(separator:tr(", ","、"))
+        var message = tr("Export \(contents) with R and Python scripts.",
+                         "导出\(contents)，附 R 和 Python 读取脚本。")
+        if doc.biologicalIDs?.values.contains(where:{ !$0.isEmpty }) == true {
+            message += tr("\nIncludes sample names, groups and biological IDs.",
+                          "\n文件中包含样本名、分组和生物学样本 ID。")
+        }
+        if !runs.omitted.isEmpty {
+            let skipped = runs.omitted.map { $0 == "umap" ? "UMAP" : tr("clustering","聚类") }
+                .joined(separator:tr(" and ","和"))
+            message += tr("\nThis export will skip outdated results for \(skipped).",
+                          "\n所选\(skipped)与当前分析不匹配，本次将跳过。")
+        }
+        chooser.message = message
+        chooser.prompt = runs.omitted.isEmpty ? tr("Export Here","导出到此处") : tr("Skip and Export","跳过并导出")
+        guard chooser.runModal() == .OK, let root = chooser.url else { return }
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
+        let url = root.appendingPathComponent("CytoRhytm-R-Python-" + stamp.string(from:Date()))
+        calculate(.handoff(UUID()),tr("Exporting to R / Python","正在导出到 R / Python")) { worker,token in
+            try worker.handoff(doc,to:url,token)
+        } apply: { _ in
+            self.exportURL = url
+            self.note = self.tr("R / Python export saved","R / Python 导出已保存")
+        }
     }
     @MainActor func exportResult(events: Bool = false) {
         guard let frame, busy == nil else {return}

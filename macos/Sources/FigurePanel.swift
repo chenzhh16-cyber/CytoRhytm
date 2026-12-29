@@ -217,7 +217,7 @@ struct FigurePanel:View {
                 if !legend.isEmpty {key(legend)}
                 let outside = ([tile]+tile.additional).reduce(0){$0+$1.piled}
                 if outside > 0 {
-                    Text(m.tr("\(outside.formatted()) on edges","贴边显示 \(outside.formatted()) 个")).supporting().padding(.leading,56)
+                    Text(m.tr("\(outside.formatted()) outside","图外 \(outside.formatted()) 个")).supporting().padding(.leading,56)
                 }
             } else if let map = item.map, let run = m.project.embeddings?.first(where:{$0.id == map.run}), !run.current(m.project) {
                 VStack {

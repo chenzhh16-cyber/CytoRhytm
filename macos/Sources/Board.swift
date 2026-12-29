@@ -21,6 +21,10 @@ extension Workspace {
         case .clusters: return tr("Populations","分群")
         case .statistics: return tr("Statistics","统计")
         case .cycle: return tr("Cell cycle","细胞周期")
+        case .assay: return tr("Cell assays","专项统计")
+        case .proliferation: return tr("Proliferation","细胞增殖")
+        case .differential: return tr("Cluster differences","分群差异")
+        case .quality: return tr("QC & trends","质控与趋势")
         }
     }
     func label(_ name: String) -> String {

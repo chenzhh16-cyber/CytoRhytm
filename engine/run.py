@@ -10,7 +10,7 @@ import numpy as np
 
 from . import __version__
 from .analysis import fields, prepare
-from .cache import config_key
+from .cache import Masks, config_key
 from .fcs import AnalysisError, align, read_sample
 from .gates import gate_column, populations, statistics
 
@@ -96,11 +96,18 @@ def _export_masks(prepared, rules, exclusion):
 
 
 def _write_events(stream, sample_id, masks, columns):
+    for _, _, block in _event_blocks(sample_id, masks, columns):
+        stream.write(block.decode("ascii"))
+
+
+def _event_blocks(sample_id, masks, columns):
     # The header uses csv.writer for arbitrary gate names. Body fields are
     # generated ASCII only: s_<hex>, decimal row number, and blank/0/1 flags.
     prefix = np.frombuffer((sample_id + ",").encode("ascii"), dtype=np.uint8)
-    flags = [masks.get(name) for name in ("All", *columns)]
-    count = len(masks["All"])
+    packed = isinstance(masks, Masks)
+    source = masks.records if packed else masks
+    flags = [source.get(name) for name in ("All", *columns)]
+    count = masks.n if packed else len(masks["All"])
     start, digits = 0, 1
     while start < count:
         # Row lengths are constant between powers of ten. Missing gates have
@@ -121,10 +128,15 @@ def _write_events(stream, sample_id, masks, columns):
             for flag in flags:
                 pos += 1
                 if flag is not None:
-                    rows[:, pos] = flag[start:stop] + ord("0")
+                    if packed:
+                        bits = flag.bits[start // 8:(stop + 7) // 8]
+                        values = np.unpackbits(bits, bitorder="little")[start % 8:][:stop-start]
+                    else:
+                        values = flag[start:stop]
+                    rows[:, pos] = values + ord("0")
                     pos += 1
             rows[:, -2:] = [13, 10]
-            stream.write(rows.tobytes().decode("ascii"))
+            yield start, stop, rows.tobytes()
             start = stop
         digits += 1
 

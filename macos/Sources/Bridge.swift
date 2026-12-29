@@ -1,4 +1,10 @@
 import Foundation
+import Darwin
+
+private struct ToolInput: Encodable {
+    let write: (Encoder) throws -> Void
+    func encode(to encoder: Encoder) throws { try write(encoder) }
+}
 
 private struct Request: Encodable {
     let `protocol` = 2
@@ -18,6 +24,7 @@ private struct Request: Encodable {
     var analysisProgress: Bool?
     var pointTokens: [String]?
     var selectedOnly: Bool?
+    var toolInput: ToolInput?
 }
 struct WSPProgress: Decodable {
     enum Stage: String, Decodable { case read, prepare, gates }
@@ -42,6 +49,55 @@ private struct Response: Decodable {
 struct LinkedRows {
     let points: Data
     let colorScale: MapColorScale?
+}
+
+// The sheet and worker inspect the same immutable project. Never fall back to
+// a different analysis if the selected run no longer matches the panel.
+struct HandoffSelection {
+    let umap: Embedding?
+    let cluster: ClusterRun?
+    let omitted: [String]
+
+    init(_ doc: Project) {
+        func matches(_ indices: [Int], _ fingerprints: [String], _ parent: String) -> Bool {
+            !indices.isEmpty && indices.count == fingerprints.count &&
+            zip(indices, fingerprints).allSatisfy { i, sha in
+                doc.paths.indices.contains(i) && doc.fingerprints.indices.contains(i) &&
+                doc.fingerprints[i] == sha && doc.hasPopulation(parent, in:i)
+            }
+        }
+        let map = doc.embeddingIndex.flatMap { doc.embeddings?[$0] }
+        let run = doc.cluster
+        var skipped = [String]()
+        if let map, doc.selectedEmbedding == nil || doc.selectedEmbedding == map.id,
+           matches(map.options.indices, map.fingerprints, map.options.parent), map.current(doc) {
+            umap = map
+        } else {
+            umap = nil
+            if map != nil || doc.selectedEmbedding != nil { skipped.append("umap") }
+        }
+        if let run, doc.selectedCluster == nil || doc.selectedCluster == run.id,
+           run.options.kind == .clusters, run.parents.count == run.options.indices.count,
+           matches(run.options.indices, run.fingerprints, run.options.parent), run.current(doc) {
+            cluster = run
+        } else {
+            cluster = nil
+            if run != nil || doc.selectedCluster != nil { skipped.append("cluster") }
+        }
+        omitted = skipped
+    }
+}
+
+private struct HandoffMetadata: Encodable {
+    struct MapInfo: Encodable {
+        let id: UUID, options: FitOptions, details: FitDetails, fingerprints: [String]
+    }
+    struct ClusterInfo: Encodable {
+        let id: UUID, name: String, options: AnalysisOptions, fingerprints: [String]
+    }
+    let groups: [String], biologicalIDs: [String], omitted: [String]
+    var umap: MapInfo?
+    var cluster: ClusterInfo?
 }
 
 // The engine returned a complete, correctly framed error response.
@@ -152,6 +208,7 @@ final class Bridge {
                       options: FitOptions? = nil, color: String? = nil, analysis: AnalysisOptions? = nil, adjustment: Adjustment? = nil,
                       sheets: [String]? = nil, separate: Bool? = nil, workspacePath:String? = nil, sampleFolder:String? = nil,
                       selectedOnly: Bool = false,
+                      toolInput: ToolInput? = nil,
                       progress: ((AnalysisProgress) -> Void)? = nil) throws -> Data {
         try connect(token)
         serial += 1
@@ -161,6 +218,7 @@ final class Bridge {
         inputDoc.embeddings = nil
         inputDoc.reports = nil; inputDoc.cycleRuns = nil; inputDoc.selectedCycle = nil
         inputDoc.tables = nil
+        inputDoc.biologicalIDs = nil
         inputDoc.figures = nil
         inputDoc.layoutPages = nil; inputDoc.selectedLayout = nil
         inputDoc.sampleGroups = nil; inputDoc.sampleGroupColors = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
@@ -175,7 +233,7 @@ final class Bridge {
                                                        wspProgress:command == "wsp" && progress != nil ? true : nil,
                                                        analysisProgress:command != "wsp" && progress != nil ? true : nil,
                                                        pointTokens:command == "render" ? planes.map { $0.token } : nil,
-                                                       selectedOnly:selectedOnly ? true : nil))
+                                                       selectedOnly:selectedOnly ? true : nil, toolInput:toolInput))
         payload.append(10)
         try input!.write(contentsOf: payload)
         var data = Data()
@@ -197,6 +255,9 @@ final class Bridge {
             data.append(block)
         }
     }
+    func compareGroups(_ input: some Encodable, _ token: Int) throws -> Data {
+        try send("groupComparison", Project(), token, toolInput:ToolInput(write:input.encode(to:)))
+    }
     func readWorkspace(_ file:URL, folder:URL?, token:Int, progress: ((WSPProgress) -> Void)? = nil) throws -> WSPImport {
         let handler: ((AnalysisProgress) -> Void)? = progress.map { notify in
             { update in
@@ -211,12 +272,19 @@ final class Bridge {
     func append(_ doc: Project, _ token: Int) throws -> Sample {
         try JSONDecoder().decode(Sample.self, from:send("append",doc,token))
     }
-    func appendBatch(_ doc: Project, _ token: Int) throws -> [Sample] {
-        struct Result: Decodable { let samples: [Sample] }
-        let rows = try JSONDecoder().decode(Result.self,from:send("appendBatch",doc,token)).samples
+    struct Appended: Decodable {
+        let samples: [Sample]
+        let autoLimits: [String:[Double]]
+    }
+    func extendPanel(_ doc: Project, _ token: Int) throws -> Appended {
+        let result = try JSONDecoder().decode(Appended.self,from:send("appendBatch",doc,token))
+        let rows = result.samples
         guard rows.count == doc.paths.count - doc.fingerprints.count, rows.allSatisfy({$0.stats.first?.id == "All"})
         else { throw Failure("样本与圈门统计不匹配") }
-        return rows
+        return result
+    }
+    func appendBatch(_ doc: Project, _ token: Int) throws -> [Sample] {
+        try extendPanel(doc,token).samples
     }
     func acquisition(_ doc:Project,channel:String,token:Int) throws -> AcquisitionProfile {
         let data = try send("acquisition",doc,token,color:channel)
@@ -255,8 +323,9 @@ final class Bridge {
         }
         guard frame.samples.count == doc.paths.count, frame.axes.count == 2,
               frame.samples.indices.contains(doc.selected), frame.samples[doc.selected].pending != true,
-              frame.histogram.count == 256, frame.histogram.reduce(0,+) <= frame.count,
-              frame.pointCount <= frame.count, frame.points.count == 8 * frame.pointCount
+              frame.histogram.count == 256, frame.histogram.reduce(0,+) == frame.visibleCount(histogram:true),
+              (0...frame.count).contains(frame.outsideCount(histogram:false)),
+              frame.pointCount == frame.count, frame.points.count == 8 * frame.pointCount
         else { throw Failure("坐标或事件数不匹配") }
         if let key = frame.pointToken {
             planes.append((key,frame.points))
@@ -270,6 +339,15 @@ final class Bridge {
         struct Result: Decodable { let samples: [Sample] }
         let rows = try JSONDecoder().decode(Result.self,from:send("summaries",doc,token,progress:progress)).samples
         guard rows.map(\.sha) == doc.fingerprints,
+              rows.allSatisfy({ $0.pending != true && $0.stats.first?.id == "All" })
+        else { throw Failure("样本与圈门统计不匹配") }
+        return rows
+    }
+    func gateSummaries(_ snapshot: Project, indices: [Int], token: Int) throws -> [Sample] {
+        struct Result: Decodable { let samples: [Sample] }
+        let data = try send("gateSummaries",snapshot,token,toolInput:ToolInput(write:indices.encode(to:)))
+        let rows = try JSONDecoder().decode(Result.self,from:data).samples
+        guard rows.map(\.sha) == indices.map({ snapshot.fingerprints[$0] }),
               rows.allSatisfy({ $0.pending != true && $0.stats.first?.id == "All" })
         else { throw Failure("样本与圈门统计不匹配") }
         return rows
@@ -336,11 +414,28 @@ final class Bridge {
               }) else {throw Failure("Invalid event percentiles")}
         return (medians,heat)
     }
+    func tool<Input: Encodable, Output: Decodable>(_ panel: Panel, _ input: Input, labels: Data?,
+                                                   project: Project, token: Int) throws -> Output {
+        guard panel.isTool else { throw Failure("Unknown analysis") }
+        try connect(token)
+        let file = scratch!.appendingPathComponent("tool-labels.bin")
+        defer { if labels != nil { try? fm.removeItem(at:file) } }
+        if let labels { try labels.write(to:file,options:.atomic) }
+        let data = try send(panel.rawValue,project,token,toolInput:ToolInput(write:input.encode(to:)))
+        return try JSONDecoder().decode(ToolOutput<Output>.self, from:data).result
+    }
+    private struct ToolOutput<Value: Decodable>: Decodable { let result: Value }
+
     func analyze(_ doc: Project, _ settings: AnalysisOptions, _ token: Int,
                  progress: ((AnalysisProgress) -> Void)? = nil) throws -> Report {
+        var settings = settings
+        if settings.isSOM && settings.metaMode == nil { settings.metaMode = .standard }
         let data = try send("report",doc,token,analysis:settings,progress:progress)
         progress?(AnalysisProgress(stage:"finish"))
         var result = try JSONDecoder().decode(AnalysisResult.self,from:data)
+        if settings.kind == .statistics {
+            result.independentSamples = settings.indices.filter { doc.strategy($0) != nil }
+        }
         if settings.kind == .clusters { result.assignments = try take("clusters.u32") }
         if settings.isSOM {
             result.nodes = try take("nodes.u16")
@@ -375,5 +470,57 @@ final class Bridge {
         _ = try send("export", doc, token)
         guard token == ticket() else { throw CancellationError() }
         try fm.moveItem(at: folder, to: target)
+    }
+
+    func handoff(_ doc: Project, to target: URL, _ token: Int) throws {
+        guard !fm.fileExists(atPath:target.path) else { throw CocoaError(.fileWriteFileExists) }
+        guard !doc.paths.isEmpty, doc.paths.count == doc.fingerprints.count else {
+            throw Failure("Sample fingerprints are incomplete")
+        }
+        try connect(token)
+        let root = scratch!
+        let folder = root.appendingPathComponent("handoff")
+        let metadata = root.appendingPathComponent("handoff.json")
+        let keys = root.appendingPathComponent("handoff-keys.u32")
+        let xy = root.appendingPathComponent("handoff-xy.f32")
+        let labels = root.appendingPathComponent("handoff-labels.u32")
+        defer {
+            for url in [folder,metadata,keys,xy,labels] { try? fm.removeItem(at:url) }
+        }
+        let selected = HandoffSelection(doc)
+        var info = HandoffMetadata(groups:doc.groupNames,
+                                   biologicalIDs:doc.fingerprints.map { doc.biologicalIDs?[$0] ?? "" },
+                                   omitted:selected.omitted)
+        if let map = selected.umap {
+            try map.validate(doc)
+            guard token == ticket() else { throw CancellationError() }
+            info.umap = .init(id:map.id,options:map.options,details:map.details,fingerprints:map.fingerprints)
+            try map.keys.write(to:keys)
+            try map.xy.write(to:xy)
+        }
+        if let run = selected.cluster {
+            try run.result.validate(run.options,doc)
+            guard token == ticket() else { throw CancellationError() }
+            guard let assignments = run.result.assignments else { throw Failure("Missing cluster labels") }
+            info.cluster = .init(id:run.id,name:run.name,options:run.options,fingerprints:run.fingerprints)
+            try assignments.write(to:labels)
+        }
+        try JSONEncoder().encode(info).write(to:metadata)
+        _ = try send("handoff",doc,token)
+        guard token == ticket() else { throw CancellationError() }
+
+        // A cross-volume move can be a copy. Stage beside the destination so
+        // only the final exclusive rename makes a completed package visible.
+        let stage = target.deletingLastPathComponent().appendingPathComponent(".cytorhytm-" + UUID().uuidString)
+        try fm.createDirectory(at:stage,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:stage) }
+        let staged = stage.appendingPathComponent("handoff")
+        try fm.moveItem(at:folder,to:staged)
+        lock.lock()
+        defer { lock.unlock() }
+        guard token == generation else { throw CancellationError() }
+        guard renamex_np(staged.path,target.path,UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
+        }
     }
 }

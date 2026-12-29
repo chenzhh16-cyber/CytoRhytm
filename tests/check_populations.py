@@ -1,7 +1,6 @@
 """Independently check native CYTO_POPULATION outputs from the two synthetic tubes."""
 import base64
 import csv
-import json
 import sys
 from collections import Counter
 from pathlib import Path
@@ -9,13 +8,18 @@ from pathlib import Path
 import flowio
 import numpy as np
 
+if __package__:
+    from .native_project import load
+else:
+    from native_project import load
+
 
 def buffer(record, key, dtype="<u4"):
     return np.frombuffer(base64.b64decode(record[key], validate=True), dtype=dtype)
 
 
 def check(folder):
-    project = json.loads((folder / "Analysis.cytorhytm").read_text())
+    project = load(folder / "Analysis.cytorhytm")
     original, recut, local = project["clusterRuns"]
     a, b, child = (run["report"]["result"] for run in (original, recut, local))
     ids, changed, subset = (buffer(r, "assignments").reshape(-1, 3) for r in (a, b, child))

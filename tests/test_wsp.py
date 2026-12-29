@@ -194,6 +194,9 @@ class WorkspaceTest(TestCase):
         result = self.workspace(body)
         self.assertEqual(len(result["differences"]),1)
         doc = json.loads(json.dumps(result["document"]))
+        self.assertEqual(doc["ranges"], {"FSC-A":[0,100], "SSC-A":[0,100]})
+        frame = self.session.execute("render",doc)
+        self.assertEqual((frame["axes"][0]["low"],frame["axes"][0]["high"]), (0,100))
         doc["scales"]["FSC-A"] = "asinh"
         self.session.evaluate(doc)
         # 10 -> 0.5 -> 1 and 50 -> 2.5 -> 3. Edges of the grid polygon count.
@@ -214,6 +217,8 @@ class WorkspaceTest(TestCase):
         doc = self.workspace(body, "10.8.1")["document"]
         np.testing.assert_array_equal(self.session.masks[0]["Times"],[1,1,1,1,0,0])
         np.testing.assert_allclose(self.session.prepared[0].sample.acquired[:,-1], TRUTH[:,-1]*.01)
+        axis = self.session.execute("render",doc)["axes"][0]
+        self.assertEqual((axis["low"],axis["high"]), (.2,2.2))
         self.session.execute("export",doc)
         plan = json.loads((self.base/"export/plan.json").read_text())
         self.assertEqual(next(iter(plan["time_axes"].values()))["gain"],.02)

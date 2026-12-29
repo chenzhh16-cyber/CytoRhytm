@@ -12,7 +12,8 @@ struct ExplorePlan {
             let selected = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
             map = reuse && selected?.options == fit && selected?.current(doc) == true ? .reuse : .train
         } else {map = .skip}
-        guard let options else {clusters = .skip; return}
+        guard var options else {clusters = .skip; return}
+        if options.isSOM && options.metaMode == nil { options.metaMode = .standard }
         guard reuse, let run = doc.cluster, run.current(doc), options.sourceID == nil else {
             clusters = .train; return
         }

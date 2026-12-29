@@ -9,7 +9,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .cache import ColumnCache, Masks, config_key, worker_budget
-from .fcs import AnalysisError
+from .fcs import AnalysisError, ColumnMatrix
 from .gates import gate_column
 
 SEED = 42
@@ -105,7 +105,10 @@ def row_blocks(session, keys):
 def read_column(session, block, name, scale):
     """Read an aligned column or a subset. Callers must not mutate this view."""
     i, size, lo, hi, rows = block
-    if hi - lo < .75 * size and isinstance(session.columns, ColumnCache):
+    # Batch reads on lazy matrices must not evict the user's last viewed axes
+    # from either cache, even when a block spans an entire tube.
+    if isinstance(session.columns, ColumnCache) and (
+            hi - lo < .75 * size or isinstance(session.prepared[i].corrected, ColumnMatrix)):
         subset = session.columns.subset(i, name, scale, rows)
         if subset is None:
             from .desktop import scale_rule
@@ -114,7 +117,8 @@ def read_column(session, block, name, scale):
     return session.columns(i, name, scale)[0][rows]
 
 
-def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4", progress=None):
+def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4", progress=None,
+           executor=None):
     """Aligned columns at immutable (sample index, original row) pairs."""
     if transform not in ("logicle", "asinh", "wide", "linear"):
         raise AnalysisError("Invalid signal transform")
@@ -148,7 +152,14 @@ def gather(session, keys, names, gate=None, transform="logicle", *, dtype="<f4",
     largest = max(block.stop - block.start for block in blocks)
     workers = worker_budget(largest, len(jobs), transforms=True)
     parallel = workers > 1 and largest >= 4096 and transform in ("logicle", "wide")
-    with (ThreadPoolExecutor(workers, thread_name_prefix="feature") if parallel else nullcontext()) as pool:
+    if parallel and len(blocks) > 1 and largest <= 32768:
+        # Sparse training samples often touch cold, independent tube files.
+        # Spread the first reads across tubes instead of queueing every marker
+        # for a single file. Each job owns the same output slice as before.
+        jobs = [(block, name) for name in destinations for block in blocks]
+    # Streaming assignment can reuse one bounded pool for every block.
+    with (ThreadPoolExecutor(workers, thread_name_prefix="feature")
+          if parallel and executor is None else nullcontext(executor if parallel else None)) as pool:
         done = 0
         for count in (pool.map(fill, jobs) if pool else map(fill, jobs)):
             done += count

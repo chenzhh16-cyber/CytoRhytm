@@ -181,6 +181,26 @@ struct StatisticsWorkbench: View {
     }
     private func selectSignals() { channels = Set(frame.channels.filter{$0.role == "signal"}.map(\.name)) }
     var body: some View {
+        VStack(spacing:0) {
+            HStack {
+                Picker("",selection:$m.comparingGroups) {
+                    Text(m.tr("Statistics tables","统计表")).tag(false)
+                    Text(m.tr("Group comparison","组间比较")).tag(true)
+                }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                Spacer()
+                if m.comparingGroups { ComparisonTablePicker(m:m) }
+            }.padding(.horizontal,18).frame(height:44).background(.white)
+            Divider()
+            if m.comparingGroups {
+                GroupComparisonView(m:m,frame:frame)
+            } else {
+                tablePane
+            }
+        }.onAppear { restore() }
+        .onChange(of:frame.hasPendingSamples) { _,pending in if !pending { restore() } }
+        .onChange(of:m.project.currentTable?.id) { _,_ in restore() }
+    }
+    private var tablePane: some View {
         HStack(spacing:0) {
             setup.disabled(frame.hasPendingSamples)
             VStack(spacing:0) {
@@ -188,9 +208,7 @@ struct StatisticsWorkbench: View {
                 Divider()
                 ReportView(m:m,settings:options)
             }.canvasPane()
-        }.onAppear { restore() }
-        .onChange(of:frame.hasPendingSamples) { _,pending in if !pending { restore() } }
-        .onChange(of:m.project.currentTable?.id) { _,_ in restore() }
+        }
     }
     private func restore() {
         tubes = Set(frame.samples.indices)

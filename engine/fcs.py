@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
+from typing import Callable
 import re
 from contextlib import nullcontext
 from threading import Lock
@@ -249,6 +250,38 @@ def _scaled(col, channel, step):
     return col
 
 
+def channel_bounds(data):
+    """Reduce across rows in cache-sized groups without decoding whole columns."""
+    if isinstance(data, ColumnMatrix):
+        if data.bounds is not None:
+            return data.bounds
+        bounds = channel_bounds(data._source)
+        return data._decode(bounds, range(data.shape[1]))
+    if not data.flags.c_contiguous or len(data) < 256:
+        return np.stack((data.min(axis=0), data.max(axis=0)))
+    # Keep the inner reduction wide even on panels with only a few markers.
+    group = max(1, 4096 // data.shape[1])
+    stop = len(data) // group * group
+    if not stop:
+        return np.stack((data.min(axis=0), data.max(axis=0)))
+    blocks = data[:stop].reshape(-1, group, data.shape[1])
+    lo, hi = blocks.min(axis=0).min(axis=0), blocks.max(axis=0).max(axis=0)
+    if stop < len(data):
+        lo = np.minimum(lo, data[stop:].min(axis=0))
+        hi = np.maximum(hi, data[stop:].max(axis=0))
+    return np.stack((lo, hi))
+
+
+@dataclass(frozen=True)
+class PanelPreload:
+    """Read the plotted axes and viewport rows during the original DATA scan."""
+    axes: tuple[str, str]
+    panel_bytes: int
+    probe_rows: Callable[[int], slice | np.ndarray]
+    probe_budget: int
+    primary: bool = False
+
+
 class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
     """Read-only float64 facade over a validated float32 snapshot."""
     dtype = np.dtype(np.float64)
@@ -265,6 +298,11 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
         self.nbytes = self.size * self.dtype.itemsize
         self.flags = source.flags
         self._columns = OrderedDict(cached or ())
+        # Charge the compact axes only once, even if raw and acquired share
+        # them. Keep the reservation if the decoder later evicts its copy.
+        self.preload_bytes = sum(c.nbytes for c in self._columns.values() if c.dtype == np.float32)
+        self.probe = self.bounds = None
+        self.axis_samples = {}
         # Session.ColumnCache already budgets decoded axes across all tubes.
         # Don't also pin up to 128 MiB per sample on an 8 GiB machine.
         column_bytes = max(1, len(source) * self.itemsize)
@@ -310,7 +348,15 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
             if cached is not None:
                 self._columns.move_to_end(i)
         if cached is not None:
-            return cached if full else cached[rows]
+            selected = cached if full else cached[rows]
+            if cached.dtype == np.float64:
+                return selected
+            # Panel preloads retain the original float32 bits. Widen before
+            # any geometry or arithmetic, just like the uncached path.
+            values = selected.astype(float)
+            if full:
+                values.setflags(write=False)
+            return values
         # Subset gates, UMAP and initial_scale need only the requested rows.
         col = self._marker_source[:, i][rows]
         values = np.asarray(col, dtype=float, order="C")
@@ -440,8 +486,29 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot):
     limit = np.sqrt(np.finfo(float).max / float(np.finfo(np.float32).max))
     check = {i: (c, step) for i, (c, step) in scales.items()
              if c.amplification[0] > 0 or (step or 1) >= limit or abs(c.gain or 1) <= 1 / limit}
-    cached = {i: np.empty(f.event_count) for i, name in enumerate(f.pnn_labels)
-              if name in preload and i not in scales}
+    panel = isinstance(preload, PanelPreload)
+    axes = preload.axes if panel else preload
+    probe = bounds = None
+    axis_samples = {}
+    if panel:
+        # Bound the two hot columns across the panel, including incremental
+        # imports. Never materialize an entire transformed channel here.
+        # On small Macs borrow up to half the decoded-column cache. The
+        # session deducts only the bytes actually loaded from that cache.
+        memory = ram()
+        limit = 3 * memory // 32 if memory <= 8 << 30 else memory // 16
+        if not preload.primary and preload.panel_bytes * len(axes) > limit * f.channel_count:
+            axes = ()
+        indices = preload.probe_rows(f.event_count)
+        if not isinstance(indices, slice):
+            if f.channel_count * len(indices) * 8 <= preload.probe_budget:
+                probe = np.empty((len(indices), f.channel_count), dtype=dtype)
+            elif len(preload.axes) * len(indices) * 8 <= preload.probe_budget:
+                axis_samples = {i: np.empty(len(indices), dtype=dtype)
+                                for i, name in enumerate(f.pnn_labels) if name in preload.axes}
+    compact = panel and not preload.primary
+    cached = {i: np.empty(f.event_count, dtype=np.float32 if compact else float)
+              for i, name in enumerate(f.pnn_labels) if name in axes and i not in scales}
     stream.seek(0)
     _hash_bytes(stream, digest, start)
     # Keep the original layout on import. Validate and hash the original
@@ -476,6 +543,22 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot):
                 _scaled(events[:, i].astype(float), *rule)
             for i, col in cached.items():
                 col[first:first+n] = events[:, i]
+            if probe is not None or axis_samples:
+                lo, hi = indices.searchsorted([first, first+n])
+                positions = indices[lo:hi] - first
+                if probe is not None:
+                    probe[lo:hi] = events[positions]
+                for i, col in axis_samples.items():
+                    col[lo:hi] = events[positions, i]
+            # Extrema are tiny. Preserve them even when the viewport sample
+            # budget is exhausted, avoiding a later scan of the whole panel.
+            if panel and not isinstance(indices, slice):
+                edges = channel_bounds(events)
+                if bounds is None:
+                    bounds = edges
+                else:
+                    np.minimum(bounds[0], edges[0], out=bounds[0])
+                    np.maximum(bounds[1], edges[1], out=bounds[1])
         for task in pending:
             task.result()
         _hash_bytes(stream, digest, f.file_size - start - size)
@@ -489,7 +572,18 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot):
     for col in cached.values():
         col.setflags(write=False)
     raw = ColumnMatrix(source, {}, cached)
-    return raw, ColumnMatrix(source, scales, cached) if scales else raw
+    acquired = ColumnMatrix(source, scales, cached) if scales else raw
+    if probe is not None:
+        acquired.probe = acquired._decode(probe, range(f.channel_count))
+        acquired.probe.setflags(write=False)
+    for i, col in axis_samples.items():
+        decoded = acquired._decode(col[:, None], [i])[:, 0]
+        decoded.setflags(write=False)
+        acquired.axis_samples[i] = decoded
+    if bounds is not None:
+        acquired.bounds = acquired._decode(bounds, range(f.channel_count))
+        acquired.bounds.setflags(write=False)
+    return raw, acquired
 
 
 def _blocks(stream, f, digest, layout):
@@ -596,7 +690,7 @@ def _read(path: Path, preload, workspace, expected):
             raise AnalysisError("$TIMESTEP 必须为正数")
         digest = sha256()
         snapshot = (_WorkspaceColumns(workspace, path, before, expected)
-                    if workspace is not None and ram() <= 8 << 30 else None)
+                    if workspace is not None and (ram() <= 8 << 30 or isinstance(preload, PanelPreload)) else None)
         raw, acquired = event_matrices(stream, f, channels, step, digest, preload, snapshot)
         after = path.stat()
         if _identity(before) != _identity(after):

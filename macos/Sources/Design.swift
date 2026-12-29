@@ -245,17 +245,25 @@ struct NavigationRail: View {
         } label: {
             HStack(spacing:6) {
                 Image(systemName:m.project.independent ? "person.crop.square" : "square.stack.3d.up")
-                Text(m.scopeNote)
+                Text(m.project.independent || m.project.gates.isEmpty ? m.tr("This tube","仅本管") : m.scopeNote)
                 Image(systemName:"chevron.down").font(.system(size:9,weight:.medium))
             }.supporting().frame(height:28).contentShape(Rectangle())
         }.quietMenu().help(m.tr("Choose independent gates or apply to all samples","切换独立圈门或应用到全部样本"))
     }
     private var tree: some View {
         VStack(spacing:0) {
-            HStack {
+            HStack(spacing:6) {
                 Text(m.tr("Gates","门控")).sectionHeading()
-                Spacer()
+                Spacer(minLength:2)
                 scope
+                if m.project.paths.count > 1, m.project.tubeGates?.isEmpty == false {
+                    Button(m.tr("Apply to all","应用到全部")) { m.confirmShareTree() }
+                        .buttonStyle(.plain).font(.system(size:11.5,weight:.medium))
+                        .foregroundStyle(Theme.green).padding(.horizontal,7).frame(height:25)
+                        .background(Theme.pale,in:RoundedRectangle(cornerRadius:6))
+                        .disabled(m.importing || m.busy != nil || m.gateNaming != nil)
+                        .help(m.tr("Apply this tube’s entire gate tree to all samples","将当前管的整套门树应用到所有样本"))
+                }
             }.padding(.horizontal,21).frame(height:48)
             HStack(spacing:5) {
                 Text(m.tr("Population","群体"))

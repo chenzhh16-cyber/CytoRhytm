@@ -127,6 +127,57 @@ class IncrementalTests(unittest.TestCase):
             with self.assertRaises(AnalysisError):
                 self.s.execute(command,self.doc)
 
+    def test_local_then_explicit_share_does_not_read_another_panel(self):
+        selected = self.doc["fingerprints"][1]
+        local = copy.deepcopy(self.doc["gates"])
+        local[0]["bounds"][0] += .05
+        self.doc["tubeGates"] = {selected:dict(gates=local)}
+        before = self.s.summary(0)
+        frame = self.s.execute("render",self.doc,selected_only=True)
+        self.assertEqual(frame["samples"][0],before)
+        self.assertNotIn("pending",frame["samples"][0])
+        self.doc.pop("tubeGates")
+        self.doc["gates"] = local
+        frame = self.s.execute("render",self.doc,selected_only=True)
+        self.assertTrue(frame["samples"][0]["pending"])
+        active = self.s.masks[1]
+        request = dict(self.doc,selected=0,focus="All")
+        with patch("engine.desktop.read_sample",side_effect=AssertionError("cold panel")), \
+                patch.object(self.s,"compute",wraps=self.s.compute) as compute:
+            result = self.s.dispatch(dict(protocol=2,command="gateSummary",project=request))
+            self.assertEqual(result,self.s.gate_summary(request))
+            self.assertEqual([a.args[0] for a in compute.call_args_list],[0])
+            self.assertIs(self.s.masks[1],active)
+            self.assertEqual(self.s.columns.active,1)
+            with self.assertRaises(AnalysisError):
+                self.s.gate_summary(dict(request,fingerprints=list(reversed(request["fingerprints"]))))
+            with self.assertRaises(AnalysisError):
+                self.s.gate_summary(dict(request,paths=list(reversed(request["paths"]))))
+        self.assertEqual(result,Session(self.folder).execute("summaries",self.doc)["samples"][0])
+        self.check_reference()
+
+    def test_batched_gate_summaries_validate_before_commit_and_preserve_order(self):
+        self.doc["gates"][0]["bounds"][0] += .05
+        local = copy.deepcopy(self.doc["gates"])
+        local[0]["bounds"][0] += .02
+        self.doc["tubeGates"] = {self.doc["fingerprints"][0]:dict(gates=local)}
+        before = self.s.masks
+        for invalid in ([True], [1,1], [], [0,1,2,3,4], [3]):
+            with self.subTest(indices=invalid), self.assertRaises(AnalysisError):
+                self.s.gate_summaries(self.doc,invalid)
+        bad = copy.deepcopy(self.doc)
+        bad["fingerprints"][1] = "0"*64
+        with self.assertRaises(AnalysisError):
+            self.s.gate_summaries(bad,[0,1])
+        self.assertIs(self.s.masks,before)
+        request = dict(protocol=2,command="gateSummaries",project=self.doc,toolInput=[1,0])
+        actual = self.s.dispatch(request)["samples"]
+        expected = Session(self.folder).execute("summaries",self.doc)["samples"]
+        self.assertEqual(actual,expected[::-1])
+        with patch.object(self.s,"_gate_batch",side_effect=AssertionError("recomputed batch")):
+            self.assertEqual(self.s.dispatch(request)["samples"],actual)
+        self.check_reference()
+
     def test_priority_and_failed_batch(self):
         saved = self.s.masks
         broken = copy.deepcopy(self.doc["gates"])
@@ -273,6 +324,47 @@ class IncrementalTests(unittest.TestCase):
             read()
             self.assertEqual(call.call_count, 3)
 
+    def test_reopen_reuses_saved_counts_and_masks_after_rename(self):
+        store = self.folder / "saved"
+        store.mkdir()
+        Session(self.folder, gate_store=store).execute("summaries", self.doc)
+        self.doc["gates"][1]["id"] = "renamed"
+        self.doc["gates"][2]["parent"] = "renamed"
+        with patch("engine.gates._inside", side_effect=AssertionError("gate recomputed")), \
+             patch("engine.cache.np.bitwise_count", side_effect=AssertionError("count recomputed")):
+            self.s = Session(self.folder, gate_store=store)
+            self.s.execute("summaries", self.doc)
+        self.check_reference()
+        self.doc["gates"][1]["bounds"][1] = .38
+        with patch("engine.gates._inside", wraps=gates._inside) as calls:
+            self.s = Session(self.folder, gate_store=store)
+            self.s.execute("summaries", self.doc)
+        self.assertCountEqual([call.args[0]["id"] for call in calls.call_args_list],
+                              ["renamed", "leaf"] * 2)
+        self.check_reference()
+
+    def test_reopen_isolates_tube_edits_and_cleaning(self):
+        store = self.folder / "saved"
+        store.mkdir()
+        def reopen():
+            self.s = Session(self.folder, gate_store=store)
+            with patch("engine.gates._inside", wraps=gates._inside) as calls:
+                self.s.execute("summaries", self.doc)
+            self.check_reference()
+            return [call.args[0]["id"] for call in calls.call_args_list]
+
+        first, second = self.doc["fingerprints"]
+        reopen()
+        isolated = copy.deepcopy(self.doc["gates"])
+        isolated[1]["bounds"][1] = .41
+        self.doc["tubeGates"] = {first: dict(gates=isolated)}
+        self.assertEqual(reopen(), ["child", "leaf"])
+        self.doc["exclusions"] = {second: dict(channel="Time", intervals=[[0,.5]])}
+        self.assertEqual(reopen(), ["Region A", "child", "leaf", "sibling"])
+        self.assertEqual(reopen(), [])
+        with patch.object(cache.GateSnapshot, "limit", 32):
+            self.assertEqual(len(reopen()), 8)
+
     def test_parallel_logicle_matches_reference(self):
         from engine.analysis import logicle_column
         from flowutils import transforms
@@ -298,6 +390,11 @@ class IncrementalTests(unittest.TestCase):
         self.assertLessEqual(lookup.cache_info().currsize,8192)
         lookup(1,2000,"asinh")
         self.assertLessEqual(lookup.cache_info().currsize,8192)
+        lookup.resize(4608)
+        self.assertLessEqual(lookup.cache_info().currsize,4608)
+        self.assertIs(lookup(2,100,"asinh"),current)
+        lookup.resize(0)
+        self.assertEqual(lookup.cache_info().currsize,0)
 
 
 class ChannelBudgetTests(unittest.TestCase):

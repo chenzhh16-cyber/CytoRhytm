@@ -4,8 +4,13 @@ import SwiftUI
 // figures or an export. Each worker owns its own Python session and Metal buffers.
 final class BackgroundCalculations: ObservableObject {
     enum Key: Hashable {
-        case gates, layout, map, population, cycle, table(UUID), workspace, export(UUID)
-        var isExport: Bool { if case .export = self { return true }; return false }
+        case gates, layout, map, population, cycle, table(UUID), workspace, export(UUID), handoff(UUID), tool(Panel)
+        var isExport: Bool {
+            switch self {
+            case .export, .handoff: return true
+            default: return false
+            }
+        }
     }
     private struct Request {
         let id: UUID
@@ -33,7 +38,13 @@ final class BackgroundCalculations: ObservableObject {
     }
     @Published private(set) var title: String?
     var active: Bool { running != nil || !waiting.isEmpty }
-    var canCancel: Bool { running?.key.isExport == false && running?.key != .gates }
+    var canCancel: Bool {
+        guard let key = running?.key else { return false }
+        switch key {
+        case .gates, .export: return false
+        default: return true
+        }
+    }
     func contains(_ key: Key) -> Bool { running?.key == key || waiting.contains { $0.key == key } }
 
     func submit<T>(_ key:Key, _ title:String, workspace:Workspace,

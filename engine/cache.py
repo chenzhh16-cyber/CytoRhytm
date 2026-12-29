@@ -75,6 +75,24 @@ class ColumnCache:
         with self.lock:
             return Info(self.hits, self.misses, self.budget, self.size)
 
+    def resize(self, budget):
+        with self.lock:
+            self.budget = budget
+            self._trim()
+
+    def _trim(self):
+        if self.size <= self.budget and len(self.entries) <= 4096:
+            return
+        protected = sum(v[1] for k,v in self.entries.items() if k[0] == self.active)
+        for k in list(self.entries):
+            if self.size <= self.budget and len(self.entries) <= 4096:
+                break
+            if k[0] == self.active:
+                if protected <= self.budget // 4 and len(self.entries) <= 4096:
+                    continue
+                protected -= self.entries[k][1]
+            self.size -= self.entries.pop(k)[1]
+
     def subset(self, index, name, scale, rows):
         """Use an existing full column without forcing a full transform on a miss."""
         key = index, name, scale
@@ -106,16 +124,7 @@ class ColumnCache:
                 return self.entries[key][0]
             self.entries[key] = (result, size)
             self.size += size
-            if self.size > self.budget or len(self.entries) > 4096:
-                protected = sum(v[1] for k,v in self.entries.items() if k[0] == self.active)
-                for k in list(self.entries):
-                    if self.size <= self.budget and len(self.entries) <= 4096:
-                        break
-                    if k[0] == self.active:
-                        if protected <= self.budget // 4 and len(self.entries) <= 4096:
-                            continue
-                        protected -= self.entries[k][1]
-                    self.size -= self.entries.pop(k)[1]
+            self._trim()
         return result
 
 
@@ -177,12 +186,14 @@ class Masks(Mapping):
 
 
 class GateSnapshot:
-    """One atomic, disposable packed snapshot per tube in a private workspace.
+    """Atomic packed masks and counts shared by workers and saved projects.
 
     Parent digests cover the whole chain, including the actual per-tube matrix,
     time axis and cleaning. No dependency on sample position or display state.
     """
-    limit = 32 << 20
+    limit = 128 << 20
+    # Bump when gating, preparation or the record format changes.
+    version = b"CytoRhytm/masks/2"
 
     def __init__(self, directory, prepared, exclusion, gates):
         from hashlib import sha256
@@ -194,37 +205,46 @@ class GateSnapshot:
         sample = prepared.sample
         self.path = directory / (sample.fingerprint + ".masks")
         self.width = (len(sample.raw) + 7) // 8
-        self.keys = {"All": digest(b"", [sample.fingerprint, len(sample.raw), prepared.compensation,
+        self.keys = {"All": digest(self.version, [sample.fingerprint, len(sample.raw), prepared.compensation,
                                          prepared.time_axis, exclusion])}
         for rule in gates:
             parent = self.keys.get(rule.get("parent", "All"))
             if parent is not None:
-                self.keys[rule["id"]] = digest(parent, rule)
+                # Naming a newly drawn gate can happen entirely in the UI.
+                # The parent digest already identifies the parent population.
+                self.keys[rule["id"]] = digest(parent, {k: v for k, v in rule.items()
+                                                       if k not in ("id", "parent")})
         self.records = {}
         try:
             with self.path.open("rb") as stream:
-                data = stream.read(self.limit + 1)
+                size = os.fstat(stream.fileno()).st_size
+                if size > self.limit:
+                    return
+                data = stream.read(size + 1)
         except OSError:
             return
-        stride = 32 + self.width
+        stride = 40 + self.width
         if (len(data) > self.limit or len(data) < 32 or (len(data)-32) % stride or
                 sha256(memoryview(data)[32:]).digest() != data[:32]):
             return
         for offset in range(32, len(data), stride):
-            self.records[data[offset:offset+32]] = np.frombuffer(data, np.uint8, self.width, offset+32)
+            count = int.from_bytes(data[offset+32:offset+40], "little")
+            if count <= len(sample.raw):
+                bits = np.frombuffer(data, np.uint8, self.width, offset+40)
+                self.records[data[offset:offset+32]] = Population(bits, count)
 
     def get(self, name):
-        bits = self.records.get(self.keys.get(name))
-        if bits is not None:
+        record = self.records.get(self.keys.get(name))
+        if record is not None:
             # Don't pin the rest of the file for the lifetime of one gate.
-            bits = bits.copy()
+            bits = record.bits.copy()
             bits.setflags(write=False)
-            return Population(bits, int(np.bitwise_count(bits).sum()))
+            return Population(bits, record.count)
 
     def publish(self, masks):
         from hashlib import sha256
         from uuid import uuid4
-        if (self.width + 32) * len(masks) + 32 > self.limit:
+        if (self.width + 40) * len(masks) + 32 > self.limit:
             return
         if all(self.keys[name] in self.records for name in masks):
             return
@@ -234,7 +254,7 @@ class GateSnapshot:
                 checksum = sha256()
                 stream.write(bytes(32))
                 for name, record in masks.records.items():
-                    for part in (self.keys[name], record.bits):
+                    for part in (self.keys[name], record.count.to_bytes(8, "little"), record.bits):
                         checksum.update(part)
                         stream.write(part)
                 stream.seek(0)

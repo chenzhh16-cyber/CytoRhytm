@@ -1,13 +1,17 @@
 """Check CYTO_HEATMAP tables against the original measurements in the two-tube demo."""
 import base64
 import csv
-import json
 from pathlib import Path
 import sys
 
 import flowio
 from flowutils import transforms
 import numpy as np
+
+if __package__:
+    from .native_project import load
+else:
+    from native_project import load
 
 
 def by_marker(values):
@@ -17,7 +21,7 @@ def by_marker(values):
 
 
 def check(folder):
-    project = json.loads((folder / "Thresholds.cytorhytm").read_text())
+    project = load(folder / "Thresholds.cytorhytm")
     run = next(r for r in project["clusterRuns"] if r["id"] == project["selectedCluster"])
     options = run["report"]["options"]
     markers = options["markers"]

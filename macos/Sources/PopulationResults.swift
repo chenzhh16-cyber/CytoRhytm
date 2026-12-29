@@ -156,7 +156,9 @@ struct PopulationResults: View {
                     .fixedSize(horizontal:false,vertical:true)
             }
             Text(summary + " · Seed \(options.seed ?? 42)")
-            if let model = run.result.model {Text("\(model.side) × \(model.side) · " + m.tr("Average linkage","平均连接层次聚类"))}
+            if let model = run.result.model {Text("\(model.side) × \(model.side) · " + (options.metaMode == .standard
+                ? m.tr("Standard · Consensus × 100","标准 · 共识聚类 × 100")
+                : m.tr("Fast · Average linkage","快速 · 平均连接层次聚类")))}
             Text("\(options.epochs ?? 30) " + m.tr("epochs","轮") + " · " + (options.transform ?? "logicle") + (options.standardize == false ? "" : " · Z-score"))
             Text(options.features.map(m.label).joined(separator:", ")).fixedSize(horizontal:false,vertical:true)
             if let scores = run.result.agreement {

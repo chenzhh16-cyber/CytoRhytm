@@ -143,6 +143,7 @@ private struct ExploreSetup: View {
     @State private var map = Set<String>()
     @State private var extra = Set<String>()
     @State private var method = "flowsom"
+    @State private var metaMode: SOMMode = .standard
     @State private var train = SamplingPlan(n:"40000")
     @State private var preview = SamplingPlan(n:"100000")
     @State private var grid = "10"
@@ -161,6 +162,23 @@ private struct ExploreSetup: View {
     @State private var stability = false
     @State private var query = ""
     private var som:Bool {method == "flowsom"}
+    private var somDescription:String {
+        if metaMode == .fast {
+            return m.tr("Original SOM training and average linkage","沿用原版 SOM 训练和平均连接层次聚类")
+        }
+        if let side = Int(grid), (2...20).contains(side), let count = Int(k) {
+            let sample = side*side*9/10
+            if count > sample {
+                return m.tr("K exceeds the 90% sample. Using all nodes. Increase the grid size for resampling.",
+                            "K 超过抽样节点数，将使用全网格。增大网格可恢复重采样。")
+            }
+            if count == sample {
+                return m.tr("Each sampled node would be a separate cluster. Increase the grid size or lower K.",
+                            "每个抽样节点都将单独成群，建议增大网格或减小 K。")
+            }
+        }
+        return m.tr("Consensus clustering · 100 samples of 90% of SOM nodes","共识聚类 · 重采样 100 次，每次抽取 90% 的节点")
+    }
     private var clustering:Bool {mode != 2}
     private var mapping:Bool {mode != 1}
     private var names:[String] {frame.channels.map(\.name)}
@@ -234,7 +252,7 @@ private struct ExploreSetup: View {
              parent:parent,k:Int(k)!,algorithm:method,side:som ? Int(grid) : nil,epochs:Int(epochs),
              limit:train.mode == 1 ? train.cap : 0,perTube:train.mode == 2 ? train.cap : nil,seed:Int(seed),
              transform:transform,standardize:zscore,stability:stability,markers:names.filter(cluster.union(extra).contains),
-             tubeLimits:train.limits(counts)) : nil
+             tubeLimits:train.limits(counts),metaMode:som ? metaMode : nil) : nil
         let fit = mapping ? FitOptions(indices:indices,features:names.filter(map.contains),
              limit:preview.mode >= 2 ? (pending ? 0 : mapN) : preview.cap,parent:parent,perTube:preview.mode == 2 ? preview.cap : nil,
              neighbors:Int(neighbors),epochs:Int(iterations),seed:Int(seed),minDist:Double(minDist),transform:transform,standardize:zscore,
@@ -253,7 +271,7 @@ private struct ExploreSetup: View {
     }
     private func resetDefaults() {
         cluster = signals; map = signals; extra = []; query = ""
-        method = "flowsom"; grid = "10"; k = "10"; epochs = "10"; stability = false
+        method = "flowsom"; metaMode = .standard; grid = "10"; k = "10"; epochs = "10"; stability = false
         train = SamplingPlan(n:"40000"); preview = SamplingPlan(n:"100000")
         neighbors = "15"; minDist = "0.1"; iterations = "200"
         spread = "1.0"; learningRate = "1.0"; negatives = "5"
@@ -276,6 +294,7 @@ private struct ExploreSetup: View {
             if !m.mapOpen {restoreCommon(o.parent,o.indices,o.seed,o.transform,o.standardize)}
             cluster = Set(o.features); extra = Set(o.markers ?? []).subtracting(cluster)
             method = o.algorithm ?? "kmeans"; k = String(o.k)
+            metaMode = o.metaMode ?? .standard
             grid = String(o.side ?? 10); epochs = String(o.epochs ?? (o.isSOM ? 10 : 30))
             stability = o.stability ?? false; train.restore(o.limit,o.perTube,o.indices,o.tubeLimits)
         }
@@ -462,6 +481,14 @@ private struct ExploreSetup: View {
                     }.onChange(of:method) { old, value in
                         if old == "flowsom" && epochs == "10" && !m.copyExploration {epochs = "30"}
                         if value == "flowsom" && epochs == "30" {epochs = "10"}
+                    }
+                    if som {
+                        Picker(m.tr("FlowSOM mode","FlowSOM 模式"),selection:$metaMode) {
+                            Text(m.tr("Standard","标准")).tag(SOMMode.standard)
+                            Text(m.tr("Fast","快速")).tag(SOMMode.fast)
+                        }.pickerStyle(.segmented)
+                        Text(somDescription)
+                            .supporting().fixedSize(horizontal:false,vertical:true)
                     }
                     sampling(m.tr("Training","训练抽样"),$train)
                     if som {number(m.tr("Grid side","网格边长"),$grid,grid.count <= 2 ? "\(grid) × \(grid)" : "2–20").help("2–20")}

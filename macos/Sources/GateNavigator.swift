@@ -62,7 +62,8 @@ struct PlotThumbnail: View {
             return nil
         }
         if let f = m.frame, item.viewKey == Figure(m.project,m.project.selected).viewKey {
-            return BoardTile(image:m.image,bins:item.histogram ? f.histogram : nil,axes:f.axes,count:f.count,visible:f.pointCount)
+            return BoardTile(image:m.image,bins:item.histogram ? f.histogram : nil,axes:f.axes,count:f.count,
+                             visible:f.visibleCount(histogram:item.histogram),piled:f.outsideCount(histogram:item.histogram))
         }
         if let p = m.parentPreview, item.sha == m.sample?.sha, p.source.focus == item.gate,
            item.x == p.source.x, item.y == p.source.y, item.histogram == p.source.isHistogram,

@@ -178,7 +178,7 @@ def gate_column(prepared, name, transform, *, rows=slice(None)):
 
 
 def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusion=None, packed=False,
-                previous=None, snapshot=None, axis_pool=None):
+                previous=None, snapshot=None, axis_pool=None, focused_rows=None):
     if not isinstance(gates, list):
         raise AnalysisError("gates 需要按父门在前排列的数组")
     channels = prepared.sample.detectors
@@ -198,6 +198,8 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
     def parent_rows(parent):
         if packed and masks.records[parent].count >= .75 * masks.n:
             return None
+        if packed and focused_rows is not None and focused_rows[0] is masks.records[parent].token:
+            return focused_rows[1]
         mask = masks[parent]
         return np.flatnonzero(mask) if np.count_nonzero(mask) < .75 * len(mask) else None
 

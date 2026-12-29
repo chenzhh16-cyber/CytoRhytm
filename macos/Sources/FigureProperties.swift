@@ -107,7 +107,7 @@ struct FigurePropertiesSheet: View {
             customRange.wrappedValue = false
         })) {
             if let wsp { Text("WSP").tag(wsp) }
-            ForEach(["linear","log10","logicle","wide","asinh"],id:\.self) { key in
+            ForEach(m.axisScaleKeys(channel),id:\.self) { key in
                 Text(m.scaleName(key)).tag(key)
             }
         }.pickerStyle(.segmented).labelsHidden()

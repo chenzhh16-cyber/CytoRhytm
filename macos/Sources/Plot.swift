@@ -55,10 +55,14 @@ private struct PointerSurface: NSViewRepresentable {
         @objc private func openLayout() { handlers?.workspace.navigate(.layout) }
         override func mouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
+            handlers?.workspace.draggingPlot = true
             send(event)
         }
         override func mouseDragged(with event: NSEvent) { send(event) }
-        override func mouseUp(with event: NSEvent) { send(event) }
+        override func mouseUp(with event: NSEvent) {
+            handlers?.workspace.draggingPlot = false
+            send(event)
+        }
     }
     func makeNSView(context: Context) -> Surface {
         let surface = Surface()
@@ -297,8 +301,8 @@ struct PlotBoard: View {
                 }
                 if frame.count == 0 {
                     Text(model.tr("No events in this gate","此门内没有事件")).foregroundColor(.secondary)
-                } else if (doc.isHistogram ? frame.histogram.reduce(0,+) : frame.pointCount) == 0 {
-                    Text(model.tr("No events in view. Check axis settings.","范围内没有事件，请调整坐标轴")).foregroundColor(.secondary)
+                } else if frame.visibleCount(histogram:doc.isHistogram) == 0 {
+                    Text(model.tr("No events in view. Check the scale or limits.","图内没有事件，请检查标度或范围")).foregroundColor(.secondary)
                 } else if doc.isHistogram {
                     HistogramPlot(series:HistogramSeries(frame.histogram,mode:doc.histogramMode ?? .count,total:frame.count),hover:start == nil && hot == nil ? hover : nil)
                 } else if let img = model.image {

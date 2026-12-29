@@ -21,6 +21,15 @@ struct ScaleControl: View {
 }
 
 extension Workspace {
+    func axisScaleKeys(_ name: String) -> [String] {
+        var keys = ["linear","log10","logicle","wide","asinh"]
+        let role = frame?.channels.first { $0.name == name }?.role
+        if role == "fsc" || role == "ssc" || project.scales[name] == "scatterAsinh" {
+            keys.append("scatterAsinh")
+        }
+        return keys
+    }
+
     func scaleName(_ key: String) -> String {
         if key.hasPrefix("wsp:") {
             return "WSP " + (key.split(separator:":").dropFirst().first.map(String.init) ?? "")
@@ -29,6 +38,7 @@ extension Workspace {
         case "linear": return tr("Linear","线性")
         case "log10": return "Log"
         case "asinh": return "asinh"
+        case "scatterAsinh": return "asinh 2¹⁸"
         case "wide": return tr("Wide Logicle","宽 Logicle")
         default: return "Logicle"
         }
@@ -65,7 +75,13 @@ private struct AxisDraft {
         wspScale = doc.wspScale(for:name)
         scale = doc.scales[name] ?? "linear"
         automatic = doc.fitGate == true || doc.ranges?[name] == nil
-        lo = formatLimit(axis.minimum); hi = formatLimit(axis.maximum)
+        // Opening the editor or changing the other axis must not round a
+        // saved range (including imported WSP limits).
+        if !automatic, let saved = doc.ranges?[name], saved.count == 2 {
+            lo = String(saved[0]); hi = String(saved[1])
+        } else {
+            lo = formatLimit(axis.minimum); hi = formatLimit(axis.maximum)
+        }
         rail = axis.rail ?? [axis.minimum,axis.maximum]
     }
     var limits: [Double]? {
@@ -147,7 +163,7 @@ struct AxisInspector: View {
     private func scaleOptions(_ draft: AxisDraft) -> [(id:String, label:String)] {
         var list: [(String,String)] = []
         if let wsp = draft.wspScale { list.append((wsp, "WSP")) }
-        for key in ["linear","log10","logicle","wide","asinh"] {
+        for key in m.axisScaleKeys(draft.name) {
             list.append((key, m.scaleName(key)))
         }
         return list
@@ -188,7 +204,7 @@ struct AxisInspector: View {
                     }.buttonStyle(.plain)
                 }
             }
-            DualSlider(axis:$edits[i]) { commit(i) }
+            DualSlider(axis:$edits[i],onCommit:{ commit(i) })
             HStack(spacing:5) {
                 TextField("Min",text:Binding(get:{edits[i].lo},set:{ value in
                     edits[i].lo = value.replacingOccurrences(of:",",with:".")
@@ -298,7 +314,7 @@ private struct AxisSettings: View {
                 if let wsp = edits[i].wspScale {
                     Text("WSP").tag(wsp)
                 }
-                ForEach(["linear","log10","logicle","wide","asinh"],id:\.self) { value in
+                ForEach(m.axisScaleKeys(edits[i].name),id:\.self) { value in
                     Text(m.scaleName(value)).tag(value)
                 }
             }.pickerStyle(.segmented).labelsHidden()
@@ -333,7 +349,8 @@ private struct AxisSettings: View {
         .onChange(of:m.viewport) { _,_ in
             guard let f = m.frame else { return }
             let names = m.project.isHistogram ? [m.project.x] : [m.project.x,m.project.y]
-            for i in edits.indices where names.indices.contains(i) && f.axes.indices.contains(i) && edits[i].automatic {
+            for i in edits.indices where names.indices.contains(i) && f.axes.indices.contains(i) &&
+                (edits[i].automatic || m.project.fitGate == true || m.project.ranges?[names[i]] == nil) {
                 edits[i] = AxisDraft(names[i],f.axes[i],m.project)
             }
         }

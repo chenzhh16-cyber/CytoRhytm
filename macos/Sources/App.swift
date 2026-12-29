@@ -36,6 +36,7 @@ final class WorkbenchWindow: NSWindow {
 
 final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let workspace = Workspace()
+    @MainActor private lazy var updates = GitHubUpdates()
     var window: NSWindow!
     private var closing = false
     private var opening: URL?
@@ -44,7 +45,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         workspace.warmUp()
         buildMenu()
         workspace.languageDidChange = { [weak self] in self?.buildMenu() }
-        let host = NSHostingView(rootView: Workbench(m:workspace))
+        let host = NSHostingView(rootView: Workbench(m:workspace,updates:updates))
         let area = NSScreen.main?.visibleFrame.size ?? CGSize(width:1400,height:900)
         let rect = NSRect(x:0, y:0, width:min(1370,max(1040,area.width-78)), height:min(845,max(645,area.height-96)))
         let native = WorkbenchWindow(contentRect:rect,styleMask:[.titled,.closable,.resizable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
@@ -75,6 +76,13 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         #if UITEST
         runUITest()
+        #elseif !MAPTEST
+        updates.checkIfDue()
+        #endif
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        #if !UITEST && !MAPTEST
+        if window != nil { updates.checkIfDue() }
         #endif
     }
     func application(_ sender: NSApplication, open urls: [URL]) {
@@ -82,6 +90,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if window == nil { opening = url } else { workspace.open(url) }
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !workspace.savingProject else { return false }
         if workspace.busy != nil { workspace.cancel() }
         closing = workspace.discardOK()
         if closing { workspace.cancelTraining(); workspace.boardWindow?.close() }
@@ -89,6 +98,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !workspace.savingProject else { return .terminateCancel }
         if workspace.busy != nil { workspace.cancel() }
         return (closing || workspace.discardOK()) ? .terminateNow : .terminateCancel
     }
@@ -128,6 +138,13 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let app = section("CytoRhytm")
         app.addItem(withTitle:workspace.tr("About CytoRhytm","关于 CytoRhytm"),action:#selector(showAbout),keyEquivalent:"").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
+                    action:#selector(checkForUpdates),keyEquivalent:"").target = self
+        let automatic = app.addItem(withTitle:workspace.tr("Automatically Check for Updates","自动检查更新"),
+                                    action:#selector(toggleAutomaticChecks(_:)),keyEquivalent:"")
+        automatic.target = self
+        automatic.state = updates.automatic ? .on : .off
         app.addItem(withTitle:workspace.tr("Download on GitHub…","前往 GitHub 下载…"),
                     action:#selector(openGitHubReleases),keyEquivalent:"").target = self
         app.addItem(.separator())
@@ -141,6 +158,8 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(.separator())
         file.addItem(withTitle:workspace.tr("Save Project","保存项目"),action:#selector(save),keyEquivalent:"s")
         file.addItem(withTitle:workspace.tr("Save As…","另存为…"),action:#selector(saveAs),keyEquivalent:"S")
+        file.addItem(withTitle:workspace.tr("Package Project and Results…","打包项目和分析结果…"),action:#selector(packageProject),keyEquivalent:"")
+        file.addItem(withTitle:workspace.tr("Manage Local Data…","管理本机数据…"),action:#selector(manageStorage),keyEquivalent:"")
         file.addItem(withTitle:workspace.tr("Export…","导出…"),action:#selector(exportCSV),keyEquivalent:"e")
         file.addItem(.separator())
         file.addItem(withTitle:workspace.tr("Close Window","关闭窗口"),action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
@@ -160,7 +179,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         view.addItem(withTitle:workspace.tr("Next Tube","下一管"),action:#selector(nextTube),keyEquivalent:"]")
         view.addItem(.separator())
         for (index,panel) in Panel.allCases.enumerated() {
-            let item = view.addItem(withTitle:workspace.name(panel),action:#selector(switchPanel(_:)),keyEquivalent:String(index+1))
+            let item = view.addItem(withTitle:workspace.name(panel),action:#selector(switchPanel(_:)),keyEquivalent:panel.shortcut)
             item.keyEquivalentModifierMask = [.command,.option]
             item.tag = index
         }
@@ -176,6 +195,14 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         workspace.navigate(Panel.allCases[sender.tag])
     }
     static let releasesURL = URL(string: "https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest")!
+    @MainActor @objc func checkForUpdates() {
+        window.makeKeyAndOrderFront(nil)
+        updates.checkManually()
+    }
+    @MainActor @objc func toggleAutomaticChecks(_ sender: NSMenuItem) {
+        updates.automatic.toggle()
+        sender.state = updates.automatic ? .on : .off
+    }
     @objc func openGitHubReleases() {
         NSWorkspace.shared.open(Self.releasesURL)
     }
@@ -183,8 +210,10 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func openProject() { workspace.open() }
     @objc func importWSP() { workspace.pickWorkspace() }
     @objc func add() { workspace.importPanel() }
-    @objc func save() { workspace.save() }
-    @objc func saveAs() { workspace.save(asNew:true) }
+    @objc func save() { workspace.save(inBackground:true) }
+    @objc func manageStorage() { workspace.showLocalData() }
+    @objc func packageProject() { workspace.packageProject() }
+    @objc func saveAs() { workspace.save(asNew:true,inBackground:true) }
     @MainActor @objc func exportCSV() { if workspace.busy == nil && workspace.frame != nil { workspace.export() } }
     @objc func undoEdit() { workspace.undo() }
     @objc func scatter() { workspace.setDensity(false) }
@@ -192,4 +221,13 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func histogram() { workspace.showHistogram() }
     @objc func previousTube() { workspace.stepTube(-1) }
     @objc func nextTube() { workspace.stepTube(1) }
+}
+
+extension DesktopDelegate: NSMenuItemValidation {
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(checkForUpdates) {
+            return workspace.analysisActivity == nil && window?.attachedSheet == nil && updates.notice != .checking
+        }
+        return true
+    }
 }

@@ -108,6 +108,7 @@ final class Workspace: ObservableObject {
     private let gateStore = FileManager.default.temporaryDirectory.appendingPathComponent("CytoRhytm-gates-" + UUID().uuidString)
     let bridge:Bridge
     let calculations:BackgroundCalculations
+    private var pendingGateWork: Progress?
     let trainingBridge:Bridge
     func shutdownWorkers() {
         calculations.worker.shutdown()
@@ -152,7 +153,17 @@ final class Workspace: ObservableObject {
     @Published private(set) var frame: Frame?
     @Published private(set) var image: CGImage?
     @Published private(set) var parentPreview: ParentPreview?
-    @Published private(set) var panel = Panel.gating
+    private(set) var lastAnalysis = Panel.umap
+    private var hasToolDrafts = false
+    private(set) var toolContext = UUID()
+    @Published var comparingGroups = false
+    @Published var analysisExportRequest = UUID()
+    @Published private(set) var panel = Panel.gating {
+        didSet {
+            if panel.isAnalysis { lastAnalysis = panel }
+            if panel.isTool { hasToolDrafts = true }
+        }
+    }
     var mapOpen: Bool { panel == .umap }
     @Published private(set) var layoutIssues = [UUID:String]()
     @Published private(set) var layouts: [UUID:BoardTile] = [:]
@@ -262,6 +273,7 @@ final class Workspace: ObservableObject {
     var tool: Tool { project.isHistogram ? .rangeX : planeTool }
     @Published var gateNaming: GateNaming?
     @Published private(set) var region = 0
+    var draggingPlot = false
     @Published var polygon: [CGPoint] = []
     @Published var draft: Gate?
     // Keep the proposed geometry separate from the committed tree and undo history.
@@ -300,6 +312,7 @@ final class Workspace: ObservableObject {
     var training: Bool { trainingActivity != nil }
     @Published var note = ""
     @Published var failure: String?
+    @Published var managingStorage = false
     @Published var savedURL: URL?
     @Published var lastSaved = Project()
     @Published var history: [Project] = []
@@ -318,6 +331,7 @@ final class Workspace: ObservableObject {
     }
     #if UITEST
     var lastJobMS = 0.0
+    var displayedComparison: GroupComparisonResult?
     #endif
     func job<T>(_ status: String, interactive:Bool = false, onError: ((Error) -> Void)? = nil, work: @escaping (Int) throws -> T, apply: @escaping (T) -> Void) {
         guard busy == nil else { return }
@@ -433,6 +447,7 @@ final class Workspace: ObservableObject {
         if foregroundActivity != nil { cancel() } else { cancelTraining() }
     }
     func cancel() {
+        guard !savingProject else { return }
         guard busy != nil else {
             if training { cancelTraining() } else { calculations.cancel() }
             return
@@ -465,6 +480,7 @@ final class Workspace: ObservableObject {
               let index = project.activeGates.firstIndex(where: { $0.id == moved.id }),
               project.activeGates[index].parent == project.focus, moved != project.activeGates[index] else { return }
         var next = project
+        next.beginLocalGateEdit()
         if let group = moved.quadrantGroup {
             for j in next.activeGates.indices where next.activeGates[j].quadrantGroup == group {
                 next.activeGates[j].cuts = moved.cuts
@@ -579,7 +595,7 @@ final class Workspace: ObservableObject {
     }
     private struct EmptySelection: Error {}
     private func renderDocument(_ doc: Project, edit: Bool = false, recordUndo: Bool = true, creating: GateNaming? = nil,
-                                opening: Bool = false,
+                                opening: Bool = false, cache: ReopenCache? = nil,
                                 onError: ((Error) -> Void)?, done: @escaping () -> Void) {
         let cached = parentPreview, previousDoc = project, previousFrame = frame
         let prioritize = !opening && previousFrame != nil && doc.paths.count > 1 && doc.samePanelInputs(previousDoc)
@@ -595,7 +611,8 @@ final class Workspace: ObservableObject {
                 let group = try self.bridge.render(all, token, selectedOnly:prioritize)
                 quadrantCounts = group.samples[doc.selected].stats.suffix(4).map(\.count)
             }
-            var f = try self.bridge.render(doc, token, selectedOnly:prioritize)
+            var f = try cache?.reopen(doc,bridge:self.bridge,token:token)
+                ?? self.bridge.render(doc, token, selectedOnly:prioritize)
             if creating?.quadrants == true && quadrantCounts.isEmpty {
                 quadrantCounts = f.samples[doc.selected].stats.suffix(4).map(\.count)
             }
@@ -644,6 +661,11 @@ final class Workspace: ObservableObject {
             if creating == nil { self.gateNaming = nil }
             self.clearDraft()
             let next = calculated
+            if opening || (self.hasToolDrafts && !next.sameGateInputs(previousDoc)) {
+                self.toolContext = UUID()
+                self.hasToolDrafts = !opening && self.panel.isTool
+                if opening { self.lastAnalysis = .umap; self.comparingGroups = false }
+            }
             if self.project.residual != next.residual || self.project.paths.first != next.paths.first {
                 self.matrixDraft = nil
                 self.resetMaps()
@@ -911,7 +933,7 @@ final class Workspace: ObservableObject {
     }
     var scopeNote: String {
         let count = project.paths.count - (project.tubeGates?.count ?? 0)
-        return project.independent ? tr("This tube only","仅当前管") :
+        return project.independent || project.gates.isEmpty || count <= 1 ? tr("This tube only","仅当前管") :
             tr(count == 1 ? "1 shared tube" : "\(count) shared tubes","\(count) 管共享")
     }
     func toggleStrategy(for index: Int? = nil) {
@@ -929,26 +951,36 @@ final class Workspace: ObservableObject {
         guard overrides > 0 else {
             note = tr("All tubes already share these gates","所有样本已共用这套门"); return
         }
+        let others = overrides - (project.independent ? 1 : 0)
         let alert = NSAlert()
         alert.messageText = tr("Apply gates from \(sample.label) to all \(total) tubes?",
                                "将「\(sample.label)」的门应用到全部 \(total) 管？")
-        alert.informativeText = tr("All tubes will share these \(project.activeGates.count) gates. This replaces \(overrides) independent strategies. Live plots will update. Saved analyses will stay unchanged.",
-                                   "全部样本将共用当前的 \(project.activeGates.count) 个门，替换 \(overrides) 套独立策略。实时图形将更新，已有分析结果保持不变。")
+        alert.informativeText = tr("Apply the entire tree (\(project.activeGates.count) gates). Future edits affect only the tube you edit.",
+                                   "应用当前整套门树（\(project.activeGates.count) 个门）。之后调整门时只改变当前管。")
+        if others > 0 {
+            alert.informativeText += tr("\n\(others) other tubes have separate gates. Applying to all replaces them.",
+                                        "\n另有 \(others) 管使用独立门树，应用到全部会覆盖这些调整。")
+        }
         alert.addButton(withTitle:tr("Cancel","取消"))
-        alert.addButton(withTitle:tr("Apply to all","应用到全部样本"))
-        if alert.runModal() == .alertSecondButtonReturn { shareTree() }
+        alert.addButton(withTitle:others > 0 ? tr("Replace all","覆盖全部") : tr("Apply to all","应用到全部"))
+        if others > 0 && project.independent { alert.addButton(withTitle:tr("Keep separate gates","保留其他独立管")) }
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: shareTree()
+        case .alertThirdButtonReturn: shareTree(keepingOverrides:true)
+        default: break
+        }
     }
-    func shareTree() {
+    func shareTree(keepingOverrides:Bool = false) {
         guard !importing, busy == nil else {return}
         var doc = project
-        doc.shareActiveTree()
+        doc.shareActiveTree(keepingOverrides:keepingOverrides)
         if doc != project {load(doc,edit:true) { self.note = self.scopeNote }}
     }
     func delete(_ id: String) {
         guard busy == nil, id != "All", project.activeGates.contains(where:{$0.id == id}) else {return}
         let alert = NSAlert()
         alert.messageText = self.tr("Delete \(id) and its descendants?","删除「\(id)」及其子门？")
-        alert.informativeText = scopeNote + tr(" · \(project.orderedTree(id).count) gate(s)"," · 删除 \(project.orderedTree(id).count) 个门")
+        alert.informativeText = tr("This tube only · \(project.orderedTree(id).count) gate(s)","仅当前管 · 删除 \(project.orderedTree(id).count) 个门")
         alert.addButton(withTitle:self.tr("Cancel","取消")); alert.addButton(withTitle:self.tr("Delete","删除"))
         guard let window = workbenchWindow ?? NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil else {return}
         let source = project.selected, gates = project.activeGates
@@ -960,6 +992,8 @@ final class Workspace: ObservableObject {
     }
     func removeBranch(_ id: String) {
         var d = project
+        guard d.activeGates.contains(where:{$0.id == id}) else {return}
+        d.beginLocalGateEdit()
         d.deleteBranch(id)
         if d != project { load(d,edit:true) }
     }
@@ -978,6 +1012,9 @@ final class Workspace: ObservableObject {
     func newProject() {
         guard !importing, busy == nil, discardOK() else { return }
         closeMap()
+        lastAnalysis = .umap
+        hasToolDrafts = false
+        comparingGroups = false
         boardWindow?.orderOut(nil); layouts = [:]; layoutIssues = [:]
         calculations.reset(); cancelTraining(); resetMaps(); bridge.cancel(); frame = nil; image = nil; parentPreview = nil; project = Project()
         gateProjection = nil; projectionError = nil
@@ -1045,11 +1082,11 @@ final class Workspace: ObservableObject {
         doc.paths.append(contentsOf:urls.map(\.path))
         let request = doc
         bridge.queue.async {
-            let result = Result { try urls.count == 1 ? [self.bridge.append(request,token)] : self.bridge.appendBatch(request,token) }
+            let result = Result { try self.bridge.extendPanel(request,token) }
             DispatchQueue.main.async { self.merge(result,urls,base,task) }
         }
     }
-    private func merge(_ result: Result<[Sample],Error>, _ urls: [URL], _ base: Project, _ task: ImportBatch) {
+    private func merge(_ result: Result<Bridge.Appended,Error>, _ urls: [URL], _ base: Project, _ task: ImportBatch) {
         guard batch === task else { return }
         guard busy == nil else {
             DispatchQueue.main.asyncAfter(deadline:.now()+0.04) { self.merge(result,urls,base,task) }
@@ -1062,8 +1099,17 @@ final class Workspace: ObservableObject {
         case .failure(let error):
             if urls.count > 1 { advance(task,single:true); return }
             task.rejected.append(urls[0].lastPathComponent + " · " + message(error.localizedDescription))
-        case .success(let samples):
-            for (url,sample) in zip(urls,samples) {
+        case .success(let added):
+            // Keep the current plane fixed during streaming or an active edit.
+            if let f = frame, project.fitGate != true, project.fullRange != true {
+                for (i,name) in [project.x,project.y].enumerated() where project.ranges?[name] == nil {
+                    if base.scales[name] != project.scales[name] || (name != base.x && name != base.y) ||
+                       added.autoLimits[name].map({ $0 != [f.axes[i].minimum,f.axes[i].maximum] }) == true {
+                        frame?.needsAxisRefresh = true
+                    }
+                }
+            }
+            for (url,sample) in zip(urls,added.samples) {
                 let index = project.paths.count
                 func extend(_ doc: inout Project) {
                     doc.paths.append(url.path); doc.fingerprints.append(sample.sha)
@@ -1090,11 +1136,17 @@ final class Workspace: ObservableObject {
     private func finishImport(_ task: ImportBatch) {
         batch = nil
         let n = project.paths.count-task.initial.paths.count
-        note = tr("Imported \(n) of \(task.urls.count) tubes","已导入 \(n) / \(task.urls.count) 管")
+        let message = tr("Imported \(n) of \(task.urls.count) tubes","已导入 \(n) / \(task.urls.count) 管")
+        note = message
+        if frame?.needsAxisRefresh == true, task.next == task.urls.count, busy == nil,
+           !draggingPlot, gateNaming == nil, draft == nil, polygon.isEmpty, pendingMove == nil,
+           !mapOpen, gateProjection == nil {
+            load(project) { self.note = message }
+        }
         if !task.rejected.isEmpty { failure = task.rejected.joined(separator:"\n") }
     }
     func open(_ input: URL? = nil) {
-        guard !importing, busy == nil else { return }
+        guard !managingStorage, !importing, busy == nil else { return }
         var url = input
         if url == nil {
             let panel = NSOpenPanel()
@@ -1106,34 +1158,129 @@ final class Workspace: ObservableObject {
             importWorkspace(url); return
         }
         guard discardOK() else {return}
-        do {
-            let d = try Project.open(url)
-            calculations.reset(); cancelTraining(); resetMaps()
-            renderDocument(d,opening:true,onError:nil) {
+        loadSavedProject(url)
+    }
+
+    private func loadSavedProject(_ url: URL, recovery: URL? = nil, allowIncomplete: Bool = false) {
+        job(tr("Checking saved results","正在校验已保存的结果"),onError:{ error in
+            guard error is ResultStore.Unavailable else {
+                self.failure = error.localizedDescription
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = self.tr("Some saved results are missing or damaged","部分本地分析结果缺失或损坏")
+            alert.informativeText = self.tr(
+                "Choose the Results folder from a project package to restore them. Opening a copy skips unavailable runs, missing membership gates and their descendants. The original project stays unchanged.",
+                "可从迁移包的 Results 文件夹恢复。若打开副本，将跳过无法恢复的分析、缺失成员数据的门及其子门，保留原项目。")
+            alert.addButton(withTitle:self.tr("Locate Results…","定位结果文件夹…"))
+            alert.addButton(withTitle:self.tr("Cancel","取消"))
+            alert.addButton(withTitle:self.tr("Open a Copy","打开可用内容副本"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                let picker = NSOpenPanel()
+                picker.canChooseDirectories = true; picker.canChooseFiles = false
+                picker.message = self.tr("Select the Results folder in the package.","请选择迁移包内的 Results 文件夹。")
+                if picker.runModal() == .OK, let folder = picker.url {
+                    self.loadSavedProject(url,recovery:folder)
+                }
+            case .alertThirdButtonReturn: self.loadSavedProject(url,recovery:recovery,allowIncomplete:true)
+            default: break
+            }
+        }) { _ in
+            try Project.loadProject(url,recovery:recovery,allowIncomplete:allowIncomplete)
+        } apply: { opened in
+            var doc = opened.project
+            let missing = doc.paths.indices.filter { !FileManager.default.fileExists(atPath:doc.paths[$0]) }
+            if !missing.isEmpty {
+                let picker = NSOpenPanel()
+                picker.canChooseDirectories = true; picker.canChooseFiles = false
+                picker.message = self.tr("Locate missing original FCS files. File names and fingerprints must match.",
+                                         "请选择缺失的原始 FCS 所在文件夹，应用将核对文件名和指纹。")
+                guard picker.runModal() == .OK, let folder = picker.url else { return }
+                for i in missing {
+                    doc.paths[i] = folder.appendingPathComponent(URL(fileURLWithPath:doc.paths[i]).lastPathComponent).path
+                }
+            }
+            let copy = opened.portable || opened.incomplete || !missing.isEmpty
+            let d = doc
+            self.calculations.reset(); self.cancelTraining(); self.resetMaps()
+            self.renderDocument(d,opening:true,cache:ReopenCache(url,workspace:self.gateStore),onError:nil) {
                 self.matrixDraft = nil
                 self.panel = .gating
-                self.savedURL = url; self.lastSaved = self.project; self.history = []
-                self.note = self.tr("Source files verified","已校验 \(d.paths.count) 份原始文件")
+                self.savedURL = copy ? nil : url
+                self.lastSaved = copy ? Project() : self.project
+                self.history = []
+                if opened.incomplete {
+                    self.note = self.tr("Incomplete copy. Save as a new project.","已跳过缺失的结果，请另存副本")
+                } else if copy {
+                    self.note = self.tr("Sources verified. Save a local copy.","原始文件已校验，请保存本地副本")
+                } else {
+                    self.note = self.tr("Source files verified","已校验 \(d.paths.count) 份原始文件")
+                }
             }
-        } catch { failure = error.localizedDescription }
+        }
     }
-    @discardableResult func save(asNew: Bool = false) -> Bool {
-        guard !importing, frame != nil, busy == nil else { return false }
+
+    func packageProject() {
+        guard !importing, busy == nil, frame != nil else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true; picker.canChooseFiles = false; picker.canCreateDirectories = true
+        picker.prompt = tr("Package Here","打包到此处")
+        picker.message = tr("Create a folder containing the project and its analysis results. Transfer the original FCS files separately.",
+                            "新建文件夹，包含当前项目和分析结果。迁移时请另行复制原始 FCS 文件。")
+        guard picker.runModal() == .OK, let parent = picker.url else { return }
+        let doc = project, name = savedURL?.deletingPathExtension().lastPathComponent ?? "CytoRhytm"
+        calculate(.export(UUID()),tr("Packaging project and results","正在打包项目和分析结果")) { _,_ in
+            try doc.package(in:parent,name:name)
+        } apply: { folder in
+            self.exportURL = folder
+            self.note = self.tr("Packaged project and results without FCS","已打包项目和分析结果，不含原始 FCS")
+        }
+    }
+
+    private(set) var savingProject = false
+    @discardableResult func save(asNew: Bool = false, inBackground: Bool = false) -> Bool {
+        guard !managingStorage, !importing, frame != nil, busy == nil else { return false }
         var url = asNew ? nil : savedURL
         if url == nil {
             let panel = NSSavePanel()
-            panel.allowedContentTypes = [UTType(filenameExtension:"cytorhytm")!,UTType(filenameExtension:"wsp")!]
+            panel.allowedContentTypes = [UTType(filenameExtension:"cytorhytm")!]
             panel.nameFieldStringValue = self.tr("Analysis.cytorhytm","流式分析.cytorhytm")
-            panel.message = self.tr("Saves gates, settings, tables, layouts and analysis results. Keep the original FCS files in place.","保存门、设置、统计表、排图和分析结果。请保留原始 FCS 及其位置。")
+            panel.message = self.tr("UMAP and clustering data stay on this Mac. To transfer them, use Package Project and Results. Keep the original FCS files.",
+                                    "UMAP 和聚类数据长期保存在本机。跨电脑迁移请使用“打包项目和分析结果”，并保留原始 FCS。")
             guard panel.runModal() == .OK else { return false }
             url = panel.url
         }
         guard let url else { return false }
+        let doc = project
+        func didSave() {
+            self.savingProject = false
+            self.savedURL = url; self.lastSaved = doc
+            self.cacheSavedProject()
+            self.note = self.tr("Project saved","项目已保存"); self.exportURL = nil
+        }
+        if inBackground {
+            savingProject = true
+            job(tr("Saving project and local results","正在保存项目和本地结果"),onError:{ error in
+                self.savingProject = false
+                self.failure = error.localizedDescription
+            }) { _ in
+                try doc.save(url)
+            } apply: { didSave() }
+            return true
+        }
+        // The close confirmation must wait for an atomic save before quitting.
         do {
-            try project.save(url); savedURL = url; lastSaved = project
-            note = self.tr("Project saved","项目已保存"); exportURL = nil
+            try doc.save(url)
+            didSave()
             return true
         } catch { failure = error.localizedDescription; return false }
+    }
+    private func cacheSavedProject(writePlot: Bool = true) {
+        guard let url = savedURL, let frame,
+              let cache = ReopenCache(url,workspace:gateStore) else { return }
+        let doc = lastSaved
+        bridge.queue.async { cache.store(doc,frame:frame,writePlot:writePlot) }
     }
     func exportGates() {
         let panel = NSOpenPanel()
@@ -1369,34 +1516,72 @@ extension Workspace {
     }
 
     func refreshOtherTubes() {
-        guard frame?.hasPendingSamples == true else {return}
+        guard let rows = frame?.samples else {return}
+        let pending = rows.indices.filter { rows[$0].pending == true }
+        guard !pending.isEmpty else {return}
         let snapshot = project
-        calculate(.gates,tr("Updating other tubes","正在更新其他管的门统计")) { worker,token in
-            try worker.summaries(snapshot,token) { update in
+        pendingGateWork?.cancel()
+        let work = Progress(totalUnitCount:Int64(pending.count))
+        pendingGateWork = work
+        let interactive = bridge, generation = bridge.ticket()
+        let title = tr("Other tubes","其他管门统计")
+        calculate(.gates,"\(title)  0 / \(pending.count)") { worker,token in
+            // Reuse the verified live panel. A second process reading the entire
+            // batch can evict the very data needed for the next foreground edit.
+            var results = rows
+            // Yield the queue after each small batch. Start with one tube so a
+            // sample switch can run immediately, then adapt to the cost of the tree.
+            var offset = 0, width = 1
+            while offset < pending.count {
+                let end = min(offset + width, pending.count)
+                let indices = Array(pending[offset..<end])
+                let started = DispatchTime.now().uptimeNanoseconds
+                let batch: [Sample]? = try interactive.queue.sync {
+                    guard !work.isCancelled, worker.ticket() == token,
+                          interactive.ticket() == generation else { return nil }
+                    return try interactive.gateSummaries(snapshot,indices:indices,token:generation)
+                }
+                guard let batch else { return results }
+                for (index,row) in zip(indices,batch) { results[index] = row }
+                offset = end
+                let elapsed = DispatchTime.now().uptimeNanoseconds - started
+                if elapsed < 150_000_000 { width = min(4,width*2) }
+                if elapsed > 350_000_000 { width = max(1,width/2) }
                 DispatchQueue.main.async {
-                    guard worker.ticket() == token, let n = update.current, let total = update.total else {return}
-                    let stage:String
-                    switch update.stage {
-                    case "read": stage = self.tr("Reading tubes","读取样本")
-                    case "prepare": stage = self.tr("Preparing samples","处理样本数据")
-                    default: stage = self.tr("Updating gates","更新门统计")
-                    }
-                    self.calculations.update(.gates,"\(stage)  \(n) / \(total)")
+                    guard !work.isCancelled, worker.ticket() == token else {return}
+                    self.calculations.update(.gates,"\(title)  \(end) / \(pending.count)")
                 }
             }
+            return results
         } apply: { rows in
-            guard self.project.sameGateInputs(snapshot), var current = self.frame,
+            guard !work.isCancelled, interactive.ticket() == generation,
+                  self.project.sameGateInputs(snapshot), var current = self.frame,
                   current.hasPendingSamples, current.samples.count == rows.count else {return}
             // Never replace the current plot, selection, draft or naming field.
             for i in rows.indices where i != self.project.selected && current.samples[i].pending == true {
                 current.samples[i] = rows[i]
             }
             self.frame = current
+            // A save may have completed while other tubes were still being counted.
+            if self.lastSaved.sameGateInputs(snapshot) { self.cacheSavedProject(writePlot:false) }
         }
     }
     func selectCycle(_ index:Int) {
         guard busy == nil, project.cycleResults.indices.contains(index) else {return}
         project.selectedCycle = index
+    }
+    func setComparison(_ settings:GroupComparisonSettings, table:UUID) {
+        guard busy == nil, let i = project.tables?.firstIndex(where:{$0.id == table}) else {return}
+        project.tables?[i].comparison = settings
+    }
+    func setBiologicalIDs(_ edits:[String:String]) {
+        guard busy == nil, !importing else {return}
+        var ids = project.biologicalIDs ?? [:]
+        for sha in project.fingerprints {
+            guard let value = edits[sha]?.trimmingCharacters(in:.whitespacesAndNewlines) else {continue}
+            ids[sha] = value.isEmpty ? nil : value
+        }
+        project.biologicalIDs = ids.isEmpty ? nil : ids
     }
     func selectTable(_ id: UUID) {
         guard busy == nil, project.tables?.contains(where:{$0.id == id}) == true else { return }
@@ -1611,7 +1796,7 @@ extension Workspace {
         let renderer = worker === calculations.worker ? calculations.raster : raster
         let image = doc.isHistogram ? nil : renderer.image(f,density:doc.density,thumbnail:!large,pointSize:doc.dotSize)
         return BoardTile(image:image,bins:doc.isHistogram ? f.histogram : nil,axes:f.axes,count:f.count,
-                         visible:doc.isHistogram ? f.histogram.reduce(0,+) : f.pointCount,
+                         visible:f.visibleCount(histogram:doc.isHistogram),
                          piled:f.outsideCount(histogram:doc.isHistogram))
     }
     func refreshLayout() {
@@ -1820,7 +2005,8 @@ extension Workspace {
                 report = try worker.analyze(doc,options,token,progress:self.analysisProgress(method,token,worker:worker))
                 name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k)"
             }
-            var run = ClusterRun(report,doc,name:name)
+            let modeName = options.metaMode == .fast ? self.tr("Fast","快速") : self.tr("Standard","标准")
+            var run = ClusterRun(report,doc,name:options.isSOM ? name + " · " + modeName : name)
             if related, var heat = before.cluster?.heatmapSettings {
                 let names = Set(run.options.markers ?? run.options.features)
                 heat.thresholds = heat.thresholds.filter {names.contains($0.key)}

@@ -247,7 +247,7 @@ def convert(node, sample, prefix, suffix, matrix, warnings, *, clock=None):
                 continue
             visit(pop,alias,path+[original])
     visit(root,"All",[])
-    return scales,gates,histograms,expected
+    return scales,gates,histograms,expected,linear
 
 
 def import_workspace(session,path,folder=None, *, progress=None):
@@ -296,7 +296,7 @@ def import_workspace(session,path,folder=None, *, progress=None):
                 raise ValueError("duplicate sample")
             matrix,prefix,suffix = compensation(sample,source)
             clock = time_axis(source,sample,root.get("flowJoVersion",""))
-            scales,rules,hist,expected = convert(source,sample,prefix,suffix,matrix,warnings,clock=clock)
+            scales,rules,hist,expected,linear = convert(source,sample,prefix,suffix,matrix,warnings,clock=clock)
         except (ValueError,KeyError,TypeError,OSError,AnalysisError) as exc:
             warnings.append(f"{filename} · skipped sample ({exc})")
             continue
@@ -309,7 +309,7 @@ def import_workspace(session,path,folder=None, *, progress=None):
         strategies[sha] = dict(gates=rules,histogramIDs=hist)
         counts[sha] = expected
         if not loaded:
-            reference, first_scales = sample, scales
+            reference, first_scales, first_limits = sample, scales, linear
         loaded[key] = sample
     del previous, candidates, verified
     response = dict(missing=missing,warnings=warnings,checked=0,differences=[])
@@ -324,6 +324,12 @@ def import_workspace(session,path,folder=None, *, progress=None):
     doc = dict(schema=3,paths=[str(key[0]) for key in loaded],fingerprints=[s.fingerprint for s in loaded.values()],
                selected=0,mode="unmixed",focus="All",x=x,y=y,density=True,scales=first_scales,
                gates=first["gates"],histogramGateIDs=first["histogramIDs"])
+    # Use explicitly saved linear limits just like the shared scale settings.
+    # Time can have a different acquisition basis in each tube.
+    limits = {name:pair for name,pair in first_limits.items()
+              if name.casefold() != "time" and first_scales[name] == "linear"}
+    if limits:
+        doc["ranges"] = limits
     if separate:
         doc["tubeGates"] = separate
     if matrices:

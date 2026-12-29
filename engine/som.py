@@ -78,11 +78,11 @@ def _library():
 @lru_cache(maxsize=1)
 def kernel():
     try:
-        func = _library().som_steps
+        func = _library().som_steps_v2
     except (OSError, AttributeError):
         return None
     size = ct.c_size_t
-    func.argtypes = [ct.c_void_p, size, size, ct.c_void_p, size, ct.c_void_p, size, size, size, size]
+    func.argtypes = [ct.c_void_p, size, size, ct.c_void_p, size, ct.c_void_p, size, size, size, size, ct.c_void_p]
     func.restype = ct.c_int
     return func
 
@@ -110,7 +110,7 @@ def accumulate(values, labels, sums):
     return bool(fn(values.ctypes.data, *values.shape, labels.ctypes.data, len(sums), sums.ctypes.data))
 
 
-def advance(values, codes, side, order, first, steps, radius):
+def advance(values, codes, side, order, first, steps, radius, schedule=None):
     fn = kernel()
     if fn is None or values.dtype != np.float32 or not values.flags.c_contiguous:
         return False
@@ -118,9 +118,12 @@ def advance(values, codes, side, order, first, steps, radius):
             or not codes.flags.c_contiguous or not codes.flags.writeable):
         return False
     rows = np.ascontiguousarray(order, dtype=np.int64)
+    if schedule is not None and (schedule.shape != (3,) or schedule.dtype != np.float64
+                                 or not schedule.flags.c_contiguous or not schedule.flags.writeable):
+        return False
     scratch = codes.copy()
     if not fn(values.ctypes.data, *values.shape, scratch.ctypes.data, side, rows.ctypes.data,
-              len(rows), first, steps, radius):
+              len(rows), first, steps, radius, None if schedule is None else schedule.ctypes.data):
         return False
     codes[:] = scratch
     return True

@@ -24,7 +24,8 @@ final class Raster {
                            device atomic_uint* hist [[buffer(1)]],
                            constant uint4& info [[buffer(2)]], uint i [[thread_position_in_grid]]) {
         if (i >= info.z) return;
-        float2 p = clamp(points[i], 0.0f, 1.0f);
+        float2 p = points[i];
+        if (!all(p >= 0.0f) || !all(p <= 1.0f)) return;
         uint x = uint(p.x * (info.x - 1) + 0.5f);
         uint y = uint((1.0f-p.y) * (info.y - 1) + 0.5f);
         atomic_fetch_add_explicit(hist + y*info.x + x, 1, memory_order_relaxed);
@@ -74,10 +75,12 @@ final class Raster {
 
     func image(_ frame: Frame, density: Bool, thumbnail: Bool = false, pointSize: Double = 1) -> CGImage? {
         let w = thumbnail ? 512 : (density ? 1024 : 1408), h = w
-        guard frame.pointCount > 0 else { return nil }
-        if let key = frame.pointToken, let hit = images.last(where: {
+        guard frame.visibleCount(histogram:false) > 0 else { return nil }
+        if let key = frame.pointToken, let index = images.lastIndex(where: {
             $0.token == key && $0.width == w && $0.density == density && $0.radius == pointSize
         }) {
+            let hit = images.remove(at: index)
+            images.append(hit)
             backend = hit.backend
             return hit.image
         }
@@ -93,8 +96,12 @@ final class Raster {
                        provider: CGDataProvider(data: rgba as CFData)!, decode: nil,
                        shouldInterpolate: true, intent: .defaultIntent)
         if let key = frame.pointToken, let result {
-            if images.count >= 4 { images.removeFirst() }
             images.append((key,w,density,pointSize,result,backend))
+            // Match the bridge's six planes for density plots, keeping the
+            // previous worst-case byte budget of four full scatter images.
+            while images.count > 6 || images.reduce(0, { $0 + $1.image.bytesPerRow * $1.image.height }) > 4 * 1408 * 1408 * 4 {
+                images.removeFirst()
+            }
         }
         return result
     }
@@ -121,6 +128,8 @@ final class Raster {
         clear.endEncoding()
         var params = SIMD4<UInt32>(UInt32(w), UInt32(h), UInt32(f.pointCount), UInt32((radius*100).rounded())*2 + (density ? 1 : 0))
         for i in 0...1 {
+            // Dispatch every original row, but normalize density by visible events.
+            if i == 1 { params.z = UInt32(f.visibleCount(histogram:false)) }
             guard let e = cmd.makeComputeCommandEncoder() else { return nil }
             e.setComputePipelineState(i == 0 ? bin : shade)
             e.setBuffer(i == 0 ? src : hist, offset: 0, index: 0)
@@ -144,6 +153,7 @@ final class Raster {
         let weights = (0...2*r*r).map { exp(-Float($0)*0.16) }
         f.points.withUnsafeBytes { bytes in
             for p in bytes.bindMemory(to: SIMD2<Float>.self) {
+                guard p.x >= 0, p.x <= 1, p.y >= 0, p.y <= 1 else { continue }
                 let x = Int((p.x * Float(w-1)).rounded()), y = Int(((1-p.y)*Float(h-1)).rounded())
                 for j in -r...r where (0..<h).contains(y+j) {
                     for i in -r...r where (0..<w).contains(x+i) {
@@ -155,7 +165,7 @@ final class Raster {
             }
         }
         let scale = Float(w)/1024
-        let maximum = log(max(28, Float(f.pointCount)*0.0045))
+        let maximum = log(max(28, Float(f.visibleCount(histogram:false))*0.0045))
         var data = Data(count:w*h*4)
         data.withUnsafeMutableBytes { bytes in
             let pixels = bytes.bindMemory(to: UInt8.self)

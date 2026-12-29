@@ -1,5 +1,7 @@
 """Compensation and per-channel transforms in each sample's original column order."""
 from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from threading import current_thread, main_thread
 from math import isfinite
 from functools import lru_cache
 
@@ -7,6 +9,7 @@ import numpy as np
 from flowutils import compensate, transforms
 
 from .fcs import AnalysisError, ColumnMatrix, Sample, freeze_correction
+from .cache import worker_budget
 
 
 def fields(obj, allowed, context, required=()):
@@ -119,7 +122,19 @@ def logicle_column(data, t, w, m, a):
     if fn is None:
         return transforms.logicle(data, None, t=t, m=m, w=w, a=a)
     result = np.array(data, dtype=np.float64, order="C", copy=True)
-    fn(t, w, m, a, result.ctypes.data, result.size)
+    # Plot requests run one column at a time on the worker's main thread.
+    # Partition that private copy in place. Already-parallel gates and feature
+    # jobs must never start another layer of workers.
+    workers = 1
+    if result.size >= 131072 and current_thread() is main_thread():
+        workers = worker_budget(65536, result.size // 65536, transforms=True)
+    def scale(part):
+        fn(t, w, m, a, part.ctypes.data, part.size)
+    if workers > 1:
+        with ThreadPoolExecutor(workers, thread_name_prefix="logicle") as pool:
+            list(pool.map(scale, np.array_split(result, workers)))
+    else:
+        scale(result)
     return result
 
 

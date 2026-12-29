@@ -102,8 +102,10 @@ enum MapSmoke {
         let figure = m.project.currentLayout.figures[0]
         guard figure.map?.legendSlots == 1, m.layouts[figure.id]?.count == 600,
               m.layouts[figure.id]?.mapCounts?.selected == 600 else {throw Failure("Group layout")}
-        let saved = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".cytorhytm")
-        defer {try? FileManager.default.removeItem(at:saved)}
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+        defer {try? FileManager.default.removeItem(at:folder)}
+        let saved = folder.appendingPathComponent("fixture.cytorhytm")
         try m.project.save(saved)
         guard try Project.open(saved) == m.project else {throw Failure("Group persistence")}
         m.navigate(.umap)
@@ -146,6 +148,17 @@ enum MapSmoke {
         guard let first = m.project.cluster, first.result.training == 400, first.result.agreement?.count == 2,
               first.result.rows.map(\.count) == m.frame?.samples.map({$0.stats[0].count})
         else {throw Failure("Full parent assignments")}
+        guard first.options.metaMode == .standard, first.result.backend == "cytorhytm-online-som-consensus-v1"
+        else {throw Failure("Default FlowSOM mode")}
+        var fast = first.options
+        fast.metaMode = .fast
+        guard ExplorePlan(m.project,fast,nil,reuse:true).clusters == .train else {throw Failure("Stale grid on mode switch")}
+        let oldReport = try m.trainingBridge.analyze(m.project,fast,token)
+        let legacy = ClusterRun(Report(options:settings,result:oldReport.result),m.project,name:"Legacy")
+        let reopenedLegacy = try JSONDecoder().decode(ClusterRun.self,from:JSONEncoder().encode(legacy))
+        guard reopenedLegacy.options.metaMode == .fast, oldReport.result.backend == "cytorhytm-online-som-average-v1",
+              oldReport.result.model != first.result.model else { throw Failure("Legacy FlowSOM compatibility") }
+        try verifyResultStore(m.project,m.frame!)
         var linkedDoc = m.project
         var currentMap = run
         currentMap.exclusions = linkedDoc.exclusions
@@ -176,7 +189,7 @@ enum MapSmoke {
         guard replacement.normalized == full else {throw Failure("Stale coordinates after extent change")}
         print("Population coordinate reuse, highlights, refit and extent changes OK")
         m.recut(4); try ready()
-        guard m.trainingBridge.ticket() == token, m.project.cluster?.options.k == 4,
+        guard m.trainingBridge.ticket() == token, m.project.cluster?.options.k == 4, m.project.cluster?.options.metaMode == .standard,
               m.project.cluster?.result.nodes == first.result.nodes,
               m.project.cluster?.result.distances == first.result.distances else {throw Failure("Warm recut")}
         m.cancelTraining()
@@ -314,6 +327,101 @@ enum MapSmoke {
             throw Failure("Removing a parent hid its saved UMAP")
         }
         print("Saved results preserved across gate edits and deletion, cleaning, compensation, reruns, undo, reopen and CSV export")
+        m.navigate(.gating); try ready()
+        m.savedURL = saved
+        let snapshot = m.project
+        guard m.save(inBackground:true), m.savingProject else {throw Failure("Background save did not start")}
+        try ready()
+        guard !m.savingProject, !m.dirty else {throw Failure("Save did not commit")}
+        m.newProject()
+        m.open(saved); try ready()
+        guard m.project == snapshot, m.savedURL == saved, !m.dirty else {throw Failure("Workspace reopen")}
+        let transfer = try snapshot.package(in:folder,name:"Workspace")
+        m.open(transfer.appendingPathComponent("Project.cytorhytm")); try ready()
+        guard m.project == snapshot, m.savedURL == nil, m.dirty else {throw Failure("Package must open as a copy")}
+        print("Workspace background save, full reopen and portable copy OK")
+    }
+
+    private static func verifyResultStore(_ original:Project, _ frame:Frame) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:root) }
+        let project = root.appendingPathComponent("Analysis.cytorhytm")
+        let local = ResultStore(root:root.appendingPathComponent("persistent"))
+        let destination = ResultStore(root:root.appendingPathComponent("second-mac"))
+        var doc = original
+        guard let run = doc.cluster, let assignments = run.result.assignments, let map = doc.embeddings?.first
+        else {throw Failure("Missing test results")}
+        let gate = try run.membership("Frozen",groups:[0],doc:doc,frame:frame)
+        doc.gates.append(gate)
+        doc.gates.append(Gate(id:"Child",parent:"Frozen",kind:"rangeX",x:doc.x,y:doc.y,bounds:[0,1]))
+        doc.focus = "Child"
+        let inline = try JSONEncoder().encode(doc)
+        try inline.write(to:project)
+        guard try Project.open(project,store:local) == doc else {throw Failure("Legacy inline project")}
+        try doc.save(project,store:local)
+        let small = try Data(contentsOf:project)
+        guard small.count < assignments.count, try Project.open(project,store:local) == doc else {
+            throw Failure("Embedded data or failed restoration")
+        }
+        let inventory = try fm.contentsOfDirectory(atPath:local.root.path).filter({$0.hasSuffix(".bin")})
+        let copy = root.appendingPathComponent("Copy.cytorhytm")
+        try doc.save(copy,store:local)
+        guard try fm.contentsOfDirectory(atPath:local.root.path).filter({$0.hasSuffix(".bin")}).sorted() == inventory.sorted()
+        else {throw Failure("Duplicate result files")}
+        let usage = try local.inventory(active:[],cacheRoot:nil)
+        guard usage.rows.count == 2,
+              usage.rows.allSatisfy({$0.found && $0.maps == doc.embeddings?.count && $0.clusters == doc.clusterRuns?.count}),
+              usage.protected == (try doc.activeResultIDs()),
+              usage.removable(Set(usage.rows.map(\.id))).isEmpty
+        else {throw Failure("Incorrect UMAP or cluster references")}
+        let disposable = root.appendingPathComponent("cache")
+        try fm.createDirectory(at:disposable,withIntermediateDirectories:false)
+        try Data([1]).write(to:disposable.appendingPathComponent("old.plot"))
+        ReopenCache(project,workspace:root,root:disposable)!.trim(budget:0)
+        guard try fm.contentsOfDirectory(atPath:disposable.path).isEmpty,
+              try Project.open(copy,store:local) == doc else {throw Failure("Cache eviction reached results")}
+        let package = try doc.package(in:root,name:"Transfer")
+        let bundled = package.appendingPathComponent("Project.cytorhytm")
+        let results = package.appendingPathComponent("Results")
+        guard try fm.contentsOfDirectory(atPath:results.path).sorted() == inventory.sorted(),
+              try fm.contentsOfDirectory(atPath:package.path).sorted() == ["Project.cytorhytm","Results"]
+        else {throw Failure("Incomplete package or unexpected FCS")}
+        do {
+            _ = try Project.open(project,store:destination)
+            throw Failure("A second Mac opened an unaccompanied manifest")
+        } catch is ResultStore.Unavailable {}
+        let partial = try Project.loadProject(project,store:destination,allowIncomplete:true)
+        guard partial.incomplete, partial.project.cluster == nil, partial.project.embeddingIndex == nil,
+              partial.project.gates == original.gates, partial.project.focus == "All",
+              try Data(contentsOf:project) == small else {throw Failure("Unsafe partial recovery")}
+        let imported = try Project.loadProject(bundled,store:destination)
+        guard imported.portable, imported.project == doc, try Project.open(project,store:destination) == doc
+        else {throw Failure("Portable results failed to install")}
+        let ref = ResultStore.Reference(assignments)
+        let file = local.root.appendingPathComponent(ref.sha256 + ".bin")
+        var damaged = assignments
+        damaged[0] ^= 1
+        try damaged.write(to:file,options:.atomic)
+        do {
+            _ = try Project.open(project,store:local)
+            throw Failure("Corrupt assignments accepted")
+        } catch is ResultStore.Unavailable {}
+        let kept = try Project.loadProject(project,store:local,allowIncomplete:true)
+        guard kept.incomplete, kept.project.cluster == nil, kept.project.embeddings?.first == map,
+              try Project.loadProject(project,store:local,recovery:results).project == doc
+        else {throw Failure("Selective recovery or repair failed")}
+        let blocked = ResultStore(root:project)
+        do {
+            try doc.save(project,store:blocked)
+            throw Failure("Unexpected write to invalid results destination")
+        } catch is CocoaError {}
+        guard try Data(contentsOf:project) == small, try Project.open(copy,store:local) == doc else {
+            throw Failure("Failed save damaged previous results")
+        }
+        print("Project bytes",inline.count,"→",small.count,"protected files",inventory.count,
+              "deduplication, migration, recovery, atomic save and cache isolation OK")
     }
 
     private static func checkChanges(_ m:Workspace,_ settings:AnalysisOptions,_ saved:URL,
