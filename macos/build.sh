@@ -43,7 +43,10 @@ if [[ "$mode" = --release ]]; then
   # Sign the embedded Python extensions before signing the enclosing app.
   while IFS= read -r -d '' binary; do
     codesign "${signing[@]}" "$binary"
-  done < <(find "$out/Resources/CytoEngine" -type f \( -name '*.dylib' -o -name '*.so' -o -name CytoEngine \) -print0)
+  done < <(find "$out/Resources/CytoEngine" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+  # llvmlite changes the protection of anonymous memory without MAP_JIT.
+  # Only the external UMAP worker needs this exception, never the GUI or libraries.
+  codesign "${signing[@]}" --entitlements macos/CytoEngine.entitlements "$out/Resources/CytoEngine/CytoEngine"
   codesign "${signing[@]}" "$stage/$name.app"
 else
   codesign --force --deep -s - "$stage/$name.app"

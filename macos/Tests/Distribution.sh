@@ -55,4 +55,6 @@ done
 python3 macos/check-compatibility.py "$app"
 python=.cytorhytm/bundle-env/bin/python
 "$python" examples/make_workbench.py "$stage/tubes"
-"$python" -m tests.check_umap "$app/Contents/Resources/CytoEngine/CytoEngine" already 100000 "$stage"/tubes/*.fcs
+# Exercise LLVM in the signed worker without reading or populating a user's cache.
+mkdir "$stage/test-home"
+HOME="$stage/test-home" "$python" -m tests.check_umap "$app/Contents/Resources/CytoEngine/CytoEngine" already 100000 "$stage"/tubes/*.fcs
