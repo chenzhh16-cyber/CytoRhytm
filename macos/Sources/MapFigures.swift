@@ -39,6 +39,7 @@ extension Workspace {
         let sampleKeys = project.legendSlots(run,filter)
         var f = Figure(project,filter.tube ?? run.options.indices[0])
         f.map = MapSource(run:run.id,filter:filter,cluster:cluster?.id,groups:groups,legendSlots:slots ?? sampleKeys)
+        f.map?.hasNamedGroups = cluster?.groupAnnotations != nil
         return f
     }
     func currentMapFigure() throws -> (Figure,BoardTile) {

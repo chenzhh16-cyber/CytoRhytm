@@ -153,6 +153,21 @@ enum MapSmoke {
         m.assignSampleGroup("",to:[0,1]); try ready()
         guard m.project.sampleGroups == nil, m.project.wspGroups == doc.wspGroups,
               m.project.groupPalette["Model"] == 0xCA4521 else {throw Failure("Empty or WSP groups")}
+        let colors = m.project.groupPalette
+        m.assignSampleGroup("Control",to:[0]); try ready()
+        let order = m.project.orderedGroups
+        guard !m.renameSampleGroup("Control",to:" Model "),
+              m.renameSampleGroup("Control",to:" Z 对照 ") else {throw Failure("Rename group")}
+        try ready()
+        try m.project.save(saved)
+        let renamed = try Project.open(saved)
+        guard renamed.groupNames == ["Z 对照",""], renamed.groupPalette["Z 对照"] == colors["Control"],
+              renamed.orderedGroups == order.map({$0 == "Control" ? "Z 对照" : $0}),
+              renamed.comparisonNames(["Model","Z 对照"]) == ["Z 对照","Model"],
+              renamed.wspGroups == doc.wspGroups else {throw Failure("Renamed group persistence")}
+        guard m.renameSampleGroup("Z 对照",to:"Control") else {throw Failure("Restore group")}
+        try ready()
+        m.assignSampleGroup("",to:[0]); try ready()
         m.setGroupColor(nil,for:"Empty"); try ready()
         guard m.project.groupPalette["Empty"] == nil else {throw Failure("Delete empty group")}
         print("Legacy project, group edit, legend, brush, CSV, layout, cache, historical map and gate protection OK")
@@ -166,6 +181,13 @@ enum MapSmoke {
         else {throw Failure("Full parent assignments")}
         guard first.options.metaMode == .standard, first.result.backend == "cytorhytm-online-som-consensus-v1"
         else {throw Failure("Default FlowSOM mode")}
+        m.annotateGroup(first.id,0,"  示例  ")
+        try m.project.save(saved)
+        let annotated = try Project.open(saved)
+        guard annotated.cluster?.displayGroup(0) == "M1 · 示例", annotated.cluster?.displayGroup(1) == "M2",
+              annotated.cluster?.report == first.report else {throw Failure("Saved FlowSOM annotation")}
+        m.annotateGroup(first.id,0," ")
+        guard m.project.cluster == first else {throw Failure("Clear FlowSOM annotation")}
         var fast = first.options
         fast.metaMode = .fast
         guard ExplorePlan(m.project,fast,nil,reuse:true).clusters == .train else {throw Failure("Stale grid on mode switch")}

@@ -22,7 +22,7 @@ private struct DifferentialInput: Encodable, Equatable {
         residual = run.residual
         adjusted = run.residual != nil
         let groups = doc.groupNames
-        let names = Set(run.options.indices.map { groups[$0] }.filter { !$0.isEmpty }).sorted()
+        let names = doc.comparisonNames(Set(run.options.indices.map { groups[$0] }))
         tubes = run.result.rows.map { row in
             let sha = doc.fingerprints[row.index]
             let slot = names.firstIndex(of:groups[row.index])

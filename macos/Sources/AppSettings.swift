@@ -19,6 +19,9 @@ enum InterfaceAppearance: String {
 struct AppSettings: View {
     @ObservedObject var m:Workspace
     @ObservedObject var updates:GitHubUpdates
+    let mcp:MCPService
+    enum Section { case general, mcp, algorithms }
+    @State private var section:Section = .general
     @AppStorage(InterfaceAppearance.preferenceKey) private var appearance = InterfaceAppearance.system
     @State private var query = ""
 
@@ -124,12 +127,20 @@ struct AppSettings: View {
         VStack(spacing:0) {
             repository.padding(.horizontal,24).padding(.vertical,17).background(Theme.surface)
             Divider()
+            Picker(m.tr("Settings","设置"),selection:$section) {
+                Text(m.tr("General","常规")).tag(Section.general)
+                Text(m.tr("MCP Connection","MCP 连接")).tag(Section.mcp)
+                Text(m.tr("Algorithms","算法")).tag(Section.algorithms)
+            }.labelsHidden().pickerStyle(.segmented).frame(maxWidth:390).padding(.top,16)
             ScrollView {
-                VStack(alignment:.leading,spacing:19) {
-                    general
-                    algorithms
+                Group {
+                    switch section {
+                    case .general: general
+                    case .mcp: MCPSettings(m:m,service:mcp)
+                    case .algorithms: algorithms
+                    }
                 }.padding(.horizontal,24).padding(.top,17).padding(.bottom,24)
-            }
+            }.id(section)
             Divider()
             Text(m.tr("Built on open science. Shared with those who respect it.",
                       "源于开放科学，与尊重开放科学的人共享。"))

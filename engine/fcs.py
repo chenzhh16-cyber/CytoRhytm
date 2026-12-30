@@ -601,6 +601,9 @@ def _blocks(stream, f, digest, layout):
     """Small float32 panels and FlowIO's eager fallback for other layouts."""
     rows = max(1, (4 << 20) // (8 * f.channel_count))
     if layout is None:
+        if f.version in ("2.0", "3.2"):
+            yield from f.blocks(stream, digest)
+            return
         f = _flow(stream, False)
         if len(f.events) != f.channel_count * f.event_count:
             raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
@@ -631,7 +634,7 @@ def event_matrices(stream, f, channels, step, digest, preload=(), snapshot=None)
     size = f.event_count * f.channel_count * 8
     if size > f.file_size * 8:
         raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
-    layout = _float_layout(f)
+    layout = f.float_layout if f.version in ("2.0", "3.2") else _float_layout(f)
     if layout is not None and size // 2 >= LAZY_BYTES:
         scales = {i: (channels[i], step if i == f.time_index else None) for i in changed}
         return _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot)
@@ -714,14 +717,20 @@ def _processing_hint(filename, text, channels):
 def _read(path: Path, preload, workspace, expected):
     with path.open("rb", buffering=0) as stream:
         header = stream.read(58)
-        if len(header) < 58 or header[:6] not in (b"FCS3.0", b"FCS3.1"):
-            raise AnalysisError("需要 FCS 3.0 或 3.1 单数据集文件")
+        if len(header) < 58 or header[:6] not in (b"FCS3.0", b"FCS3.1", b"FCS2.0", b"FCS3.2"):
+            raise AnalysisError("需要 FCS 2.0、3.0、3.1 或 3.2 单数据集文件")
         if header[10:18].strip() and int(header[10:18]) < 58:
             raise AnalysisError("TEXT 起始位置无效")
         before = os.fstat(stream.fileno())
-        f = _flow(stream, True)
-        if f.text["mode"].upper() != "L" or f.data_type.upper() not in ("F", "D", "I"):
-            raise AnalysisError("仅支持列表模式的 F、D、I 数据")
+        review = None
+        if header[:6] in (b"FCS2.0", b"FCS3.2"):
+            from .fcs_compat import parse
+            f = parse(stream, header, before.st_size)
+            review = f.review
+        else:
+            f = _flow(stream, True)
+            if f.text["mode"].upper() != "L" or f.data_type.upper() not in ("F", "D", "I"):
+                raise AnalysisError("仅支持列表模式的 F、D、I 数据")
         if f.channel_count < 1 or f.event_count < 0:
             raise AnalysisError("数据区大小与 $TOT 或 $PAR 不符")
         channels = _channels(f)
@@ -741,7 +750,7 @@ def _read(path: Path, preload, workspace, expected):
             snapshot.publish(raw._source, fingerprint)
     spill = {k: f.text[k] for k in ("spillover", "spill") if k in f.text}
     return Sample(path.name, fingerprint, f.version, channels, step, spill, raw, acquired,
-                  _processing_hint(path.name, f.text, channels))
+                  review or _processing_hint(path.name, f.text, channels))
 
 
 def read_sample(path, *, preload=(), workspace=None, expected=None):
@@ -803,7 +812,9 @@ def align(samples):
         markers = {}
         for c in s.channels:
             key = c.marker.casefold()
-            if key and key in markers and len(samples) > 1:
+            # 3.2 features can share an analyte or a multi-word field label.
+            # Still require unique PnN and an exact marker/unit match per PnN.
+            if key and key in markers and len(samples) > 1 and s.version != "3.2":
                 conflicts.append(f"{s.name} 标记物 {c.marker} 重名，列 {markers[key]} 和 {c.number}")
             markers[key] = c.number
         for name, ref in expected.items():

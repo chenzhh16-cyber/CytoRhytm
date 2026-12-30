@@ -126,9 +126,51 @@ struct NavigationRail: View {
     @State private var searching = false
     @State private var search = ""
     @State private var hoveredGate: String?
+    @State private var targetedGroup:String?
+    private var sortMenu: some View {
+        Menu {
+            Picker(m.tr("Sort by","排序方式"),selection:$m.tubeSort.field) {
+                Text(m.tr("Sample name","样本名称")).tag(SampleTableSort.Field.name)
+                Text(m.tr("Group","分组")).tag(SampleTableSort.Field.group)
+                Text(m.tr("Import order","导入顺序")).tag(SampleTableSort.Field.imported)
+            }.pickerStyle(.inline)
+            Divider()
+            Picker(m.tr("Direction","顺序"),selection:$m.tubeSort.order) {
+                Text(m.tr("Ascending","升序")).tag(SortOrder.forward)
+                Text(m.tr("Descending","降序")).tag(SortOrder.reverse)
+            }.pickerStyle(.inline)
+        } label: {
+            HStack(spacing:4) {
+                Image(systemName:m.tubeSort.order == .forward ? "arrow.up" : "arrow.down")
+                Text(m.tubeSort.field == .group ? m.tr("Group","分组") :
+                     m.tubeSort.field == .imported ? m.tr("Import","导入") : m.tr("Name","名称"))
+            }.font(.system(size:12))
+        }.quietMenu().fixedSize().help(m.tr("Sort samples","样本排序"))
+    }
+    private var groupTargets:some View {
+        let groups = m.project.orderedGroups, palette = m.project.groupPalette
+        return ScrollView(.horizontal) {
+            HStack(spacing:6) {
+                ForEach(groups + [""],id:\.self) { group in
+                    HStack(spacing:5) {
+                        Circle().fill(Color(plotRGB:palette[group]!)).frame(width:8,height:8)
+                        Text(verbatim:m.groupLabel(group)).font(.system(size:12)).fixedSize()
+                    }.padding(.horizontal,9).frame(height:26)
+                        .background(targetedGroup == group ? Theme.pale : Theme.surface,in:Capsule())
+                        .overlay(Capsule().strokeBorder(targetedGroup == group ? Theme.green : Theme.border))
+                        .contentShape(Capsule())
+                        .dropDestination(for:SampleDrag.self) { items,_ in m.moveSamples(items,to:group) }
+                        isTargeted: { over in
+                            if over {targetedGroup = group} else if targetedGroup == group {targetedGroup = nil}
+                        }
+                        .help(m.tr("Drag a sample here to change its group","将样本拖到此处更改分组"))
+                }
+            }.padding(.horizontal,12)
+        }.frame(height:32)
+    }
     private var matches: [Int] {
         let key = search.trimmingCharacters(in:.whitespacesAndNewlines)
-        return f.samples.indices.filter { key.isEmpty || f.samples[$0].label.localizedCaseInsensitiveContains(key)
+        return m.tubeOrder.filter { key.isEmpty || f.samples[$0].label.localizedCaseInsensitiveContains(key)
             || m.project.sampleGroups?[f.samples[$0].sha]?.localizedCaseInsensitiveContains(key) == true
             || URL(fileURLWithPath:f.samples[$0].file).lastPathComponent.localizedCaseInsensitiveContains(key) }
     }
@@ -138,7 +180,8 @@ struct NavigationRail: View {
                 Text(m.tr("Samples","样本")).sectionHeading()
                 Text(f.samples.count.formatted()).supporting().monospacedDigit()
                 if let batch = m.batch { ProgressView(value:Double(batch.next),total:Double(batch.urls.count)).frame(width:56) }
-                Spacer()
+                Spacer(minLength:0)
+                sortMenu
                 Button {
                     searching.toggle()
                     if !searching { search = "" }
@@ -154,6 +197,7 @@ struct NavigationRail: View {
                     .padding(.horizontal,12).padding(.top,4)
                     .onExitCommand {search = ""; searching = false}
             }
+            if !m.project.orderedGroups.isEmpty {groupTargets}
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing:1) {
@@ -188,17 +232,25 @@ struct NavigationRail: View {
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain).id(i).help(sample.file)
                                 .contextMenu {
+                                    if !m.project.orderedGroups.isEmpty {
+                                        Menu(m.tr("Move to group","移到分组")) {
+                                            ForEach(m.project.orderedGroups + [""],id:\.self) { group in
+                                                Button(m.groupLabel(group)) {m.assignSampleGroup(group,to:[i])}
+                                            }
+                                        }.disabled(m.importing || m.busy != nil)
+                                    }
                                     Button(m.project.strategy(i) == nil ? m.tr("Use independent gates","仅此管独立圈门") :
                                                m.tr("Rejoin shared gates","恢复共享门树")) { m.toggleStrategy(for:i) }
                                     Button(m.tr("Add to Layout","加入排图")) {m.pin(i)}
                                         .disabled(!m.project.hasPopulation(m.project.focus,in:i))
                                 }
-                                .draggable(URL(fileURLWithPath:m.project.paths[i]))
+                                .draggable(RailDrag(fingerprint:sample.sha,url:URL(fileURLWithPath:m.project.paths[i])))
                         }
                     }.padding(11)
                 }
                 .onAppear { proxy.scrollTo(m.project.selected) }
                 .onChange(of:m.project.selected) { _,i in proxy.scrollTo(i) }
+                .onChange(of:m.tubeSort) { _,_ in proxy.scrollTo(m.project.selected) }
             }
         }
     }
@@ -295,7 +347,8 @@ struct NavigationRail: View {
     var body: some View {
         GeometryReader { geo in
             let available = max(1,geo.size.height-13)
-            let h = min(available-163,max(searching ? 139 : 102,available*fraction))
+            let minimum:CGFloat = (searching ? 139 : 102) + (m.project.orderedGroups.isEmpty ? 0 : 36)
+            let h = min(available-163,max(minimum,available*fraction))
             VStack(spacing:0) {
                 sampleList.frame(height:h)
                 Rectangle().fill(Theme.border).frame(height:1).padding(.horizontal,20)

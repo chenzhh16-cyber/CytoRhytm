@@ -1,5 +1,5 @@
 // Strict double-precision online SOM. Sampling and the order of updates are
-// owned by NumPy. Never change the winner on a tie or fuse operations.
+// owned by NumPy. Use explicit fused operations only on the R-compatible path.
 #include <stddef.h>
 #include <stdint.h>
 #include <float.h>
@@ -11,7 +11,8 @@ int som_steps_v2(const float *values, size_t n, size_t d, double *codes,
               size_t side, const int64_t *rows, size_t count,
               size_t first, size_t steps, size_t start_radius, double *schedule) {
     if (side < 2 || side > 20 || !d || d > 1024 || start_radius > side ||
-        !steps || first > steps || count > steps-first ||
+        !steps || first > steps ||
+        (count > steps-first && !(schedule && first == steps && count == 1)) ||
         (schedule && !(schedule[0] >= 0 && schedule[0] <= side))) return 0;
     size_t nodes = side * side;
     // SIMD lanes span independent nodes, keeping each distance's original
@@ -44,19 +45,19 @@ int som_steps_v2(const float *values, size_t n, size_t d, double *codes,
             const double *c = columns + k*nodes;
             for (size_t a = 0; a < nodes; ++a) {
                 double diff = (double)v[k] - c[a];
-                distances[a] += diff * diff;
+                distances[a] = schedule ? fma(diff,diff,distances[a]) : distances[a]+diff*diff;
             }
         }
         for (size_t a = 0; a < nodes; ++a) {
-            double dist = distances[a];
+            double dist = schedule ? sqrt(distances[a]) : distances[a];
             if (dist < best) {
                 second = best;
                 best = dist;
                 winner = a;
             } else if (dist < second) second = dist;
         }
-        // SciPy resolves ambiguous comparisons, including exact ties.
-        if (!isfinite(best) || second-best <= 16.0*d*DBL_EPSILON*best) goto fallback;
+        // The standard path compares rounded distances in prototype order.
+        if (!isfinite(best) || (!schedule && second-best <= 16.0*d*DBL_EPSILON*best)) goto fallback;
         size_t x = winner / side, y = winner % side;
         size_t left = y > radius ? y-radius : 0;
         size_t right = y+radius < side ? y+radius+1 : side;
@@ -71,7 +72,7 @@ int som_steps_v2(const float *values, size_t n, size_t d, double *codes,
             double *c = columns+k*nodes;
             for (size_t a = x > radius ? x-radius : 0; a <= x+radius && a < side; ++a)
                 for (size_t b = a*side+left; b < a*side+right; ++b)
-                    c[b] += rate * ((double)v[k] - c[b]);
+                    c[b] = schedule ? fma(rate, (double)v[k] - c[b], c[b]) : c[b] + rate*((double)v[k] - c[b]);
         }
     }
     for (size_t a = 0; a < nodes; ++a)
@@ -169,6 +170,44 @@ int uniform_counts(const double *values, size_t n, const double *edges,
         if (x < edges[j]) --j;
         if (j < bins - 1 && x >= edges[j+1]) ++j;
         ++counts[j];
+    }
+    return 1;
+}
+
+// Match the arm64 R FlowSOM reduction order. Revisit every prototype only
+// for ambiguous rows (-1). Equal rounded distances keep the first winner.
+static double som_distance(const float *row, const double *code, size_t d) {
+    double sum = 0;
+    for (size_t j = 0; j < d; ++j) {
+        double diff = (double)row[j] - code[j];
+        sum = fma(diff, diff, sum);
+    }
+    return sqrt(sum);
+}
+
+int som_resolve(const float *x, size_t n, size_t d, const double *codes,
+                size_t k, int32_t *ids, double *out) {
+    if (!d || !k || k > INT32_MAX || n > SIZE_MAX/d || k > SIZE_MAX/d) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float *row = x + i*d;
+        int32_t node = ids[i];
+        if (node == -1) {
+            double best = INFINITY;
+            for (size_t a = 0; a < k; ++a) {
+                double dist = som_distance(row, codes + a*d, d);
+                if (dist < best) {
+                    best = dist;
+                    node = (int32_t)a;
+                }
+            }
+            if (node < 0) return 0;
+            ids[i] = node;
+            if (out) out[i] = best;
+        } else if (node < 0 || (size_t)node >= k) {
+            return 0;
+        } else if (out) {
+            out[i] = som_distance(row, codes + (size_t)node*d, d);
+        }
     }
     return 1;
 }

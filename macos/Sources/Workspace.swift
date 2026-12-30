@@ -112,6 +112,8 @@ final class Workspace: ObservableObject {
                 case "spectral": title = tr("Spectral · matrix skipped","光谱数据 · 跳过矩阵")
                 case "disabled": title = tr("Disabled by FCS","文件标记不补偿")
                 case "invalid": title = tr("Invalid matrix · skipped","矩阵异常 · 未应用")
+                case "legacy": title = tr("Legacy compensation · skipped","旧版补偿 · 未自动应用")
+                case "unscaled": title = tr("Missing scale · check values","缺少放大参数 · 请核对读数")
                 case "identity": title = tr("Identity matrix · skipped","单位矩阵 · 未应用")
                 default: title = tr("No embedded matrix","无内置矩阵")
                 }
@@ -196,6 +198,23 @@ final class Workspace: ObservableObject {
     #endif
     private lazy var raster = Raster()  // used on the analysis queue
     @Published private(set) var project = Project()
+    @Published var tubeSort = SampleTableSort(field:.name)
+    private struct TubeOrderKey:Equatable {
+        let sort:SampleTableSort
+        let paths, fingerprints:[String]
+        let groups:[String:String]?
+        let order:[String]?
+    }
+    private var sortedTubes:(TubeOrderKey,[Int])?
+    var tubeOrder:[Int] {
+        guard let frame else {return []}
+        let key = TubeOrderKey(sort:tubeSort,paths:project.paths,fingerprints:project.fingerprints,
+                               groups:project.sampleGroups,order:project.sampleGroupOrder)
+        if let (last,ids) = sortedTubes, key == last {return ids}
+        let ids = project.sampleRows(frame,sort:tubeSort).map(\.id)
+        if ids.count == project.paths.count {sortedTubes = (key,ids)}
+        return ids
+    }
     @Published private(set) var frame: Frame?
     @Published private(set) var image: CGImage?
     @Published private(set) var parentPreview: ParentPreview?
@@ -325,8 +344,12 @@ final class Workspace: ObservableObject {
     var tool: Tool { project.isHistogram ? .rangeX : planeTool }
     @Published var gateNaming: GateNaming?
     @Published private(set) var region = 0
-    var draggingPlot = false
-    @Published var polygon: [CGPoint] = []
+    var draggingPlot = false {
+        didSet { if !draggingPlot { scheduleAxisRefresh() } }
+    }
+    @Published var polygon: [CGPoint] = [] {
+        didSet { if polygon.isEmpty { scheduleAxisRefresh() } }
+    }
     @Published var draft: Gate?
     // Keep the proposed geometry separate from the committed tree and undo history.
     @Published private(set) var pendingMove: Gate?
@@ -644,6 +667,8 @@ final class Workspace: ObservableObject {
         source.paths = project.paths; source.fingerprints = project.fingerprints
         source.sampleGroups = project.sampleGroups
         source.sampleGroupColors = project.sampleGroupColors
+        source.sampleGroupOrder = project.sampleGroupOrder
+        source.comparisonOrder = project.comparisonOrder
         source.keepResults(from:project)
         source.keepLayouts(from:project)
         source.histogramMode = project.histogramMode
@@ -797,6 +822,8 @@ final class Workspace: ObservableObject {
             if previous.paths == project.paths {
                 previous.sampleGroups = project.sampleGroups
                 previous.sampleGroupColors = project.sampleGroupColors
+                previous.sampleGroupOrder = project.sampleGroupOrder
+                previous.comparisonOrder = project.comparisonOrder
                 previous.board = project.board
                 previous.keepLayouts(from:project)
                 previous.keepResults(from:project)
@@ -822,8 +849,9 @@ final class Workspace: ObservableObject {
         load(d)
     }
     func stepTube(_ offset: Int) {
-        guard canNavigate, project.paths.indices.contains(project.selected + offset) else { return }
-        choose(sample:project.selected + offset)
+        let ids = tubeOrder
+        guard canNavigate, let i = ids.firstIndex(of:project.selected), ids.indices.contains(i + offset) else { return }
+        choose(sample:ids[i + offset])
     }
     func setAxis(_ isX: Bool, _ name: String) {
         if deferChoice(isX ? .x : .y, { $0.setAxis(isX,name) }) {return}
@@ -1168,7 +1196,10 @@ final class Workspace: ObservableObject {
             // Keep the current plane fixed during streaming or an active edit.
             if let f = frame, project.fitGate != true, project.fullRange != true {
                 for (i,name) in [project.x,project.y].enumerated() where project.ranges?[name] == nil {
-                    if base.scales[name] != project.scales[name] || (name != base.x && name != base.y) ||
+                    if base.selected != project.selected || base.scales[name] != project.scales[name] ||
+                       base.ranges?[name] != nil || base.fullRange == true || base.fitGate == true ||
+                       (name != base.x && name != base.y) ||
+                       (added.tubeRanges?.contains(name) == true) != (f.axes[i].tubeRange == true) ||
                        added.autoLimits[name].map({ $0 != [f.axes[i].minimum,f.axes[i].maximum] }) == true {
                         frame?.needsAxisRefresh = true
                     }
@@ -1208,13 +1239,31 @@ final class Workspace: ObservableObject {
         if skipped > 0 {
             message += tr(" · Invalid matrix skipped in \(skipped) tubes"," · \(skipped) 管矩阵异常，未应用补偿")
         }
-        note = message
-        if frame?.needsAxisRefresh == true, task.next == task.urls.count, busy == nil,
-           !draggingPlot, gateNaming == nil, draft == nil, polygon.isEmpty, pendingMove == nil,
-           !mapOpen, gateProjection == nil {
-            load(project) { self.note = message }
+        if let added = frame?.samples.dropFirst(task.initial.paths.count) {
+            if added.contains(where: { $0.automatic == "unscaled" }) {
+                message += tr(" · Missing $PnE. Check channel values before analysis.",
+                              " · 部分通道缺少 $PnE，保留通道原值，请核对放大方式")
+            }
+            if project.mode == "auto" && added.contains(where: { $0.automatic == "legacy" }) {
+                message += tr(" · Legacy compensation skipped. Check file values.",
+                              " · 未自动应用旧版补偿，请核对文件读数")
+            }
         }
+        note = message
+        refreshImportedAxes()
         if !task.rejected.isEmpty { failure = task.rejected.joined(separator:"\n") }
+    }
+    // Finish processing mouse-up and any gate it creates before changing the plane.
+    private func scheduleAxisRefresh() {
+        guard frame?.needsAxisRefresh == true, !importing else {return}
+        DispatchQueue.main.async { [weak self] in self?.refreshImportedAxes() }
+    }
+    private func refreshImportedAxes() {
+        guard frame?.needsAxisRefresh == true, !importing, busy == nil,
+              !draggingPlot, gateNaming == nil, draft == nil, polygon.isEmpty,
+              pendingMove == nil, !mapOpen, gateProjection == nil else {return}
+        let message = note
+        load(project) { self.note = message }
     }
     func open(_ input: URL? = nil) {
         guard !managingStorage, !importing, busy == nil else { return }
@@ -1544,9 +1593,35 @@ extension Workspace {
         palette[key] = color
         var doc = project
         doc.sampleGroupColors = palette.isEmpty ? nil : palette
+        if color == nil {
+            doc.sampleGroupOrder?.removeAll{$0 == key}
+            doc.comparisonOrder?.removeAll{$0 == key}
+        }
         applySampleGroups(doc)
     }
-    func applySampleGroups(_ updated:Project) {
+    @discardableResult func moveGroup(_ group:String, to target:String) -> Bool {
+        guard busy == nil, !importing, group != target else {return false}
+        var order = project.orderedGroups
+        guard let from = order.firstIndex(of:group), let to = order.firstIndex(of:target) else {return false}
+        order.insert(order.remove(at:from),at:to)
+        project.sampleGroupOrder = order
+        return true
+    }
+    @discardableResult func renameSampleGroup(_ old:String,to new:String) -> Bool {
+        var next = project
+        let clean = new.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard busy == nil, !importing, next.renameGroup(old,to:clean) else {return false}
+        mapFilters = mapFilters.mapValues { value in
+            var filter = value
+            filter.replaceGroup(old,with:clean)
+            return filter
+        }
+        mapCache.removeAll()
+        populationCache.removeAll()
+        applySampleGroups(next,rename:(old,clean))
+        return true
+    }
+    func applySampleGroups(_ updated:Project,rename:(String,String)? = nil) {
         var doc = updated
         var pages = doc.pages, changed = false
         for p in pages.indices {
@@ -1565,7 +1640,11 @@ extension Workspace {
         if changed {doc.setPages(pages,active:doc.currentLayout.id)}
         project = doc
         if mapOpen,let index = doc.embeddingIndex {displayMap(index)}
-        if panel == .clusters, doc.cluster != nil {refreshPopulation()}
+        if panel == .clusters, doc.cluster != nil {
+            refreshPopulation { f in
+                if let rename, f.sampleGroup == rename.0 {f.sampleGroup = rename.1}
+            }
+        }
         if panel == .layout {refreshLayout()}
     }
     func filterMap(_ update: (inout MapFilter) -> Void) {
@@ -2307,6 +2386,20 @@ extension Workspace {
         guard busy == nil, let run = project.cluster, run.id == id,
               settings.valid(for:run.options), let i = project.clusterRuns?.firstIndex(where:{$0.id == id}) else {return}
         project.clusterRuns?[i].heatmapSettings = settings == HeatmapSettings() ? nil : settings
+    }
+    func annotateGroup(_ id:UUID, _ index:Int, _ text:String) {
+        var next = project
+        guard !importing, busy == nil, next.cluster?.id == id, let a = next.clusterRuns?.firstIndex(where:{$0.id == id}),
+              next.clusterRuns?[a].annotate(index,text) == true else {return}
+        var list = next.pages
+        for p in list.indices {
+            for i in list[p].figures.indices where list[p].figures[i].map?.cluster == id {
+                list[p].figures[i].map?.hasNamedGroups = next.cluster?.groupAnnotations != nil
+            }
+        }
+        if list != next.pages {next.setPages(list,active:next.currentLayout.id)}
+        project = next
+        if panel == .layout {refreshLayout()}
     }
     func renameClustering(_ text:String) {
         guard let run = project.cluster, let i = project.clusterRuns?.firstIndex(where:{$0.id == run.id}) else {return}

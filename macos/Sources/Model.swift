@@ -256,6 +256,20 @@ struct ClusterRun: Identifiable, Codable, Equatable {
     let tubeModes: [String:String]?
     var exclusions:[String:AcquisitionFilter]?
     var heatmapSettings:HeatmapSettings?
+    var groupAnnotations:[Int:String]?
+    func displayGroup(_ index:Int) -> String {
+        let code = options.group(index)
+        guard options.isSOM, let label = groupAnnotations?[index]?.trimmingCharacters(in:.whitespacesAndNewlines), !label.isEmpty else {return code}
+        return code + " · " + label
+    }
+    mutating func annotate(_ index:Int, _ label:String) -> Bool {
+        let text = label.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard options.isSOM, (0..<options.k).contains(index), text.rangeOfCharacter(from:.controlCharacters) == nil else {return false}
+        var values = groupAnnotations ?? [:]
+        values[index] = text.isEmpty ? nil : text
+        groupAnnotations = values.isEmpty ? nil : values
+        return true
+    }
     var heatmap:HeatmapSettings {heatmapSettings ?? HeatmapSettings()}
     var options: AnalysisOptions {
         // Stored runs predating consensus always used the fast trainer.
@@ -537,7 +551,8 @@ struct GateAxes:Codable,Equatable {
 struct MapSource:Codable,Hashable {
     var gateOnly:Bool?
     let run:UUID
-    let filter:MapFilter
+    var filter:MapFilter
+    var hasNamedGroups:Bool?
     let cluster:UUID?
     // nil for UMAP, non-nil for the matched-event view in Population Results.
     let groups:Set<Int>?
@@ -692,6 +707,8 @@ struct Project: Codable, Equatable {
     // Named groups survive when the last sample moves out. Legacy projects
     // have only fingerprint assignments and keep their original palette.
     var sampleGroupColors: [String:UInt32]?
+    var sampleGroupOrder: [String]?
+    var comparisonOrder:[String]?
     var groupNames:[String] { fingerprints.map { sampleGroups?[$0] ?? "" } }
     mutating func setGroup(_ name:String, for indices:Set<Int>) {
         let clean = name.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -1071,6 +1088,7 @@ struct Domain: Codable {
     let ticks: [Tick]
     var minorTicks: [Double]?
     var rail: [Double]?
+    var tubeRange: Bool?
     func value(_ fraction: Double) -> Double { low + fraction * (high-low) }
     func fraction(_ value: Double) -> Double { (value-low)/(high-low) }
 }

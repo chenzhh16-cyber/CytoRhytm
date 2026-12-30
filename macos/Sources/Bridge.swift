@@ -258,7 +258,7 @@ final class Bridge {
         inputDoc.biologicalIDs = nil
         inputDoc.figures = nil
         inputDoc.layoutPages = nil; inputDoc.selectedLayout = nil
-        inputDoc.sampleGroups = nil; inputDoc.sampleGroupColors = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
+        inputDoc.sampleGroupOrder = nil; inputDoc.sampleGroups = nil; inputDoc.sampleGroupColors = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil
         // Layouts and run history live in the document. Send only the active gate definitions.
         if inputDoc.schema >= 4 { inputDoc.schema = 3 }
         let prototype = analysis?.sourceID.flatMap { id in doc.clusterRuns?.first{$0.id == id}?.result.model }
@@ -313,6 +313,7 @@ final class Bridge {
     struct Appended: Decodable {
         let samples: [Sample]
         let autoLimits: [String:[Double]]
+        let tubeRanges: [String]?
     }
     func extendPanel(_ doc: Project, _ token: Int) throws -> Appended {
         let result = try JSONDecoder().decode(Appended.self,from:send("appendBatch",doc,token))

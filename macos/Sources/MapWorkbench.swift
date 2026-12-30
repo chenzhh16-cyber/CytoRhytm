@@ -394,7 +394,7 @@ struct MapResults: View {
                     ForEach(order,id:\.self) { id in
                         let count = map.groupCounts[id] ?? 0
                         GridRow {
-                            Text(id == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.options.group(id-1) ?? "C\(id)")
+                            Text(id == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.displayGroup(id-1) ?? "C\(id)")
                             Text(count.formatted())
                             Text(n == 0 ? "—" : percent(Double(count)*100/Double(n)))
                             Text(percent(Double(count)*100/Double(map.groupTotals[id]!)))
@@ -445,7 +445,7 @@ struct ClusterLegend: View {
                 let c = map.filter.legendColor(LinkedMap.clusterColor(i),cluster:i)
                 HStack(spacing:4) {
                     Circle().fill(Color(red:Double(c >> 16)/255,green:Double(c >> 8 & 255)/255,blue:Double(c & 255)/255)).frame(width:9,height:9)
-                    Text(i == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.options.group(i-1) ?? "C\(i)")
+                    Text(i == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.displayGroup(i-1) ?? "C\(i)")
                 }
             }
         }.font(.system(size:12))

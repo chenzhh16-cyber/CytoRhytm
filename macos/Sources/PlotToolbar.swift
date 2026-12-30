@@ -5,6 +5,13 @@ private struct OffscreenEvents: View {
     let frame: Frame
     var body: some View {
         let outside = frame.outsideCount(histogram:m.project.isHistogram)
+        let local = frame.axes.prefix(m.project.isHistogram ? 1 : 2).enumerated()
+            .compactMap { $0.element.tubeRange == true ? ($0.offset == 0 ? "X" : "Y") : nil }.joined(separator:"/")
+        if !local.isEmpty {
+            Text(local + m.tr(" tube range"," 本管范围")).supporting().foregroundStyle(Theme.green)
+                .help(m.tr("The shared range would compress this tube. The indicated axes use this tube’s range.",
+                           "各管量程差异过大，标出的坐标轴已按本管自动显示。"))
+        }
         if outside > 0 {
             let count = outside.formatted()
             Text(m.tr("\(count) outside","图外 \(count) 个"))
@@ -41,7 +48,9 @@ struct PlotControls: View {
         }.quietMenu().fixedSize()
     }
     private var sample: some View {
-        HStack(spacing:5) {
+        let ids = m.tubeOrder
+        let position = ids.firstIndex(of:m.project.selected) ?? 0
+        return HStack(spacing:5) {
             Text(m.sample?.label ?? "").font(.system(size:19,weight:.semibold)).tracking(-0.3)
                 .truncationMode(.middle).help(m.sample?.file ?? "").frame(minWidth:52)
             HStack(spacing:0) {
@@ -50,8 +59,8 @@ struct PlotControls: View {
                     Button { m.stepTube(offset) } label: {
                         Image(systemName:offset < 0 ? "chevron.left" : "chevron.right").font(.system(size:11,weight:.medium))
                             .frame(width:25,height:30).contentShape(Rectangle())
-                    }.disabled(!m.project.paths.indices.contains(m.project.selected+offset))
-                        .help(label+"   \(m.project.selected+1) / \(m.project.paths.count)").accessibilityLabel(label)
+                    }.disabled(!ids.indices.contains(position+offset))
+                        .help(label+"   \(position+1) / \(m.project.paths.count)").accessibilityLabel(label)
                 }
             }.foregroundStyle(Theme.muted)
         }

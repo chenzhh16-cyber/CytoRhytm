@@ -82,6 +82,8 @@ p { color:var(--body); line-height:1.7; text-wrap:pretty }
 .actions { margin-top:1.95cqw; gap:1.8cqw; pointer-events:auto }
 .actions a { font-size:clamp(14px,1.51cqw,20px) }
 .actions .pill { min-height:clamp(40px,4.6cqw,60px); padding-inline:1.8cqw }
+.actions .more { display:flex; align-items:center; gap:4px; min-height:40px; font-weight:570; white-space:nowrap }
+.actions .more .icon { width:20px; height:20px }
 .platform { color:var(--body); margin-top:1.18cqw; font-size:clamp(12px,1.25cqw,16px) }
 b { margin-inline:4px }
 .scene { min-height:calc(100svh - var(--bar)); padding-block:clamp(68px,10vh,146px); display:grid; align-items:center }

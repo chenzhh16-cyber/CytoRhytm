@@ -13,7 +13,8 @@ Open the downloaded `.dmg`, drag **CytoRhytm** onto **Applications** in the same
 ## What it does
 
 - **Native macOS workbench (Swift + Metal)** — Hardware-accelerated scatter and density plots built for Apple silicon without Rosetta. Name gates immediately after drawing while other tubes recalculate in the background (click a tube with a clock icon to prioritize it).
-- **Multi-tube gating & compensation** — Open FCS 3.0/3.1 files, align detectors across tubes with different channel orders, draw shared or per-tube gates, and adjust compensation matrices.
+- **Multi-tube gating & compensation** — Open single-dataset list-mode FCS 2.0, 3.0, 3.1 and 3.2 files, align detectors across tubes with different channel orders, draw shared or per-tube gates, and adjust compensation matrices.
+- **Group names** — Rename sample groups without changing membership or colors. Add optional names to FlowSOM groups in figure legends while retaining the original IDs.
 - **Joint UMAP and clustering** — Fit a joint UMAP across multiple tubes with umap-learn and Adam, run **FlowSOM** or **K-means**, and brush any cluster or region to inspect the exact same events in original scatter/fluorescence channels.
 - **Statistics, layouts & cell cycle** — Saved frequency, mean, and median tables exported to multi-sheet **Excel (`.xlsx`)** or **CSV**, publication-ready **PNG** layouts, and exploratory DNA cell-cycle fitting.
 - **FlowJo `.wsp` import & Python CLI** — Read-only FlowJo workspace import (reporting unmatched files, unsupported gates, and count differences) plus a standalone [Python CLI](#command-line) sharing the same gating engine for scripted verification.
@@ -168,7 +169,8 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 ### 主要功能
 
 - **Apple 芯片原生工作台（Swift + Metal）** — 使用 Metal 绘制散点图与密度图，无需 Rosetta。画完门即可命名，当前管出图后可继续圈子门，其余样本在后台计算（点选带小钟的样本可优先计算）。
-- **多管圈门与补偿** — 读取 FCS 3.0/3.1 文件，按检测器名称自动对齐通道顺序，支持共用或单管独立门树，以及补偿矩阵微调。
+- **多管圈门与补偿** — 读取 FCS 2.0、3.0、3.1 和 3.2 单数据集列表模式文件，按检测器名称自动对齐通道顺序，支持共用或单管独立门树，以及补偿矩阵微调。
+- **分组与群名称** — 样本分组可改名并保留成员与颜色。FlowSOM 群可另加名称，导出图例保留原编号。
 - **联合 UMAP 与分群** — 用 umap-learn 和 Adam 对多管样本联合拟合 UMAP，支持 **FlowSOM** 与 **K-means** 分群，框选群体可联动回查原始通道表型。
 - **统计、排图与细胞周期** — 每次分析独立保存，改门后保留原结果，支持导出多表 **Excel（`.xlsx`）**、**CSV** 与 **PNG**，内置探索性 DNA 细胞周期拟合。
 - **FlowJo `.wsp` 导入与 Python 命令行** — 支持只读导入 FlowJo 工作区（自动列出未匹配样本、不支持的门及计数差异），并提供共用同一圈门引擎的 [Python CLI](#command-line) 方便批量复核。

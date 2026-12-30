@@ -502,9 +502,12 @@ class Session:
         @lru_cache(maxsize=128)
         def initial_axis(index, name, scale, _exclusions, _panel_size):
             col, valid = session.display_column(index, name, scale)
-            limits = session.panel_limits(index, name, scale)
-            return plot_axis(col, valid, scale, limits=limits,
+            limits, local = session.panel_limits(index, name, scale)
+            info = plot_axis(col, valid, scale, limits=limits,
                              root=session.masks[index]["All"] if limits is None else None)
+            if local:
+                info["tubeRange"] = True
+            return info
 
         self.columns = lookup
         self.initial_axis = initial_axis
@@ -544,17 +547,19 @@ class Session:
         return dict(zip(parts, np.split(values, cuts)))
 
     def panel_limits(self, index, name, scale):
-        """One common domain across tubes and gates, extended lazily on append."""
+        """Share domains across tubes unless a linear axis would flatten this tube."""
         sample = self.prepared[index].sample
         if sample.channels[sample.detectors.index(name)].role == "time":
             clock = self.prepared[index].time_axis
             if scale == "linear" and clock and "minimum" in clock:
-                return clock["minimum"], clock["maximum"]
-            return None
+                return (clock["minimum"], clock["maximum"]), False
+            return None, False
         if scale.startswith("wsp:"):
-            return None
+            return None, False
         key = name, scale
-        start, bounds = self.panel_axes.get(key, (0, None))
+        extents, bounds = self.panel_axes.get(key, ([], None))
+        start = len(extents)
+        additions = []
         transformed = self._signal_probes(start, name, scale)
         for i in range(start, len(self.prepared)):
             prepared = self.prepared[i]
@@ -621,15 +626,24 @@ class Session:
             scatter = scale == "linear" and prepared.sample.channels[channel].role in ("fsc", "ssc")
             extent = _tube_limits(col if valid is None else col[valid], scale, edges,
                                   scatter_support=supported if scatter else None)
+            additions.append(extent)
             if extent is not None:
                 bounds = extent if bounds is None else (min(bounds[0], extent[0]), max(bounds[1], extent[1]))
-        self.panel_axes[key] = len(self.prepared), bounds
+        extents.extend(additions)
+        self.panel_axes[key] = extents, bounds
         if bounds is None:
-            return None
+            return None, False
+        # Compare robust root ranges, never the current child gate. Keep the
+        # union cached so neither import order nor tube switching changes it.
+        own = extents[index]
+        local = (scale == "linear" and own is not None and
+                 bounds[1] - bounds[0] > 6 * (own[1] - own[0]))
+        if local:
+            bounds = own
         raw = transform_axis(np.array(bounds), scale, inverse=True)
         if np.isfinite(raw).all() and raw[1] > raw[0] and (scale != "log10" or raw[0] > 0):
-            return raw
-        return None
+            return raw, local
+        return None, False
 
     def compute(self, index, gates, exclusion=None, *, packed=False, previous=None, snapshot=None, axis_pool=None):
         def scale_name(rule):
@@ -1008,15 +1022,17 @@ class Session:
         focused = project["focus"]
         if command == "appendBatch":
             # Let the Mac refresh once at batch end only if this viewport grew.
-            auto = {}
+            auto, local_axes = {}, []
             if not project.get("fullRange") and not project.get("fitGate"):
                 for name in (project["x"], project["y"]):
                     if name and name not in project.get("ranges", {}):
-                        limits = self.panel_limits(selected, name, project["scales"].get(name, "linear"))
+                        limits, local = self.panel_limits(selected, name, project["scales"].get(name, "linear"))
+                        if local:
+                            local_axes.append(name)
                         if limits is not None:
                             auto[name] = list(limits)
             return dict(samples=[self.summary(i) for i in range(len(project["fingerprints"]), len(self.prepared))],
-                        autoLimits=auto)
+                        autoLimits=auto, tubeRanges=local_axes)
         if command == "append":
             return self.summary(len(self.prepared)-1)
         if command == "handoff":

@@ -19,7 +19,7 @@ struct MCPSettings:View {
         VStack(alignment:.leading,spacing:15) {
             HStack {
                 Label(m.tr("Local MCP connection","本机 MCP 连接"),systemImage:"point.3.connected.trianglepath.dotted")
-                    .font(.title2.weight(.semibold))
+                    .sectionHeading()
                 Spacer()
                 Toggle("",isOn:Binding(get:{service.enabled},set:{ on in
                     copied = false
@@ -71,11 +71,15 @@ struct MCPSettings:View {
                 m.tr("Keep the configuration private. FCS files stay on this Mac. An AI client may send tool results to its model provider.",
                      "配置含密钥，请勿公开。FCS 原件留在本机，AI 客户端可能将工具返回的内容发送给模型服务商。"))
                 .foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Text(m.tr("Other local clients can use Streamable HTTP with the address above and the Authorization header.",
+                      "其他本机客户端可选择 Streamable HTTP，填入开启后显示的地址和 Authorization 请求头。"))
+                .foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true)
             if let last = service.calls.first {
                 Text(m.tr("Last request · ","最近调用 · ")+last).font(.callout).foregroundStyle(Theme.green)
                     .help(service.calls.joined(separator:"\n"))
             }
-        }.padding(22).frame(width:490).fixedSize(horizontal:false,vertical:true)
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading)
+        .background(Theme.surface,in:RoundedRectangle(cornerRadius:11))
         .alert(m.tr("Reset the connection key?","重置连接密钥？"),isPresented:$rotate) {
             Button(m.tr("Cancel","取消"),role:.cancel){}
             Button(m.tr("Reset","重置"),role:.destructive){copied = false;service.enable(m,rotate:true)}

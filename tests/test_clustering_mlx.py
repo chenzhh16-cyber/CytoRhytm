@@ -95,7 +95,7 @@ class AcceleratorTests(unittest.TestCase):
                 patch.object(cl, "_nearest_cpu", wraps=cl._nearest_cpu) as fallback:
             actual = cl.nearest(x, codes)
         self.assertEqual(sync.call_count, 2)
-        fallback.assert_called_once_with(x, codes)
+        fallback.assert_called_once_with(x, codes, return_distances=True, standard=False)
         np.testing.assert_array_equal(actual, expected)
 
     def test_failed_sync_replays_cpu_without_duplicate_progress(self):

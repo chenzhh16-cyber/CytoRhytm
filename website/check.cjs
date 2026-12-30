@@ -18,13 +18,15 @@ async function test() {
     const repo = await p.evaluate(()=>window.CYTO_REPO);
     assert.equal(await p.locator('[data-download], [data-version-source], a[href*=".zip"], a[href*="downloads.labrhytm.com"]').count(),0);
     assert.match(await p.textContent(".platform"), /macOS 14\+/);
-    assert.equal(await p.getAttribute(".actions .pill","href"),"#silicon");
+    assert.equal(repo,"https://github.com/chenzhh16-cyber/CytoRhytm");
+    assert.equal(await p.getAttribute(".actions .pill","href"),repo);
+    assert.equal(await p.getAttribute(".actions .more","href"),"#silicon");
     const source = JSON.parse(await p.textContent('script[type="application/ld+json"]')).mainEntity;
     assert.equal(source.runtimePlatform, "macOS 14+ on Apple silicon");
     assert.equal(source.downloadUrl, undefined);
     const checkLinks = async base => {
       assert.deepEqual(await p.locator("[data-repo]:not([hidden])").evaluateAll(ls=>ls.map(l=>l.href)),
-        base?[base,base+"/blob/main/docs/benchmarks.md",base]:[]);
+        base?[base,base,base+"/blob/main/docs/benchmarks.md",base]:[]);
       assert.equal(await p.locator("[data-preview]:visible").count(),base?0:2);
       assert.equal(await p.locator("footer a").first().getAttribute("href"),"https://opensource.org/license/gpl-3.0");
       assert.equal(await p.locator("footer a").first().textContent(),"GPL-3.0-only");
@@ -62,7 +64,8 @@ async function test() {
               rect(".controls").right<=innerWidth && rect("#nav-labrhytm").width>60 &&
               rect("#nav-labrhytm").left>rect(".brand").right &&
               rect(".controls").left>rect("#nav-labrhytm").right,
-              rect(".local-link").bottom<rect(".actions").top && rect(".platform").bottom<hub.bottom && rect(".actions").width<=hub.width,
+              rect(".local-link").bottom<rect(".actions").top && rect(".platform").bottom<hub.bottom && rect(".actions").width<=hub.width &&
+              rect(".actions .pill").width>0 && rect(".actions .more").width>0 && rect(".actions .pill").right<rect(".actions .more").left,
               rect("nav").width===0 || (rect("nav").left>=rect("#nav-labrhytm").right+12 &&
                 rect("nav").right+12<=rect(".controls").left && [...document.querySelectorAll("nav a")].every(a=>a.offsetHeight<31))];
           });

@@ -32,7 +32,9 @@ struct CompensationMenu: View {
     @ObservedObject var m:Workspace
     let sample:Sample
     private var mode:String { m.project.tubeModes?[sample.sha] ?? m.project.mode }
-    private var warning:Bool { mode == "auto" && sample.automatic == "invalid" }
+    private var warning:Bool {
+        mode == "auto" && ["invalid", "legacy", "unscaled"].contains(sample.automatic ?? "")
+    }
     var body:some View {
         if m.project.wspSource != nil || sample.matrixSource == "explicit" {
             Text(m.modeLabel(sample))

@@ -429,10 +429,10 @@ class NativeTrainingTests(unittest.TestCase):
         np.testing.assert_array_equal(totals, expected)
 
     @unittest.skipUnless(som.kernel(), "Build the optional SOM library with bash macos/build-som.sh")
-    def test_native_som_exactly_matches_scipy(self):
+    def test_native_fast_som_exactly_matches_scipy(self):
         for n,d,side in [(1031,4,5),(2000,17,8),(1100,31,4),(1041,29,10),(1041,44,20)]:
             v=np.random.default_rng(n).standard_normal((n,d),dtype=np.float32)
-            case=ClusterInput(None,v,np.arange(n),tuple(map(str,range(d))),4,5,42,side)
+            case=ClusterInput(None,v,np.arange(n),tuple(map(str,range(d))),4,5,42,side,meta_mode="fast")
             with patch("engine.som.kernel",return_value=None):
                 reference=flowsom(case)
             # A block with an ambiguous winner must legitimately use SciPy.
@@ -447,6 +447,38 @@ class NativeTrainingTests(unittest.TestCase):
             self.assertTrue(any(accepted))
             for key in ("labels","nodes","codes","distances","groups"):
                 np.testing.assert_array_equal(getattr(reference,key),getattr(result,key))
+
+    @unittest.skipUnless(som.kernel(), "Build the optional SOM library with bash macos/build-som.sh")
+    def test_standard_som_rounded_tie_and_terminal_update(self):
+        # Squared distances differ, yet both round to 1 after sqrt.
+        # The first code must win, even for label-only stability repeats.
+        from engine.clustering import nearest
+        values = np.zeros((1, 2), dtype=np.float32)
+        codes = np.array([[1, 2**-26], [1, 0], [2, 0], [3, 0]], dtype=np.float64)
+        for want in [True, False]:
+            ids, distances = nearest(values, codes, standard=True, return_distances=want)
+            self.assertEqual(ids.tolist(), [0])
+            if want:
+                self.assertEqual(distances.tolist(), [1.0])
+        schedule = np.zeros(3, dtype=np.float64)
+        self.assertTrue(som.advance(values, codes, 2, [0], 10, 10, 0, schedule))
+        self.assertEqual(codes[0, 0], 0.99)
+        self.assertEqual(codes[1, 0], 1.0)
+        self.assertFalse(som.resolve_standard(values, codes, np.array([4], np.int32), [], None))
+
+    @unittest.skipUnless(som.kernel(), "Build the optional SOM library with bash macos/build-som.sh")
+    def test_standard_som_fused_update_and_distance(self):
+        # Both examples change by at least one ulp if multiplication and
+        # addition round separately. Use exact binary64 expectations.
+        x = np.array([[-10]], dtype=np.float32)
+        codes = np.array([[0.3], [2], [3], [4]], dtype=np.float64)
+        self.assertTrue(som.advance(x, codes, 2, [0], 0, 10, 0, np.zeros(3)))
+        self.assertEqual(codes[0, 0].hex(), "-0x1.b851eb851eb88p-3")
+        distances = np.empty(1)
+        self.assertTrue(som.resolve_standard(np.zeros((1, 2), np.float32),
+                                             np.array([[0.1, 0.4]]), np.zeros(1, np.int32),
+                                             [], distances))
+        self.assertEqual(distances[0].hex(), "0x1.a634bd77fe1a5p-2")
 
     @unittest.skipUnless(som.kernel(), "Build the optional SOM library with bash macos/build-som.sh")
     def test_tie_has_no_partial_write(self):

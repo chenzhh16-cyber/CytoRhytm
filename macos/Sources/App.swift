@@ -37,31 +37,19 @@ final class WorkbenchWindow: NSWindow {
 final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let workspace = Workspace()
     private lazy var mcp = MCPService()
-    private var mcpPanel:NSPanel?
     private var settingsWindow:NSWindow?
     @MainActor @objc func showSettings() {
         if settingsWindow == nil {
             let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:620,height:600),
                                     styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
             settings.isReleasedWhenClosed = false
-            settings.contentView = NSHostingView(rootView:AppSettings(m:workspace,updates:updates))
+            settings.contentView = NSHostingView(rootView:AppSettings(m:workspace,updates:updates,mcp:mcp))
             settings.contentMinSize = NSSize(width:540,height:410)
             settings.center()
             settingsWindow = settings
         }
         settingsWindow?.title = workspace.tr("Settings","设置")
         settingsWindow?.makeKeyAndOrderFront(nil)
-    }
-    @MainActor @objc func showMCP() {
-        if mcpPanel == nil {
-            let panel = NSPanel(contentViewController:NSHostingController(rootView:MCPSettings(m:workspace,service:mcp)))
-            panel.title = "CytoRhytm · MCP"
-            panel.styleMask = [.titled,.closable,.utilityWindow]
-            panel.isReleasedWhenClosed = false
-            panel.center()
-            mcpPanel = panel
-        }
-        mcpPanel?.makeKeyAndOrderFront(nil)
     }
     @MainActor private lazy var updates = GitHubUpdates()
     var window: NSWindow!
@@ -120,7 +108,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !workspace.savingProject else { return false }
         if workspace.busy != nil { workspace.cancel() }
         closing = workspace.discardOK()
-        if closing { workspace.stopMCP?(); mcpPanel?.close(); workspace.cancelTraining(); workspace.boardWindow?.close() }
+        if closing { workspace.stopMCP?(); workspace.cancelTraining(); workspace.boardWindow?.close() }
         return closing
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -167,7 +155,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let app = section("CytoRhytm")
         app.addItem(withTitle:workspace.tr("About CytoRhytm","关于 CytoRhytm"),action:#selector(showAbout),keyEquivalent:"").target = self
         app.addItem(withTitle:workspace.tr("Settings…","设置…"),action:#selector(showSettings),keyEquivalent:",").target = self
-        app.addItem(withTitle:workspace.tr("MCP Connection…","MCP 连接…"),action:#selector(showMCP),keyEquivalent:"").target = self
         app.addItem(.separator())
         app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
                     action:#selector(checkForUpdates),keyEquivalent:"").target = self

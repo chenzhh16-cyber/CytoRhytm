@@ -92,7 +92,7 @@ class EngineTest(unittest.TestCase):
     def test_versions_truncated_nonfinite_and_multidataset(self):
         file30 = self.patch_file(b"FCS3.1", b"FCS3.0")
         self.assertEqual(read_sample(file30).version, "3.0")
-        for before, after in [(b"FCS3.1", b"FCS2.0"), (b"$TOT/6", b"$TOT/5"),
+        for before, after in [(b"FCS3.1", b"FCS1.0"), (b"$TOT/6", b"$TOT/5"),
                               (b"$PAR/5", b"$PAR/4"), (b"$NEXTDATA/0", b"$NEXTDATA/1"),
                               (b"1,2,3,4", b"1,2,4,3")]:
             with self.subTest(after=after), self.assertRaises(AnalysisError):

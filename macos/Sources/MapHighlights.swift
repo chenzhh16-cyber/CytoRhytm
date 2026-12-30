@@ -104,7 +104,7 @@ struct MapHighlights:View {
             }
         case MapFilter.byCluster:
             ForEach(map.groupTotals.keys.sorted(),id:\.self) { id in
-                let label = id == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.options.group(id-1) ?? "C\(id)"
+                let label = id == 0 ? m.tr("Unassigned","未分簇") : m.project.cluster?.displayGroup(id-1) ?? "C\(id)"
                 if matches(label) {
                     row(label,color:LinkedMap.clusterColor(id),count:map.groupTotals[id],
                         active:filter.emphasizedClusters.contains(id)) {m.filterMap{$0.toggleCluster(id)}}

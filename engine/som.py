@@ -88,6 +88,40 @@ def kernel():
 
 
 @lru_cache(maxsize=1)
+def _resolve_kernel():
+    try:
+        func = _library().som_resolve
+    except AttributeError:
+        return None
+    ptr, size = ct.c_void_p, ct.c_size_t
+    func.argtypes = [ptr, size, size, ptr, size, ptr, ptr]
+    func.restype = ct.c_int
+    return func
+
+
+def resolve_standard(values, codes, ids, close, distances):
+    """Recheck ties and compute distances for one standard FlowSOM block."""
+    fn = _resolve_kernel()
+    if (fn is None or values.ndim != 2 or codes.ndim != 2 or values.shape[1] != codes.shape[1]
+            or values.dtype != np.float32 or codes.dtype != np.float64
+            or ids.shape != (len(values),) or ids.dtype != np.int32 or not ids.flags.writeable):
+        return False
+    if distances is not None and (distances.shape != ids.shape or distances.dtype != np.float64
+                                  or not distances.flags.writeable):
+        return False
+    arrays = [values, codes, ids]
+    if distances is not None:
+        arrays.append(distances)
+    if not all(a.flags.c_contiguous and a.flags.aligned for a in arrays):
+        return False
+    if any(np.may_share_memory(a, b) for i, a in enumerate(arrays) for b in arrays[max(i+1, 2):]):
+        return False
+    ids[close] = -1
+    return bool(fn(values.ctypes.data, *values.shape, codes.ctypes.data, len(codes),
+                   ids.ctypes.data, None if distances is None else distances.ctypes.data))
+
+
+@lru_cache(maxsize=1)
 def _sums_kernel():
     try:
         func = _library().cluster_sums

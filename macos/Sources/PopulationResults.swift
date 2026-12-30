@@ -22,6 +22,9 @@ struct PopulationResults: View {
     private var percentile:Bool {scale == .percentile}
     @State private var showValues = true
     @State private var save = false
+    @State private var annotating = false
+    @State private var annotationIndex = 0
+    @State private var annotationText = ""
     @State private var rename = false
     @State private var name = ""
     @State private var newK = ""
@@ -377,7 +380,7 @@ struct PopulationResults: View {
         if medians.indices.contains(i), colors.indices.contains(i) {
             let raw = medians[i], color = colors[i]
             let threshold = scale == .background ? "\n" + m.tr("Negative threshold ","阴性阈值 ") + String(run.heatmap.thresholds[markers[i]] ?? 0) : ""
-            let label = m.label(markers[i]) + " · " + options.group(j) + "\n" +
+            let label = m.label(markers[i]) + " · " + run.displayGroup(j) + "\n" +
                 m.tr("Linear median ","线性中位数 ") + String(raw) + threshold + "\n" +
                 scale.title(m) + String(format:"  %.4g",color)
             Button {select(j,marker:markers[i])} label: {
@@ -401,7 +404,7 @@ struct PopulationResults: View {
     }
     private func header(_ columns:[FrequencyColumn]) -> some View {
         HStack(spacing:4) {
-            Text(m.tr("Group","群体")).frame(width:66,alignment:.leading)
+            Text(m.tr("Group","群体")).frame(width:run.groupAnnotations == nil ? 66 : 165,alignment:.leading)
             Text(m.tr("Events","事件数")).frame(width:76,alignment:.trailing)
             Text(m.tr("Parent %","占父门")).frame(width:72,alignment:.trailing)
             if link.embedding != nil {Text("UMAP N").frame(width:69,alignment:.trailing)}
@@ -430,9 +433,9 @@ struct PopulationResults: View {
                 HStack(spacing:4) {
                     HStack(spacing:6) {
                         Circle().fill(groupColor(j)).frame(width:10,height:10)
-                        Text(options.group(j)).fontWeight(.medium)
+                        Text(verbatim:run.displayGroup(j)).fontWeight(.medium).lineLimit(1).help(run.displayGroup(j))
                         if active { Image(systemName:"checkmark").foregroundStyle(Theme.green) }
-                    }.frame(width:66,alignment:.leading)
+                    }.frame(width:run.groupAnnotations == nil ? 66 : 165,alignment:.leading)
                     Text(count.formatted()).frame(width:76,alignment:.trailing)
                     Text(fraction(count,total)).frame(width:72,alignment:.trailing)
                     if link.embedding != nil {Text(link.preview[j].formatted()).frame(width:69,alignment:.trailing)}
@@ -453,6 +456,15 @@ struct PopulationResults: View {
             }
         }.font(.system(size:12)).monospacedDigit().frame(height:28)
             .background(active ? Theme.pale : Theme.surface)
+            .contextMenu {
+                if options.isSOM {
+                    Button(m.tr("Name group…","添加或修改群名称…")) {
+                        annotationIndex = j
+                        annotationText = run.groupAnnotations?[j] ?? ""
+                        annotating = true
+                    }.disabled(m.busy != nil || m.importing)
+                }
+            }
             .overlay(alignment:.leading) {if active {Rectangle().fill(Theme.green).frame(width:3).offset(x:-6).allowsHitTesting(false)}}
     }
     private var table:some View {
@@ -464,6 +476,12 @@ struct PopulationResults: View {
                     ForEach(order,id:\.self) { j in row(j,colors:colors[j],columns:columns) }
                 } header: {header(columns).background(Theme.surface)}
             }.padding(.horizontal,18)
+        }.alert(options.group(annotationIndex),isPresented:$annotating) {
+            TextField(m.tr("Optional name","可选名称"),text:$annotationText)
+            Button(m.tr("Cancel","取消"),role:.cancel) {}
+            Button(m.tr("Save","保存")) {m.annotateGroup(run.id,annotationIndex,annotationText)}
+        } message: {
+            Text(m.tr("The group ID is kept in figures. Clear the name to show only the ID.","导出图保留原群编号。清空名称后只显示编号。"))
         }
     }
     private func changeScale(_ choice:HeatmapSettings.Scale) {

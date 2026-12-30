@@ -110,7 +110,9 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if ProcessInfo.processInfo.environment["CYTO_SETTINGS"] != nil {
+                if let path = ProcessInfo.processInfo.environment["CYTO_APPEND_AXES"] {
+                    try await verifyAppendAxes(dir,folder:URL(fileURLWithPath:path))
+                } else if ProcessInfo.processInfo.environment["CYTO_SETTINGS"] != nil {
                     try await verifySettings(dir)
                 } else if let channels = ProcessInfo.processInfo.environment["CYTO_REAL_AXES"] {
                     try await verifyImportAxes(dir, signals:channels.components(separatedBy:","))
@@ -162,6 +164,53 @@ extension DesktopDelegate {
                 exit(3)
             }
         }
+    }
+    private func verifyAppendAxes(_ dir:URL,folder:URL) async throws {
+        let m = workspace
+        func add(_ files:[String]) async throws {
+            m.add(files.map{folder.appendingPathComponent($0)})
+            for _ in 0..<300 where m.importing {try await Task.sleep(nanoseconds:100_000_000)}
+            try await waitUntilReady()
+        }
+        m.language = .chinese
+        try await add(["first.fcs","second.fcs"])
+        guard let initial = m.frame, initial.samples.count == 2 else {throw Failure("First batch")}
+        m.configureAxis(m.project.y,scale:"linear",limits:[0,100000])
+        try await waitUntilReady()
+        m.polygon = [CGPoint(x:0.2,y:0.3)]
+        try await add(["wide.fcs"])
+        guard m.frame?.needsAxisRefresh == true, !m.polygon.isEmpty else {throw Failure("Draft lost on append")}
+        m.clearDraft()
+        try await waitUntilReady()
+        guard let f = m.frame, f.samples.count == 3, !f.needsAxisRefresh, f.axes[0].tubeRange == true,
+              f.axes[0].minimum == initial.axes[0].minimum, f.axes[0].maximum == initial.axes[0].maximum,
+              f.axes[1].maximum == 100000, f.count == initial.count else {throw Failure("Append range")}
+        try capture("append-first",in:dir)
+        m.choose(sample:2)
+        try await waitUntilReady()
+        guard let wide = m.frame, wide.axes[0].maximum > 3000000, wide.axes[1].maximum == 100000,
+              wide.outsideCount(histogram:false) == 0 else {throw Failure("New tube clipped")}
+        try capture("append-wide",in:dir)
+        m.choose(sample:0)
+        try await waitUntilReady()
+        guard m.frame?.points == f.points else {throw Failure("Range drift")}
+    }
+    private func createGroupFromSelection(_ name:String) async throws {
+        try await click(140,130)
+        guard let panel = NSApp.windows.first(where:{$0 != window && $0.isVisible && $0.firstResponder is NSTextView}),
+              let editor = panel.firstResponder as? NSTextView else {
+            let visible = NSApp.windows.filter(\.isVisible).map{"\(type(of:$0)) \($0.frame.size) \(String(describing:$0.firstResponder))"}
+            throw Failure("Missing group name field: \(visible)")
+        }
+        for character in name {
+            editor.insertText(String(character),replacementRange:editor.selectedRange())
+            try await Task.sleep(nanoseconds:55_000_000)
+        }
+        guard editor.string == name else {throw Failure("Name input: \(editor.string)")}
+        let key = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+            windowNumber:panel.windowNumber,context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
+        panel.sendEvent(key)
+        try await waitUntilReady()
     }
     private func verifySettings(_ dir:URL) async throws {
         try await waitUntilReady()
@@ -222,6 +271,14 @@ extension DesktopDelegate {
             throw Failure("Settings localization")
         }
         try capture("settings-en",in:dir,sheet:settings)
+        for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+            let point = NSPoint(x:270,y:settings.contentView!.bounds.height-100)
+            let event = NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+                windowNumber:settings.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+            settings.sendEvent(event)
+        }
+        try await waitUntilReady()
+        try capture("settings-mcp",in:dir,sheet:settings)
         settings.close()
     }
     private func verifyGroupHighlights(_ dir:URL) async throws {
@@ -263,12 +320,40 @@ extension DesktopDelegate {
                 throw Failure("Missing sample data: \(item.types)")
             }
             return try JSONDecoder().decode(SampleDrag.self,from:data)
-        }.sorted { $0.fingerprint == m.project.fingerprints[1] && $1.fingerprint != $0.fingerprint }
+        }.sorted { a,b in
+            guard case .sample(let first) = a, case .sample(let second) = b else {return false}
+            return first == m.project.fingerprints[1] && first != second
+        }
         guard m.moveSamples(items,to:"Treatment"), m.project.groupNames == ["Treatment","Treatment"],
-              !m.moveSamples(items+[SampleDrag(fingerprint:"missing")],to:"Control"),
+              !m.moveSamples(items+[.sample("missing")],to:"Control"),
               m.moveSamples([items[0]],to:""), m.project.groupNames == ["Treatment",""],
               m.moveSamples([items[1]],to:"Control"),m.moveSamples([items[0]],to:"Model") else {
             throw Failure("Moving rows by fingerprint")
+        }
+        if ProcessInfo.processInfo.environment["CYTO_GROUPS"] == "drag" {
+            let initial = m.project
+            guard m.moveSamples([.group("Model")],to:"Control"), !m.moveSamples([.group("Control")],to:""),
+                  m.project.orderedGroups == ["Model","Control","Treatment"],
+                  m.project.groupNames == initial.groupNames, m.project.groupPalette == initial.groupPalette,
+                  m.project.fingerprints == initial.fingerprints else {throw Failure("Group move")}
+            let url = dir.appendingPathComponent("sorted.cytorhytm")
+            try m.project.save(url)
+            guard try Project.open(url).orderedGroups == m.project.orderedGroups else {throw Failure("Saved group order")}
+            m.tubeSort = SampleTableSort(field:.group)
+            m.navigate(.gating)
+            try await waitUntilReady()
+            guard m.tubeOrder == [1,0] else {throw Failure("Gating group order")}
+            m.stepTube(-1)
+            try await waitUntilReady()
+            guard m.project.selected == 1 else {throw Failure("Sorted keyboard navigation")}
+            try capture("gating-groups",in:dir)
+            m.tubeSort.order = .reverse
+            guard m.tubeOrder == [0,1] else {throw Failure("Reverse group order")}
+            m.navigate(.board)
+            m.assignSampleGroup("Treatment 10 – 复合处理实验组（第 2 批）",to:[0])
+            try await waitUntilReady()
+            try capture("long-groups",in:dir)
+            return
         }
         try await waitUntilReady()
         m.navigate(.umap)
@@ -353,15 +438,11 @@ extension DesktopDelegate {
         table = try currentTable()
         table.selectRowIndexes([0,1],byExtendingSelection:false)
         try await waitUntilReady()
-        try await click(450,583)
-        guard let editor = window.firstResponder as? NSTextView else {throw Failure("Missing group field")}
-        editor.insertText("Sorted",replacementRange:editor.selectedRange())
-        try await Task.sleep(nanoseconds:140_000_000)
-        try await click(782,583)
+        try await createGroupFromSelection("Sorted")
         let last = table.numberOfRows - 1
         var expected = project
         expected.setGroup("Sorted",for:[last-1,last])
-        guard m.project.groupNames == expected.groupNames else {throw Failure("Grouping sorted selection")}
+        guard m.project.groupNames == expected.groupNames else {throw Failure("Grouping sorted selection: \(m.project.groupNames), groups \(m.project.orderedGroups), expected \(expected.groupNames)")}
         try capture("samples-grouped",in:dir)
         // Send an actual double click to the first visible row (last imported tube).
         let cell = table.convert(table.frameOfCell(atColumn:0,row:0),to:nil)
@@ -575,11 +656,7 @@ extension DesktopDelegate {
         print("Automatic view offscreen",map.outside,"of",map.normalized.count)
         m.navigate(.board); try await waitUntilReady()
         try await click(891,85) // Select shown
-        try await click(450,583)
-        guard let editor = window.firstResponder as? NSTextView else {throw Failure("Workspace group name field")}
-        editor.insertText("Control",replacementRange:editor.selectedRange())
-        try await Task.sleep(nanoseconds:140_000_000)
-        try await click(782,583)
+        try await createGroupFromSelection("Control")
         guard m.project.groupNames == ["Control","Control"], !m.calculations.active else {throw Failure("Batch grouping")}
         let csv = try DataExport(doc:m.project,frame:m.frame!,linked:nil).csv(.board)
         guard String(decoding:csv,as:UTF8.self).components(separatedBy:"Control").count == 3 else {throw Failure("Groups CSV")}

@@ -39,6 +39,8 @@ def _describe(panel):
             "dataset_index": 0, "fcs_version": sample.version, "event_count": len(sample.raw),
             "timestep": sample.timestep, "spill_keywords": sorted(sample.spill),
             "compensation": {"state": "unknown"},
+            **({"import_review": sample.processing_hint}
+               if sample.processing_hint in ("legacy", "unscaled") else {}),
             "channels": [asdict(c) for c in sample.channels],
             "panel_to_source": [i + 1 for i in order],
         })

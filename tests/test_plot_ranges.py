@@ -204,6 +204,33 @@ class PlotRangeTests(TestCase):
         rebuilt = desktop.Session(self.root).execute("render", self.doc)
         self.assertEqual(rebuilt["axes"], after["axes"])
 
+    def test_second_batch_with_different_dynamic_range_does_not_flatten_first(self):
+        n = 25000
+        for _ in range(2):
+            self.add(self.rng.uniform(10000, 90000, n), self.rng.uniform(10000, 90000, n))
+        before, pts = self.render()
+        self.doc["fingerprints"] = [s["sha"] for s in before["samples"]]
+        self.add(self.rng.uniform(1e6, 4e6, n), self.rng.uniform(20000, 70000, n), 2**22, reverse=True)
+        batch = self.session.execute("appendBatch", self.doc)
+        self.doc["fingerprints"].append(batch["samples"][0]["sha"])
+        self.assertEqual(batch["tubeRanges"], ["FSC-A"])
+        after, xy = self.render()
+        self.assertEqual(after["axes"][0], dict(before["axes"][0], tubeRange=True))
+        self.assertEqual(after["axes"][1], before["axes"][1])
+        np.testing.assert_array_equal(pts, xy)
+        other, other_xy = self.render(selected=2)
+        self.assertGreater(np.ptp(other_xy[:, 0]), .6)
+        self.assertEqual(other["piled"], 0)
+        self.assertEqual(self.render()[0]["axes"], after["axes"])
+        self.assertEqual(desktop.Session(self.root).execute("render", self.doc)["axes"], after["axes"])
+        gate = dict(id="low", kind="rangeX", x="FSC-A", y="SSC-A", parent="All", bounds=[0, 20000])
+        child, _ = self.render(gates=[gate], focus="low")
+        self.assertEqual(child["axes"], after["axes"])
+        manual, _ = self.render(gates=[gate], focus="low", ranges={"FSC-A":[0, 5e6]})
+        self.assertEqual(manual["count"], child["count"])
+        self.assertEqual(manual["axes"][0]["maximum"], 5e6)
+        self.assertNotIn("tubeRange", manual["axes"][0])
+
     def test_append_isolated_scatter_spikes_do_not_flatten_other_tubes(self):
         n = 50000
         top = 2**22

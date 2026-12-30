@@ -7,15 +7,17 @@ struct SampleTableRow: Identifiable {
     let id: Int
     let file, label, group: String
     let color: UInt32
+    let groupRank: Int?
     let acquired: Int
     let gating: Gating
     let well: String?
 
-    init(id: Int, sample: Sample, group: String, color: UInt32, independent: Bool, readWell: Bool) {
+    init(id: Int, sample: Sample, group: String, color: UInt32, independent: Bool, readWell: Bool, groupRank:Int? = nil) {
         self.id = id
         file = sample.file
         label = sample.label
         self.group = group
+        self.groupRank = groupRank
         self.color = color
         acquired = sample.acquired ?? sample.stats[0].count
         gating = sample.pending == true ? .pending : (independent ? .independent : .shared)
@@ -38,7 +40,7 @@ struct SampleTableRow: Identifiable {
 
 struct SampleTableSort: SortComparator {
     enum Field: String, CaseIterable { case name, group, acquired, gating, well, imported }
-    let field: Field
+    var field: Field
     var order: SortOrder = .forward
 
     func compare(_ a: SampleTableRow, _ b: SampleTableRow) -> ComparisonResult {
@@ -49,7 +51,8 @@ struct SampleTableSort: SortComparator {
             primary = a.label.localizedStandardCompare(b.label)
         case .group:
             if a.group.isEmpty != b.group.isEmpty { return a.group.isEmpty ? .orderedDescending : .orderedAscending }
-            primary = a.group.localizedStandardCompare(b.group)
+            if let x = a.groupRank, let y = b.groupRank {primary = numbers.compare(x,y)}
+            else {primary = a.group.localizedStandardCompare(b.group)}
         case .acquired:
             primary = numbers.compare(a.acquired, b.acquired)
         case .gating:

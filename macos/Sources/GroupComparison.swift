@@ -106,7 +106,7 @@ struct ComparisonData {
                         value:value,missing:missing)
         }
         rows = tubes
-        let names = Set(tubes.map(\.group)).subtracting([""]).sorted()
+        let names = doc.comparisonNames(Set(tubes.map(\.group)))
         groups = names
         let active = names.filter{!settings.excluded.contains($0)}
         selected = active

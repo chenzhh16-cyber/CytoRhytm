@@ -3,7 +3,7 @@ import SwiftUI
 extension Figure {
     static let panelWidth = 440.0
     var legendColumns:Int {
-        if let map {return map.filter.color == MapFilter.byCluster ? 6 : 2}
+        if let map {return map.filter.color == MapFilter.byCluster && map.hasNamedGroups != true ? 6 : 2}
         return 2
     }
     var panelHeight:Double {
@@ -27,7 +27,7 @@ struct FigurePanel:View {
         if let map = item.map,let run = m.project.embeddings?.first(where:{$0.id == map.run}) {
             if map.filter.color == MapFilter.byCluster, let cluster = m.project.clusterRuns?.first(where:{$0.id == map.cluster}) {
                 return (tile?.mapCounts?.clusters ?? []).map { id in
-                    let name = id == 0 ? m.tr("Unassigned","未分群") : cluster.options.group(id-1)
+                    let name = id == 0 ? m.tr("Unassigned","未分群") : cluster.displayGroup(id-1)
                     return MapKey(label:name,color:map.filter.legendColor(LinkedMap.clusterColor(id),cluster:id))
                 }
             }
@@ -61,7 +61,7 @@ struct FigurePanel:View {
                                 if k < keys.count {
                                     HStack(spacing:5) {
                                         Circle().fill(Color(plotRGB:keys[k].color)).frame(width:8,height:8)
-                                        Text(keys[k].label).lineLimit(1).truncationMode(.middle).help(keys[k].label)
+                                        Text(verbatim:keys[k].label).lineLimit(1).minimumScaleFactor(0.65).truncationMode(.tail).help(keys[k].label)
                                     }.frame(maxWidth:.infinity,alignment:.leading)
                                 } else {Color.clear.frame(maxWidth:.infinity)}
                             }
