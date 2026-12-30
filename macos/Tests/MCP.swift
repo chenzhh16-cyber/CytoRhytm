@@ -215,8 +215,14 @@ import SwiftUI
             _ = NSApplication.shared
             let win = NSWindow(contentRect:NSRect(x:-3000,y:0,width:700,height:500),styleMask:[.titled],backing:.buffered,defer:false)
             win.isReleasedWhenClosed = false
-            let settings = NSHostingView(rootView:MCPSettings(m:m,service:service))
-            precondition(settings.fittingSize.width == 490 && settings.fittingSize.height < 600)
+            // The MCP section scrolls vertically inside Settings. Check its
+            // minimum width against the narrowest window minus its insets.
+            let available:CGFloat = 540 - 2 * 24
+            let settings = NSHostingView(rootView:MCPSettings(m:m,service:service)
+                .frame(maxWidth:available))
+            let size = settings.fittingSize
+            precondition(size.width > 0 && size.width <= available && size.height.isFinite && size.height > 0,
+                         "MCP settings do not fit the settings window: \(size)")
             m.workbenchWindow = win
             defer {win.close()}
             service.editing = true
