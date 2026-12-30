@@ -39,6 +39,26 @@ struct PopulationLink {
     private(set) var filter: PopulationFilter
     let heatmap:PhenotypeHeatmap
     let source: Data
+    // A run ID fixes the assignments, but a live comparison gate and the
+    // preparation metadata can change independently of a cluster run.
+    private struct RowInputs:Equatable {
+        let paths,fingerprints:[String]
+        let mode:String
+        let residual:Adjustment?
+        let matrices:[String:Adjustment]?
+        let tubeModes:[String:String]?
+        let time:[String:WSPTimeAxis]?
+        let exclusions:[String:AcquisitionFilter]?
+        let gates:[[Gate]]
+        init(_ plane:Project,indices:[Int]) {
+            paths = plane.paths; fingerprints = plane.fingerprints
+            mode = plane.mode; residual = plane.residual
+            matrices = plane.wspMatrices; tubeModes = plane.tubeModes; time = plane.wspTime
+            exclusions = plane.exclusions
+            gates = plane.focus == "All" ? [] : indices.map{plane.ancestry(plane.focus,$0)}
+        }
+    }
+    private let rowInputs:RowInputs
     let scatter: CGImage?
     let counts, hits, comparable: [Int]
     let totalReference: Int
@@ -90,32 +110,56 @@ struct PopulationLink {
         plane.exclusions = run.exclusions
         // Different versions can share channel values only when the ordered
         // sample and event keys match. Labels, colors and counts are rebuilt.
-        if let p = previous, p.id == run.id || p.matchesRows(data,in:doc,run:run),
+        let inputs = RowInputs(plane,indices:run.options.indices)
+        if let p = previous, p.rowInputs == inputs,
                   p.filter.x == f.x, p.filter.y == f.y,
-                  p.filter.gate == f.gate, p.filter.marker == f.marker {
+                  p.filter.gate == f.gate, p.filter.marker == f.marker,
+                  p.id == run.id || p.matchesRows(data,in:doc,run:run) {
             source = p.source
         } else {
-            var keys = Data(count:data.count/12*8)
-            data.withUnsafeBytes { raw in
-                let ids = raw.bindMemory(to:UInt32.self)
-                keys.withUnsafeMutableBytes { buffer in
-                    let pairs = buffer.bindMemory(to:UInt32.self)
-                    for j in 0..<(data.count/12) {
-                        pairs[2*j] = ids[3*j]; pairs[2*j+1] = ids[3*j+1]
-                    }
-                }
-            }
-            source = try bridge.linkRows(plane,keys,f.marker,token)
+            source = try bridge.linkPopulation(plane,assignments:data,color:f.marker,token:token)
         }
         let ref = doc.clusterReference
         let saved = doc.clusterRuns?.first{$0.id == ref?.run}
         let reference = saved?.result.assignments ?? Data()
         let colors = (1...run.options.k).map(LinkedMap.clusterColor)
+        let full = try summarize(data:data,source:source,filter:f,allowed:allowed,tubeColors:tubeColors,
+                                 colors:colors,reference:reference,ref:ref)
+        let active = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
+        let groups: [Int]
+        if let previous, previous.id == run.id, previous.map?.keys == active?.keys {
+            groups = previous.mapGroups
+        } else {
+            groups = active.map {LinkedMap.match($0,data)} ?? []
+        }
+        var link = Self(id:run.id,filter:f,heatmap:heatmap,source:source,rowInputs:inputs,scatter:full.scatter,
+                        counts:full.counts,hits:full.hits,comparable:full.comparable,totalReference:full.hits.reduce(0,+),
+                        map:active,mapGroups:groups,sampleGroups:names,groupPalette:palette,parentHistogram:full.background,histogram:full.bins)
+        // A refit may keep the embedding ID. Compare coordinates, not just the ID.
+        if let previous, previous.filter.extent == f.extent, previous.map?.xy == active?.xy {
+            link.normalized = previous.normalized
+        }
+        try link.reframe(f.extent)
+        return link
+    }
+
+    struct Summary {
+        let scatter:CGImage?
+        let counts,hits,comparable,background,bins:[Int]
+    }
+    static func summarize(data:Data,source:Data,filter f:PopulationFilter,allowed:[Bool],tubeColors:[UInt32],
+                          colors:[UInt32],reference:Data,ref:ClusterReference?,metal:MapMetal? = .shared) throws -> Summary {
+        if let output = metal?.population(data:data,source:source,filter:f,allowed:allowed,tubeColors:tubeColors,
+                                          colors:colors,reference:reference,ref:ref) {
+            let stats = output.stats, k = colors.count
+            return Summary(scatter:output.images[0],counts:Array(stats[0..<k]),hits:Array(stats[k..<2*k]),
+                           comparable:Array(stats[2*k..<3*k]),background:Array(stats[3*k..<3*k+64]),
+                           bins:Array(stats[3*k+64..<3*k+128]))
+        }
         let side = LinkedMap.size
         var pixels = Array(repeating:UInt32(0xffffff),count:side*side)
         var counts = Array(repeating:0,count:colors.count), hits = counts, comparable = counts
         var background = Array(repeating:0,count:64), bins = background
-        var totalReference = 0
         data.withUnsafeBytes { raw in
             let a = raw.bindMemory(to:UInt32.self)
             source.withUnsafeBytes { values in
@@ -130,12 +174,12 @@ struct PopulationLink {
                         counts[g] += 1
                         if f.gate != nil && !v.isEmpty {
                             comparable[g] += 1
-                            if v[4*i+3] == 1 {hits[g] += 1; totalReference += 1}
+                            if v[4*i+3] == 1 {hits[g] += 1}
                         } else if let ref {
                             while r < b.count && (b[r] < tube || (b[r] == tube && b[r+1] < row)) {r += 3}
                             if r < b.count && b[r] == tube && b[r+1] == row {
                                 comparable[g] += 1
-                                if ref.groups.contains(Int(b[r+2])) {hits[g] += 1; totalReference += 1}
+                                if ref.groups.contains(Int(b[r+2])) {hits[g] += 1}
                             }
                         }
                         if !v.isEmpty {
@@ -158,27 +202,12 @@ struct PopulationLink {
             }
         }
         let scatter = source.isEmpty ? nil : try LinkedMap.bitmap(pixels)
-        let active = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
-        let groups: [Int]
-        if let previous, previous.id == run.id, previous.map?.keys == active?.keys {
-            groups = previous.mapGroups
-        } else {
-            groups = active.map {LinkedMap.match($0,data)} ?? []
-        }
-        var link = Self(id:run.id,filter:f,heatmap:heatmap,source:source,scatter:scatter,
-                        counts:counts,hits:hits,comparable:comparable,totalReference:totalReference,
-                        map:active,mapGroups:groups,sampleGroups:names,groupPalette:palette,parentHistogram:background,histogram:bins)
-        // A refit may keep the embedding ID. Compare coordinates, not just the ID.
-        if let previous, previous.filter.extent == f.extent, previous.map?.xy == active?.xy {
-            link.normalized = previous.normalized
-        }
-        try link.reframe(f.extent)
-        return link
+        return Summary(scatter:scatter,counts:counts,hits:hits,comparable:comparable,background:background,bins:bins)
     }
 
     // View changes only visit the embedded rows, even for a multi-million-event
     // clustering. Count matched rows before clipping so UMAP N remains stable.
-    mutating func reframe(_ extent:MapExtent) throws {
+    mutating func reframe(_ extent:MapExtent,metal:MapMetal? = .shared) throws {
         guard let map else {return}
         if normalized.isEmpty || filter.extent != extent {
             normalized = try LinkedMap.normalize(map,extent:extent)
@@ -187,9 +216,21 @@ struct PopulationLink {
         let colors = (1...counts.count).map(LinkedMap.clusterColor)
         let allowed = sampleGroups.indices.map {filter.includes($0,names:sampleGroups)}
         let tubeColors = sampleGroups.map {groupPalette[$0]!}
-        var pixels = Array(repeating:UInt32(0xffffff),count:LinkedMap.size * LinkedMap.size)
         mapped = 0; highlighted = 0; outside = 0
         preview = Array(repeating:0,count:counts.count)
+        let style = MapFilter(x:filter.x,y:filter.y,color:filter.bySampleGroup ? MapFilter.byGroup : MapFilter.byCluster)
+        if let output = metal?.map(keys:map.keys,points:normalized,source:nil,clusters:mapGroups,selection:nil,
+                                   filter:style,groups:filter.groups,tubeColors:tubeColors,allowed:allowed,
+                                   bright:Array(repeating:true,count:allowed.count),brightClusters:nil,minimum:nil) {
+            let start = 2*allowed.count+1
+            preview = Array(output.stats[start..<start+counts.count])
+            mapped = preview.reduce(0,+)
+            highlighted = preview.indices.reduce(0){$0+(filter.groups.contains($1) ? preview[$1] : 0)}
+            outside = output.stats[2*(allowed.count+MapMetal.labels)]
+            embedding = mapped > 0 ? output.images[0] : nil
+            return
+        }
+        var pixels = Array(repeating:UInt32(0xffffff),count:LinkedMap.size * LinkedMap.size)
         map.keys.withUnsafeBytes { raw in
             let ids = raw.bindMemory(to:UInt32.self)
             for i in LinkedMap.drawOrder(mapGroups.count) where mapGroups[i] > 0 {

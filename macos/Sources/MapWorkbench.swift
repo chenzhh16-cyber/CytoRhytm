@@ -211,9 +211,9 @@ struct MapResults: View {
             Spacer(minLength:0)
             Text(m.tr("\(run.options.features.count) channels","\(run.options.features.count) 个通道")).supporting()
                 .help(run.options.features.joined(separator:", "))
-            Text(String(format:"GPU  %.2f s",run.details.seconds)).supporting().monospacedDigit()
+            Text(String(format:"%.2f s",run.details.seconds)).supporting().monospacedDigit()
             Image(systemName:"info.circle").foregroundStyle(Theme.muted)
-                .help("\(run.details.preprocessing) · n_neighbors \(run.details.neighbors) · min_dist \(run.details.minDist) · \(run.details.epochs) epochs · Seed \(run.details.seed) · spread \(run.options.spread ?? 1) · learning_rate \(run.options.learningRate ?? 1) · negative_sample_rate \(run.options.negativeSampleRate ?? 5)")
+                .help("\(run.details.methodSummary) · \(run.details.preprocessing) · n_neighbors \(run.details.neighbors) · min_dist \(run.details.minDist) · \(run.details.epochs) epochs · Seed \(run.details.seed) · spread \(run.options.spread ?? 1) · learning_rate \(run.options.effectiveLearningRate) · negative_sample_rate \(run.options.negativeSampleRate ?? 5)")
         }.padding(.horizontal,17).frame(height:48)
     }
     private enum Scope:Hashable {case all, group(String), tube(Int)}

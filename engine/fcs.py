@@ -321,6 +321,15 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
             return self._marker_source[:, i]
         return None
 
+    def trim_decoded(self):
+        # Compact panel axes are the tube-switch fast path. Drop the optional
+        # transposed marker store and decoded float64 columns only.
+        with self._lock:
+            self._marker_source = self._source
+            for i in list(self._columns):
+                if self._columns[i].dtype == np.float64:
+                    del self._columns[i]
+
     def prepare_markers(self):
         """Build a reusable column view only for a multi-marker analysis."""
         source = self._source
@@ -722,7 +731,7 @@ def _read(path: Path, preload, workspace, expected):
             raise AnalysisError("$TIMESTEP 必须为正数")
         digest = sha256()
         snapshot = (_WorkspaceColumns(workspace, path, before, expected)
-                    if workspace is not None and (ram() <= 8 << 30 or isinstance(preload, PanelPreload)) else None)
+                    if workspace is not None and (expected or ram() <= 8 << 30 or isinstance(preload, PanelPreload)) else None)
         raw, acquired = event_matrices(stream, f, channels, step, digest, preload, snapshot)
         after = path.stat()
         if _identity(before) != _identity(after):

@@ -8,7 +8,7 @@ private struct OffscreenEvents: View {
         if outside > 0 {
             let count = outside.formatted()
             Text(m.tr("\(count) outside","图外 \(count) 个"))
-                .font(.system(size:11.5,weight:.medium)).foregroundStyle(Color(red:0.67,green:0.32,blue:0.04))
+                .font(.system(size:11.5,weight:.medium)).foregroundStyle(Theme.adaptive(0xab520a,0xffb780))
                 .help(m.tr("Offscreen events keep their gate membership. Use Full range for outliers or Logicle for zero and negative values.",
                            "图外事件保留原门归属。用完整范围查看离群事件，零值和负值可切换到 Logicle 查看。"))
         }
@@ -122,7 +122,7 @@ struct PlotToolbar: View {
                 let active = m.tool == tool
                 Button { m.pickTool(tool) } label: {
                     Image(systemName:tool.symbol).font(.system(size:16,weight:.medium))
-                        .foregroundStyle(active ? Color.white : Theme.ink)
+                        .foregroundStyle(active ? Theme.onGreen : Theme.ink)
                         .frame(width:36,height:36)
                         .background(active ? Theme.green : hovered == tool ? Theme.background : Color.clear,
                                     in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
@@ -143,7 +143,7 @@ struct PlotToolbar: View {
                                 }
                                 Text(tool.hint(m)).supporting().lineLimit(nil)
                             }.padding(11).frame(width:216,alignment:.leading).fixedSize()
-                                .background(.white,in:RoundedRectangle(cornerRadius:9))
+                                .background(Theme.surface,in:RoundedRectangle(cornerRadius:9))
                                 .overlay(RoundedRectangle(cornerRadius:9).stroke(Theme.border))
                                 .shadow(color:.black.opacity(0.09),radius:5,y:2)
                                 .offset(x:44).allowsHitTesting(false).accessibilityHidden(true)
@@ -205,7 +205,7 @@ struct GateBar: View {
                         Text(m.tr("⌥ drag to draw overlapping gates","⌥ 拖动绘制重叠门"))
                         Text(m.tr("Esc to clear   ·   ⌘Z to undo","Esc 清除选区   ·   ⌘Z 撤销"))
                     }.font(.system(size:13)).foregroundStyle(Theme.ink).lineLimit(nil)
-                        .fixedSize(horizontal:false,vertical:true).padding(16).frame(width:265).background(.white)
+                        .fixedSize(horizontal:false,vertical:true).padding(16).frame(width:265).background(Theme.surface)
                 }
         }.supporting()
     }

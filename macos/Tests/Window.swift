@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 // Exercise a real window without posting events to other applications.
 @MainActor
@@ -109,7 +110,9 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if let channels = ProcessInfo.processInfo.environment["CYTO_REAL_AXES"] {
+                if ProcessInfo.processInfo.environment["CYTO_SETTINGS"] != nil {
+                    try await verifySettings(dir)
+                } else if let channels = ProcessInfo.processInfo.environment["CYTO_REAL_AXES"] {
                     try await verifyImportAxes(dir, signals:channels.components(separatedBy:","))
                 } else if ProcessInfo.processInfo.environment["CYTO_ANALYSIS_UI"] != nil {
                     try await verifyAnalysisTools(dir)
@@ -121,6 +124,8 @@ extension DesktopDelegate {
                     try await verifyTubePriority(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_CONCURRENCY"] != nil {
                     try await verifyConcurrency()
+                } else if let mode = ProcessInfo.processInfo.environment["CYTO_UMAP_SETUP"] {
+                    try await verifyUMAPPreparation(dir,mode:mode)
                 } else if ProcessInfo.processInfo.environment["CYTO_PROGRESS"] != nil {
                     try await verifyAnalysisProgress(dir)
                 } else if ProcessInfo.processInfo.environment["CYTO_SPREAD"] != nil {
@@ -157,6 +162,67 @@ extension DesktopDelegate {
                 exit(3)
             }
         }
+    }
+    private func verifySettings(_ dir:URL) async throws {
+        try await waitUntilReady()
+        let defaults = UserDefaults.standard, key = InterfaceAppearance.preferenceKey
+        let previous = defaults.string(forKey:key), language = workspace.language
+        defer {
+            defaults.set(previous,forKey:key)
+            InterfaceAppearance.launch.apply()
+            workspace.switchLanguage(language)
+        }
+        workspace.switchLanguage(.chinese)
+        guard NSApp.sendAction(#selector(showSettings),to:nil,from:nil),
+              let settings = NSApp.windows.first(where:{$0.title == "设置"}),
+              let menu = NSApp.mainMenu?.items.first?.submenu,
+              let item = menu.items.first(where:{$0.keyEquivalent == ","}),
+              item.action == #selector(showSettings) else { throw Failure("Settings entry points") }
+        try await waitUntilReady()
+        let catalog = AlgorithmNote.catalog(workspace)
+        guard Set(catalog.map(\.title)).count == catalog.count,
+              catalog.allSatisfy({$0.source.absoluteString.hasPrefix(GitHubUpdate.repository.absoluteString+"/blob/main/")}) else {
+            throw Failure("Invalid algorithm index")
+        }
+        var lightPNG:Data?
+        for mode in [InterfaceAppearance.light,.dark,.system] {
+            defaults.set(mode.rawValue,forKey:key)
+            try await waitUntilReady()
+            let name:NSAppearance.Name? = mode == .system ? nil : mode == .dark ? .darkAqua : .aqua
+            guard InterfaceAppearance.launch == mode, NSApp.appearance?.name == name else {
+                throw Failure("Appearance change failed for " + mode.rawValue)
+            }
+            if mode == .system {continue}
+            try capture("settings-zh-" + mode.rawValue,in:dir,sheet:settings)
+            try capture("workbench-" + mode.rawValue,in:dir)
+            if workspace.frame != nil {
+                let png = try workspace.png(.gating)
+                if let lightPNG, lightPNG != png { throw Failure("Appearance changed PNG export") }
+                lightPNG = png
+            }
+        }
+        if ProcessInfo.processInfo.environment["CYTO_SETTINGS"] == "live" {
+            guard let host = settings.contentView as? NSHostingView<AppSettings> else {throw Failure("Settings host")}
+            let updater = host.rootView.updates
+            updater.checkManually()
+            guard updater.notice == .checking else {throw Failure("Manual check did not start")}
+            await updater.pending?.value
+            try await waitUntilReady()
+            try capture("settings-update",in:dir,sheet:settings)
+            guard let result = updater.notice, result != .checking, result != .unavailable else {
+                throw Failure("GitHub release unavailable")
+            }
+            print("Settings live update result",result)
+            updater.dismiss()
+        }
+        workspace.switchLanguage(.english)
+        settings.setContentSize(NSSize(width:540,height:550))
+        try await waitUntilReady()
+        guard settings.title == "Settings", AlgorithmNote.catalog(workspace).map(\.source) == catalog.map(\.source) else {
+            throw Failure("Settings localization")
+        }
+        try capture("settings-en",in:dir,sheet:settings)
+        settings.close()
     }
     private func verifyGroupHighlights(_ dir:URL) async throws {
         try await waitUntilReady()
@@ -581,6 +647,59 @@ extension DesktopDelegate {
         else {throw Failure("Group figure restore")}
         print("Population view, group colors, group scope, multi-selection and saved layout OK")
     }
+    private func verifyUMAPPreparation(_ dir: URL, mode:String) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        guard ProcessInfo.processInfo.environment["CYTO_TEST_HOME"] != nil,
+              m.umapPreparation == .unchecked else {throw Failure("Expected isolated, lazy UMAP setup")}
+        let before = m.project
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.language = .chinese
+        m.navigate(.umap)
+        func settle() async throws {
+            for _ in 0..<500 {
+                try await Task.sleep(nanoseconds:50_000_000)
+                if m.umapPreparation != .unchecked && m.umapProcess == nil {return}
+            }
+            throw Failure("UMAP readiness timeout")
+        }
+        try await settle()
+        if mode == "fresh" {
+            guard m.umapPreparation == .required else {throw Failure("Expected setup prompt")}
+            try await waitUntilReady()
+            try capture("umap-first-use",in:dir)
+            m.prepareUMAP()
+            try await Task.sleep(nanoseconds:500_000_000)
+            m.cancelUMAPPreparation()
+            guard m.umapPreparation == .required && m.project == before else {throw Failure("Cancel changed project")}
+            m.prepareUMAP()
+            let worker = m.umapProcess
+            m.prepareUMAP()
+            guard m.umapProcess === worker else {throw Failure("Duplicate compilation")}
+            var last = -1
+            for _ in 0..<3600 {
+                try await Task.sleep(nanoseconds:100_000_000)
+                if m.umapPreparation != .compiling {break}
+                guard m.umapStepsDone >= last else {throw Failure("Progress regressed")}
+                if last != m.umapStepsDone {
+                    last = m.umapStepsDone
+                    print("UMAP steps completed",last)
+                    try capture("umap-step-\(last)",in:dir)
+                }
+            }
+            guard m.umapStepsDone == 5, last >= 2 else {throw Failure("Missing compilation progress")}
+        }
+        guard m.umapPreparation == .ready, m.project == before else {throw Failure("UMAP unavailable")}
+        try await waitUntilReady()
+        try capture("umap-ready",in:dir)
+        m.fitMap(FitOptions(indices:[0,1],features:["Blue-A","Green-A","Red-A"],limit:4200,parent:"All",epochs:30))
+        try await waitUntilReady()
+        guard m.project.embeddings?.last?.details.usesAdam == true else {throw Failure("Fit after preparation")}
+        m.checkUMAP()
+        try await settle()
+        guard m.umapPreparation == .ready else {throw Failure("Cache did not survive fit")}
+        print("UMAP setup, persistence and fit OK",mode)
+    }
     private func verifyAnalysisProgress(_ dir: URL) async throws {
         let m = workspace
         try await waitUntilReady()
@@ -590,10 +709,14 @@ extension DesktopDelegate {
                                   algorithm:"flowsom",side:8,epochs:10,limit:24000,stability:true)
         let fit = FitOptions(indices:[0,1],features:names,limit:18000,parent:"All",epochs:200)
         func during(_ stage: String, minimum: Double = 0) async throws {
-            for _ in 0..<3000 {
+            let attempts = stage == "umapFit" ? 9000 : 3000
+            for _ in 0..<attempts {
                 guard m.training else { throw Failure(m.failure ?? "Missed \(stage)") }
                 if let update = m.analysisActivity?.update, update.stage == stage {
-                    if stage == "umapInit" && update.fraction == nil { return }
+                    if stage == "umapInit" || stage == "umapFit" {
+                        guard update.fraction == nil else {throw Failure("Spurious UMAP progress")}
+                        return
+                    }
                     if let value = update.fraction, value > minimum, value < 1 { return }
                 }
                 try await Task.sleep(nanoseconds:20_000_000)
@@ -615,19 +738,21 @@ extension DesktopDelegate {
         m.language = .chinese
         m.navigate(.clusters)
         try await waitUntilReady()
-        mouse(.leftMouseDown,970,86)
-        mouse(.leftMouseUp,970,86)
-        try await Task.sleep(nanoseconds:150_000_000)
+        // Select both operations explicitly. The Clusters tab now opens
+        // cluster-only settings, and the Run button moves with the window.
+        var jointSOM = som
+        jointSOM.limit = 40000
+        jointSOM.stability = false
+        let jointMap = FitOptions(indices:[0,1],features:names,limit:100000,parent:"All",epochs:200)
+        m.runExplore(jointSOM,jointMap)
         try await during("som",minimum:0.3)
         try capture("progress-som",in:dir)
-        try await during("umapInit")
-        try capture("progress-init",in:dir)
-        try await during("umapEpochs",minimum:0.4)
-        guard m.analysisActivity?.update.total == fit.epochs else { throw Failure("Wrong UMAP total") }
+        try await during("umapFit")
         try capture("progress-umap",in:dir)
         try await waitUntilReady()
         let events = f.samples.reduce(0) { $0 + ($1.stats.first?.count ?? 0) }
         guard m.analysisActivity == nil, m.population?.mapped == min(events,100000),
+              m.project.embeddings?.last?.details.usesAdam == true,
               m.project.cluster?.result.training == min(events,40000) else { throw Failure("Combined run") }
         print("Events, training, UMAP",events,m.project.cluster!.result.training!,m.population!.mapped)
         let before = m.project
@@ -641,7 +766,7 @@ extension DesktopDelegate {
         try await Task.sleep(nanoseconds:100_000_000)
         try cancelled(before)
         m.fitMap(fit)
-        try await during("umapEpochs",minimum:0.25)
+        try await during("umapFit")
         try capture("progress-umap-en",in:dir)
         try await press("\u{1b}",53)
         try cancelled(before)

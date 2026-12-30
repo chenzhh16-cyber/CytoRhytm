@@ -154,3 +154,21 @@ int marker_bins(const unsigned char *data, size_t rows, size_t width,
     }
     return 1;
 }
+
+// Match NumPy's uniform-bin index estimate and both edge corrections. The
+// caller supplies linspace edges, including the closed upper end of the range.
+int uniform_counts(const double *values, size_t n, const double *edges,
+                   size_t bins, intptr_t *counts) {
+    double left = edges[0], right = edges[bins], span = right - left;
+    if (!bins || !(span > 0) || !isfinite(span)) return 0;
+    for (size_t i = 0; i < n; ++i) {
+        double x = values[i];
+        if (!(x >= left && x <= right)) continue;
+        size_t j = (size_t)(((x - left) / span) * bins);
+        if (j == bins) --j;
+        if (x < edges[j]) --j;
+        if (j < bins - 1 && x >= edges[j+1]) ++j;
+        ++counts[j];
+    }
+    return 1;
+}

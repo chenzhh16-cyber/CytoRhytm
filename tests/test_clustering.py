@@ -178,6 +178,9 @@ class PopulationTests(unittest.TestCase):
             r=fit(self.s,options)
         self.assertEqual(mock.call_args.kwargs,dict(neighbors=23,epochs=451,min_dist=.35,seed=37,
                                                   spread=1.,learning_rate=1.,negative_sample_rate=5))
+        with patch("engine.reduction.embed", return_value=(np.zeros((700,2)),.1)) as legacy:
+            fit(self.s,dict(options,learningRate=.1))
+        self.assertEqual(legacy.call_args.kwargs["learning_rate"], .1)
         self.assertEqual(r["count"],700)
         keys,_=select_rows(self.s,options)
         self.assertEqual(np.bincount(keys[:,0]).tolist(),[300,400])

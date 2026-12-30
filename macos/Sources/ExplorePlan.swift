@@ -10,7 +10,8 @@ struct ExplorePlan {
     init(_ doc:Project, _ options:AnalysisOptions?, _ fit:FitOptions?, reuse:Bool) {
         if let fit {
             let selected = doc.embeddingIndex.flatMap {doc.embeddings?[$0]}
-            map = reuse && selected?.options == fit && selected?.current(doc) == true ? .reuse : .train
+            map = reuse && selected?.details.usesAdam == true && selected?.options == fit &&
+                selected?.current(doc) == true ? .reuse : .train
         } else {map = .skip}
         guard var options else {clusters = .skip; return}
         if options.isSOM && options.metaMode == nil { options.metaMode = .standard }

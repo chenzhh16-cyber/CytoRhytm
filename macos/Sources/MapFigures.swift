@@ -71,8 +71,9 @@ struct RecomputeMapButton: View {
     let run: Embedding
     var body: some View {
         if run.options.indices.allSatisfy({m.project.hasPopulation(run.options.parent,in:$0)}) {
-            Button(m.tr("Run as new UMAP","另算一份 UMAP")) { m.recomputeMap(run.id) }
-                .disabled(m.training || m.busy != nil || m.importing)
+            Button(run.details.usesAdam ? m.tr("Run as new UMAP","另算一份 UMAP") :
+                    m.tr("New UMAP with Adam","用 Adam 另算一份")) { m.recomputeMap(run.id) }
+                .disabled(m.training || m.busy != nil || m.importing || m.umapPreparation != .ready)
                 .help(m.tr("Use these settings on the current data and keep the original map","沿用原参数计算当前数据，保留原图"))
         } else {
             Text(m.tr("Restore the original parent first","请先恢复原父门")).foregroundStyle(.orange)

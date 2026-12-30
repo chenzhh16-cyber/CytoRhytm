@@ -196,7 +196,7 @@ struct LocalDataManager: View {
                     .keyboardShortcut(.defaultAction)
             }
         }.disabled(working).interactiveDismissDisabled(working)
-            .padding(24).frame(width:760,height:568).background(.white)
+            .padding(24).frame(width:760,height:568).background(Theme.surface)
             .font(.system(size:13)).foregroundStyle(Theme.ink).tint(Theme.green)
             .onAppear {refresh()}
     }

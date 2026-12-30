@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 private struct ToolInput: Encodable {
     let write: (Encoder) throws -> Void
@@ -25,6 +26,7 @@ private struct Request: Encodable {
     var pointTokens: [String]?
     var selectedOnly: Bool?
     var toolInput: ToolInput?
+    var background: Bool?
 }
 struct WSPProgress: Decodable {
     enum Stage: String, Decodable { case read, prepare, gates }
@@ -109,12 +111,37 @@ struct AnalysisFailure: LocalizedError {
 final class Bridge {
     let queue: DispatchQueue
     private let gateStore:URL?
+    private let background: Bool
+    private let pressure: DispatchSourceMemoryPressure
     init(background: Bool = false, gateStore:URL? = nil) {
         self.gateStore = gateStore
+        self.background = background
         queue = DispatchQueue(label: background ? "org.cytorhytm.training" : "org.cytorhytm.analysis",
                               qos: background ? .utility : .userInitiated)
+        // Serialize with the protocol. Never interrupt a running export or
+        // start a new worker solely to release optional caches.
+        pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:queue)
+        pressure.setEventHandler { [weak self] in
+            guard let self else {return}
+            self.planes.removeAll()
+            self.linkedInputs.removeAll()
+            self.discardPendingRows()
+            self.lock.lock()
+            let running = self.child?.isRunning == true, token = self.generation
+            self.lock.unlock()
+            if running { _ = try? self.send("trimCaches",Project(),token) }
+        }
+        pressure.resume()
     }
     private var planes: [(token:String, data:Data)] = []
+    private var linkedInputs = [String:String]()
+    private var pendingRows: Data?
+    private func discardPendingRows() {
+        if pendingRows != nil, let scratch {
+            try? fm.removeItem(at:scratch.appendingPathComponent("link-input.u32"))
+        }
+        pendingRows = nil
+    }
     private let lock = NSLock()
     private var child: Process?
     private var input: FileHandle?
@@ -147,8 +174,10 @@ final class Bridge {
             guard let child = source.child, child.isRunning,
                   let input = source.input, let output = source.output, let folder = source.scratch else {return}
             source.child = nil
+            source.discardPendingRows()
             source.input = nil; source.output = nil; source.scratch = nil
             source.planes.removeAll()
+            source.linkedInputs.removeAll()
             cancel()
             let token = ticket()
             queue.sync {
@@ -170,8 +199,17 @@ final class Bridge {
     private func cleanup() {
         try? input?.close(); try? output?.close()
         input = nil; output = nil; planes.removeAll()
+        linkedInputs.removeAll(); pendingRows = nil
         if let scratch { try? fm.removeItem(at: scratch) }
         scratch = nil
+    }
+    static func workerEnvironment(temporary:URL) -> [String:String] {
+        var home = NSHomeDirectory()
+        #if UITEST || MAPTEST
+        home = ProcessInfo.processInfo.environment["CYTO_TEST_HOME"] ?? home
+        #endif
+        return ["PATH":"/usr/bin:/bin", "HOME":home, "TMPDIR":temporary.path,
+                "LC_CTYPE":"UTF-8", "PYTHONNOUSERSITE":"1", "OPENBLAS_NUM_THREADS":"1"]
     }
     private func connect(_ token: Int) throws {
         lock.lock(); defer { lock.unlock() }
@@ -191,9 +229,8 @@ final class Bridge {
             } catch { /* Optional cache. Each worker can still evaluate from source. */ }
         }
         proc.arguments = arguments
-        proc.currentDirectoryURL = folder
-        proc.environment = ["PATH":"/usr/bin:/bin", "HOME":NSHomeDirectory(), "TMPDIR":folder.path,
-                            "LC_CTYPE":"UTF-8", "PYTHONNOUSERSITE":"1", "OPENBLAS_NUM_THREADS":"1"]
+        proc.currentDirectoryURL = proc.executableURL?.deletingLastPathComponent()
+        proc.environment = Self.workerEnvironment(temporary:folder)
         proc.standardInput = inbound; proc.standardOutput = outbound
         try proc.run()
         input = inbound.fileHandleForWriting
@@ -233,7 +270,8 @@ final class Bridge {
                                                        wspProgress:command == "wsp" && progress != nil ? true : nil,
                                                        analysisProgress:command != "wsp" && progress != nil ? true : nil,
                                                        pointTokens:command == "render" ? planes.map { $0.token } : nil,
-                                                       selectedOnly:selectedOnly ? true : nil, toolInput:toolInput))
+                                                       selectedOnly:selectedOnly ? true : nil, toolInput:toolInput,
+                                                       background:background ? true : nil))
         payload.append(10)
         try input!.write(contentsOf: payload)
         var data = Data()
@@ -360,14 +398,34 @@ final class Bridge {
     }
     private func take(_ name: String) throws -> Data {
         let url = scratch!.appendingPathComponent(name)
-        defer { try? fm.removeItem(at:url) }
-        return try Data(contentsOf:url)
+        // A completed fit already wrote the exact input for its first link.
+        // Rename that inode instead of reading it into Swift and writing it
+        // back. Keep only one candidate, never overwrite a live mapping.
+        let candidate = name == "keys.u32" || name == "clusters.u32"
+        let mapped = candidate || name == "linked.f32" || name == "umap.f32"
+        let data = try Data(contentsOf:url, options:mapped ? .alwaysMapped : .mappedIfSafe)
+        if candidate {
+            discardPendingRows()
+            let next = scratch!.appendingPathComponent("link-input.u32")
+            if (try? fm.moveItem(at:url,to:next)) != nil {
+                pendingRows = data
+                return data
+            }
+        }
+        try fm.removeItem(at:url)
+        return data
     }
     func fit(_ doc: Project, _ opts: FitOptions, _ token: Int,
              progress: ((AnalysisProgress) -> Void)? = nil) throws -> Embedding {
-        let reply = try send("umap",doc,token,options:opts,progress:progress)
+        var request = opts
+        request.learningRate = opts.effectiveLearningRate
+        let reply = try send("umap",doc,token,options:request,progress:progress)
         progress?(AnalysisProgress(stage:"finish"))
         let details = try JSONDecoder().decode(FitDetails.self,from:reply)
+        guard details.usesAdam, details.optimizer == "adam", details.`init` == "recursive",
+              details.metric == "euclidean", details.compatibilityLayout == false,
+              let jobs = details.nJobs, (1...10).contains(jobs)
+        else { throw Failure("Unexpected UMAP backend. Update the analysis engine.") }
         let run = try Embedding(id:UUID(),options:opts,details:details,
             fingerprints:opts.indices.map{doc.fingerprints[$0]},gates:doc.gates,
             xy:take("umap.f32"),keys:take("keys.u32"),tubeGates:doc.tubeGates,exclusions:doc.exclusions,residual:doc.residual,tubeModes:doc.tubeModes)
@@ -378,19 +436,44 @@ final class Bridge {
         try link(doc,keys,color,token).points
     }
     func link(_ doc: Project, _ keys: Data, _ color: String, _ token: Int) throws -> LinkedRows {
-        struct Reply: Decodable { let colorScale: MapColorScale? }
+        try linked(doc,keys,color,token,population:false)
+    }
+    func linkPopulation(_ doc: Project, assignments: Data, color: String, token: Int) throws -> Data {
+        try linked(doc,assignments,color,token,population:true).points
+    }
+    private func linked(_ doc: Project, _ rows: Data, _ color: String, _ token: Int, population:Bool) throws -> LinkedRows {
+        struct Input: Encodable { let digest: String, count: Int, upload: Bool }
+        struct Reply: Decodable { let colorScale: MapColorScale?, needRows: Bool? }
+        let stride = population ? 12 : 8
+        guard !rows.isEmpty, rows.count % stride == 0 else {throw Failure("Invalid linked rows")}
+        let count = rows.count / stride
+        let command = population ? "linkPopulation" : "link"
         try connect(token)
-        let url = scratch!.appendingPathComponent("keys.u32")
-        defer { try? fm.removeItem(at:url) }
-        try keys.write(to:url,options:.atomic)
-        let reply = try send("link",doc,token,color:color)
-        let scale = try JSONDecoder().decode(Reply.self,from:reply).colorScale
+        let digest = SHA256.hash(data:rows).map { String(format:"%02x",$0) }.joined()
+        func request(upload:Bool) throws -> Reply {
+            try connect(token)
+            let url = scratch!.appendingPathComponent("link-input.u32")
+            defer { if upload { try? fm.removeItem(at:url) } }
+            if upload {
+                let ready = pendingRows == rows
+                pendingRows = nil
+                if !ready { try rows.write(to:url,options:.atomic) }
+            }
+            let input = Input(digest:digest,count:count,upload:upload)
+            let reply = try send(command,doc,token,color:color,toolInput:ToolInput(write:input.encode(to:)))
+            return try JSONDecoder().decode(Reply.self,from:reply)
+        }
+        var reply = try request(upload:linkedInputs[command] != digest)
+        if reply.needRows == true { reply = try request(upload:true) }
+        guard reply.needRows != true else {throw Failure("Missing linked rows")}
+        linkedInputs[command] = digest
+        let scale = reply.colorScale
         if let scale {
             guard scale.channel == color, [1,5].contains(scale.values.count), (0...0.5).contains(scale.inset)
             else { throw Failure("Invalid channel color scale") }
         }
         let data = try take("linked.f32")
-        guard data.count == 2*keys.count else { throw Failure("Invalid linked rows") }
+        guard data.count == 16*count else { throw Failure("Invalid linked rows") }
         return LinkedRows(points:data,colorScale:scale)
     }
     func markerSummary(_ doc:Project, run:ClusterRun, token:Int) throws -> (medians:[[Double]],percentiles:[[Double]]) {
@@ -427,11 +510,11 @@ final class Bridge {
     }
     private struct ToolOutput<Value: Decodable>: Decodable { let result: Value }
 
-    func analyze(_ doc: Project, _ settings: AnalysisOptions, _ token: Int,
+    func analyze(_ doc: Project, _ settings: AnalysisOptions, _ token: Int, upcomingMap: FitOptions? = nil,
                  progress: ((AnalysisProgress) -> Void)? = nil) throws -> Report {
         var settings = settings
         if settings.isSOM && settings.metaMode == nil { settings.metaMode = .standard }
-        let data = try send("report",doc,token,analysis:settings,progress:progress)
+        let data = try send("report",doc,token,options:upcomingMap,analysis:settings,progress:progress)
         progress?(AnalysisProgress(stage:"finish"))
         var result = try JSONDecoder().decode(AnalysisResult.self,from:data)
         if settings.kind == .statistics {

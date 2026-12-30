@@ -6,10 +6,14 @@ final class Raster {
     private let device = MTLCreateSystemDefaultDevice()
     private var bin, shade: MTLComputePipelineState?
     private var queue: MTLCommandQueue?
-    // Only touched on the serial rendering queue, after completion of the
-    // previous command buffer. CGImages always own a copy of the result.
-    private var sourceBuffer, histogramBuffer, outputBuffer: MTLBuffer?
+    // Submit and collect on the owning serial queue. GPU writes to the private
+    // histogram are ordered by the Metal queue. CPU uploads must additionally
+    // avoid overwriting a source still in use by a preceding command.
+    private var sourceBuffer, histogramBuffer: MTLBuffer?
+    private var sourceReader: MTLCommandBuffer?
     private var sourceToken: String?
+    private var binKey:(token:String,width:Int)?
+    private var sequence = 0
     private var images: [(token:String, width:Int, density:Bool, radius:Double, image:CGImage, backend:String)] = []
     private(set) var backend = "CPU"
     // Identical color stops for Metal, CPU and the legend.
@@ -74,18 +78,39 @@ final class Raster {
     }
 
     func image(_ frame: Frame, density: Bool, thumbnail: Bool = false, pointSize: Double = 1) -> CGImage? {
+        beginImage(frame,density:density,thumbnail:thumbnail,pointSize:pointSize)()
+    }
+
+    // Submission is separate from collection so a second bridge read, parent
+    // preview or gate projection can overlap this command. Only collect once.
+    func beginImage(_ frame: Frame, density: Bool, thumbnail: Bool = false, pointSize: Double = 1) -> () -> CGImage? {
         let w = thumbnail ? 512 : (density ? 1024 : 1408), h = w
-        guard frame.visibleCount(histogram:false) > 0 else { return nil }
+        guard frame.visibleCount(histogram:false) > 0 else { return { self.backend = "CPU"; return nil } }
         if let key = frame.pointToken, let index = images.lastIndex(where: {
             $0.token == key && $0.width == w && $0.density == density && $0.radius == pointSize
         }) {
             let hit = images.remove(at: index)
             images.append(hit)
-            backend = hit.backend
-            return hit.image
+            return { self.backend = hit.backend; return hit.image }
         }
+        let finish = metal(frame,w,h,density,Float(pointSize))
+        return {
+            self.collect(frame,w,h,density,pointSize,finish?())
+        }
+    }
+
+    func beginTile(_ frame:Frame,_ doc:Project,large:Bool) -> () -> BoardTile {
+        let histogram = doc.isHistogram
+        let finish = histogram ? nil : beginImage(frame,density:doc.density,thumbnail:!large,pointSize:doc.dotSize)
+        return {
+            BoardTile(image:finish?(),bins:histogram ? frame.histogram : nil,axes:frame.axes,count:frame.count,
+                      visible:frame.visibleCount(histogram:histogram),piled:frame.outsideCount(histogram:histogram))
+        }
+    }
+
+    private func collect(_ frame:Frame,_ w:Int,_ h:Int,_ density:Bool,_ pointSize:Double,_ data:Data?) -> CGImage? {
         let rgba: Data
-        if let data = metal(frame, w, h, density, Float(pointSize)) {
+        if let data {
             backend = "Metal"; rgba = data
         } else {
             backend = "CPU"; rgba = fallback(frame, w, h, density, Float(pointSize))
@@ -105,34 +130,38 @@ final class Raster {
         }
         return result
     }
-    private func metal(_ f: Frame, _ w: Int, _ h: Int, _ density: Bool, _ radius: Float) -> Data? {
+    private func metal(_ f: Frame, _ w: Int, _ h: Int, _ density: Bool, _ radius: Float) -> (() -> Data?)? {
         guard let gpu = device, let bin, let shade, let cmd = queue?.makeCommandBuffer() else { return nil }
         let pixels = w*h*4
+        guard f.points.count <= gpu.maxBufferLength, f.pointCount > 0 else {return nil}
+        sequence &+= 1
+        let reuse = binKey?.token == f.pointToken && f.pointToken != nil && binKey?.width == w
         if (histogramBuffer?.length ?? 0) < pixels {
-            histogramBuffer = gpu.makeBuffer(length:pixels, options:.storageModePrivate)
+            histogramBuffer = gpu.makeBuffer(length:pixels,options:.storageModePrivate)
+            binKey = nil
         }
-        if (outputBuffer?.length ?? 0) < pixels {
-            outputBuffer = gpu.makeBuffer(length:pixels, options:.storageModeShared)
+        guard let hist = histogramBuffer,
+              let output = gpu.makeBuffer(length:pixels,options:.storageModeShared) else {return nil}
+        if !reuse {
+            if sourceToken == nil || sourceToken != f.pointToken {
+                if (sourceBuffer?.length ?? 0) < f.points.count || sourceReader?.status != .completed {
+                    sourceBuffer = gpu.makeBuffer(length:f.points.count,options:.storageModeShared)
+                }
+                guard let src = sourceBuffer else {sourceToken = nil; return nil}
+                f.points.copyBytes(to:src.contents().assumingMemoryBound(to:UInt8.self),count:f.points.count)
+                sourceToken = f.pointToken
+            }
+            guard let clear = cmd.makeBlitCommandEncoder() else {return nil}
+            clear.fill(buffer:hist,range:0..<pixels,value:0)
+            clear.endEncoding()
         }
-        if (sourceBuffer?.length ?? 0) < f.points.count {
-            sourceBuffer = gpu.makeBuffer(length:f.points.count, options:.storageModeShared)
-            sourceToken = nil
-        }
-        guard let hist = histogramBuffer, let output = outputBuffer, let src = sourceBuffer,
-              let clear = cmd.makeBlitCommandEncoder() else { return nil }
-        if sourceToken == nil || sourceToken != f.pointToken {
-            f.points.copyBytes(to:src.contents().assumingMemoryBound(to:UInt8.self), count:f.points.count)
-            sourceToken = f.pointToken
-        }
-        clear.fill(buffer: hist, range: 0..<pixels, value: 0)
-        clear.endEncoding()
         var params = SIMD4<UInt32>(UInt32(w), UInt32(h), UInt32(f.pointCount), UInt32((radius*100).rounded())*2 + (density ? 1 : 0))
-        for i in 0...1 {
+        for i in (reuse ? 1 : 0)...1 {
             // Dispatch every original row, but normalize density by visible events.
             if i == 1 { params.z = UInt32(f.visibleCount(histogram:false)) }
             guard let e = cmd.makeComputeCommandEncoder() else { return nil }
             e.setComputePipelineState(i == 0 ? bin : shade)
-            e.setBuffer(i == 0 ? src : hist, offset: 0, index: 0)
+            e.setBuffer(i == 0 ? sourceBuffer : hist, offset: 0, index: 0)
             e.setBuffer(i == 0 ? hist : output, offset: 0, index: 1)
             e.setBytes(&params, length: 16, index: 2)
             if i == 1 {
@@ -142,9 +171,21 @@ final class Raster {
                               threadsPerThreadgroup: MTLSize(width:32,height:i == 0 ? 1 : 8,depth:1))
             e.endEncoding()
         }
-        cmd.commit(); cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { return nil }
-        return Data(bytes:output.contents(), count:pixels)
+        if !reuse {sourceReader = cmd; binKey = nil}
+        let ticket = sequence, token = f.pointToken
+        cmd.commit()
+        return {
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else {return nil}
+            // Only the latest submission owns the current histogram. Resize
+            // previews with unchanged coordinates need just the paint pass.
+            if ticket == self.sequence, let token {self.binKey = (token,w)}
+            // The provider retains this immutable output, never a scratch
+            // buffer that could change under an old tile or an export.
+            return Data(bytesNoCopy:output.contents(),count:pixels,deallocator:.custom { [output] _,_ in
+                withExtendedLifetime(output) {}
+            })
+        }
     }
     private func fallback(_ f: Frame, _ w: Int, _ h: Int, _ density: Bool, _ radius: Float) -> Data {
         var coverage = Array(repeating: Float.zero, count:w*h)

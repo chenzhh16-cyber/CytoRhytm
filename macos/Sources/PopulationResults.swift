@@ -389,7 +389,7 @@ struct PopulationResults: View {
                                 .lineLimit(1).minimumScaleFactor(0.8)
                         }
                         if mode == 2 && markers[i] == f.marker {Rectangle().strokeBorder(Theme.ink,lineWidth:1.3)}
-                    }.help(label).accessibilityLabel(label).contentShape(Rectangle())
+                    }.environment(\.colorScheme,.light).help(label).accessibilityLabel(label).contentShape(Rectangle())
             }.buttonStyle(.plain).contextMenu {
                 Button(m.tr("Copy linear median","复制线性中位数")) {m.copyHeatmap(String(raw))}
                 Button(m.tr("Copy color value","复制色阶值")) {m.copyHeatmap(String(color))}
@@ -452,7 +452,7 @@ struct PopulationResults: View {
                 }.buttonStyle(.plain).help("\(row.sizes[j]) / \(row.count)")
             }
         }.font(.system(size:12)).monospacedDigit().frame(height:28)
-            .background(active ? Theme.pale : .white)
+            .background(active ? Theme.pale : Theme.surface)
             .overlay(alignment:.leading) {if active {Rectangle().fill(Theme.green).frame(width:3).offset(x:-6).allowsHitTesting(false)}}
     }
     private var table:some View {
@@ -462,7 +462,7 @@ struct PopulationResults: View {
             LazyVStack(alignment:.leading,spacing:1,pinnedViews:[.sectionHeaders]) {
                 Section {
                     ForEach(order,id:\.self) { j in row(j,colors:colors[j],columns:columns) }
-                } header: {header(columns).background(.white)}
+                } header: {header(columns).background(Theme.surface)}
             }.padding(.horizontal,18)
         }
     }
@@ -695,6 +695,6 @@ private struct ChildGateDialog:View {
                     }.buttonStyle(ActionStyle(primary:!again)).disabled(!valid || count == 0)
                 }
             }
-        }.padding(22).frame(width:485).background(.white)
+        }.padding(22).frame(width:485).background(Theme.surface)
     }
 }

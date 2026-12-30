@@ -40,7 +40,7 @@ final class MCPCommands {
             Tool("read_table","Read a page of 16 saved rows. Null or missing values are not zero.",.read,["table_id":text,"offset":offset],["table_id"]),
             Tool("task_status","Poll an MCP job by ID for progress, result IDs, comparison output or cancellation.",.read,["task_id":text],["task_id"]),
             Tool("cancel_task","Cancel only a running analysis started through this MCP connection.",.analyze,["task_id":text],["task_id"]),
-            Tool("run_analysis","Start FlowSOM, K-means or UMAP. Omit tubes for all. limit=0 includes all, otherwise caps training or UMAP only. Markers add profile-only channels. Defaults: logicle, standardized, seed 42, grid 10, k 10, epochs 10 (UMAP 200), neighbors 15, min_dist 0.1. Reuse compatible selected results unless reuse=false. Poll task_status.",
+            Tool("run_analysis","Start FlowSOM, K-means or umap-learn 0.6.1 UMAP (recursive initialization, Adam, learning_rate 1). Omit tubes for all. limit=0 includes all, otherwise caps training or UMAP only. Markers add profile-only channels. Defaults: logicle, standardized, seed 42, grid 10, k 10, epochs 10 (UMAP 200), neighbors 15, min_dist 0.1. Reuse compatible selected results unless reuse=false. Poll task_status.",
                  .analyze,["method":choice(["flowsom","kmeans","umap"]),"tubes":tubes,"parent":text,"features":list(text,2),
                            "markers":strings,"limit":offset,"seed":offset,"k":integer(2,64),"side":integer(2,20),"epochs":integer(1,2000),
                            "neighbors":integer(2,200),"min_dist":["type":"number","minimum":0,"maximum":1] as MCPObject,
@@ -253,7 +253,7 @@ final class MCPCommands {
                 guard n >= 32, neighbors < n, epochs >= 10, ["markers","k","side","stability"].allSatisfy({a[$0] == nil}) else {throw invalid}
                 fit = FitOptions(indices:indices,features:features,limit:limit,parent:parent,neighbors:neighbors,
                     epochs:epochs,seed:seed,minDist:a["min_dist"] as? Double ?? 0.1,transform:transform,standardize:z,
-                    spread:1,learningRate:1,negativeSampleRate:5)
+                    spread:1,negativeSampleRate:5)
             } else {
                 let som = method == "flowsom", k = a["k"] as? Int ?? 10, side = a["side"] as? Int ?? 10
                 let epochs = a["epochs"] as? Int ?? 10
@@ -263,6 +263,10 @@ final class MCPCommands {
                     algorithm:method,side:som ? side : nil,epochs:epochs,limit:limit,seed:seed,transform:transform,
                     standardize:z,stability:a["stability"] as? Bool ?? false,markers:features+markers.filter{!features.contains($0)},
                     metaMode:som ? .standard : nil)
+            }
+            if fit != nil, ExplorePlan(doc,cluster,fit,reuse:reuse).map == .train,
+               m.umapPreparation != .ready {
+                throw Failure("Open UMAP in CytoRhytm and finish local compilation before starting a new fit.")
             }
             m.runExplore(cluster,fit,reuse:reuse)
             let job = newJob()

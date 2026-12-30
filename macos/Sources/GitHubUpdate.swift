@@ -4,6 +4,9 @@ import Combine
 enum GitHubUpdate: Equatable {
     case checking, newer(String), current, ahead(String), unavailable
 
+    static let repository = URL(string:"https://github.com/chenzhh16-cyber/CytoRhytm")!
+    private static let releases = repository.absoluteString + "/releases"
+    static let releasesURL = URL(string:releases + "/latest")!
     static let latest = URL(string:"https://api.github.com/repos/chenzhh16-cyber/CytoRhytm/releases/latest")!
 
     static func evaluate(_ data: Data, status: Int, installed: String) -> Self {
@@ -13,7 +16,10 @@ enum GitHubUpdate: Equatable {
         }
         guard status == 200, let release = try? JSONDecoder().decode(Release.self, from:data),
               !release.draft, !release.prerelease else { return .unavailable }
-        let tag = release.tag_name
+        return compare(tag:release.tag_name, installed:installed)
+    }
+
+    private static func compare(tag: String, installed: String) -> Self {
         let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
         func parts(_ text: String) -> [Int]? {
             let fields = text.split(separator:".", omittingEmptySubsequences:false)
@@ -28,15 +34,32 @@ enum GitHubUpdate: Equatable {
     }
 
     static func check(_ installed: String) async -> Self {
-        var request = URLRequest(url:latest, cachePolicy:.reloadIgnoringLocalCacheData, timeoutInterval:12)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField:"Accept")
-        request.setValue("CytoRhytm", forHTTPHeaderField:"User-Agent")
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 20
+        configuration.timeoutIntervalForResource = 10
         let session = URLSession(configuration:configuration)
         defer { session.invalidateAndCancel() }
+        return await check(installed) { try await session.data(for:$0) }
+    }
+
+    static func check(_ installed: String, using load: (URLRequest) async throws -> (Data, URLResponse)) async -> Self {
+        // GitHub redirects /latest to its current release tag without consuming REST API quota.
+        var page = URLRequest(url:releasesURL, cachePolicy:.reloadIgnoringLocalCacheData, timeoutInterval:8)
+        page.httpMethod = "HEAD"
+        page.setValue("CytoRhytm", forHTTPHeaderField:"User-Agent")
+        let prefix = releases + "/tag/"
+        if let (_, response) = try? await load(page),
+           (response as? HTTPURLResponse)?.statusCode == 200,
+           let url = response.url?.absoluteString, url.hasPrefix(prefix) {
+            let result = compare(tag:String(url.dropFirst(prefix.count)), installed:installed)
+            if result != .unavailable { return result }
+        }
+
+        guard !Task.isCancelled else { return .unavailable }
+        var request = URLRequest(url:latest, cachePolicy:.reloadIgnoringLocalCacheData, timeoutInterval:8)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField:"Accept")
+        request.setValue("CytoRhytm", forHTTPHeaderField:"User-Agent")
         do {
-            let (data, response) = try await session.data(for:request)
+            let (data, response) = try await load(request)
             guard let http = response as? HTTPURLResponse else { return .unavailable }
             return evaluate(data, status:http.statusCode, installed:installed)
         } catch { return .unavailable }

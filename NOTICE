@@ -15,3 +15,8 @@ This notice covers original CytoRhytm source code and documentation unless
 otherwise indicated. Third-party material retains its own license notices.
 The CytoRhytm name, logo and app icon are subject to the separate trademark
 policy in TRADEMARKS.md. No trademark rights are granted by the code license.
+
+The macOS analysis worker uses umap-learn 0.6.1, PyNNDescent, Numba,
+llvmlite and scikit-learn for UMAP. Their distribution metadata and license
+files are included under Contents/Resources/CytoEngine/_internal in the app.
+The MLX libraries support clustering and Metal supports interactive plots.

@@ -38,6 +38,20 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let workspace = Workspace()
     private lazy var mcp = MCPService()
     private var mcpPanel:NSPanel?
+    private var settingsWindow:NSWindow?
+    @MainActor @objc func showSettings() {
+        if settingsWindow == nil {
+            let settings = NSWindow(contentRect:NSRect(x:0,y:0,width:620,height:600),
+                                    styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
+            settings.isReleasedWhenClosed = false
+            settings.contentView = NSHostingView(rootView:AppSettings(m:workspace,updates:updates))
+            settings.contentMinSize = NSSize(width:540,height:410)
+            settings.center()
+            settingsWindow = settings
+        }
+        settingsWindow?.title = workspace.tr("Settings","设置")
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
     @MainActor @objc func showMCP() {
         if mcpPanel == nil {
             let panel = NSPanel(contentViewController:NSHostingController(rootView:MCPSettings(m:workspace,service:mcp)))
@@ -54,7 +68,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var closing = false
     private var opening: URL?
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.appearance = NSAppearance(named:.aqua)
+        InterfaceAppearance.launch.apply()
         workspace.warmUp()
         buildMenu()
         workspace.languageDidChange = { [weak self] in self?.buildMenu() }
@@ -141,6 +155,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @MainActor func buildMenu() {
+        settingsWindow?.title = workspace.tr("Settings","设置")
         let menu = NSMenu()
         func section(_ title: String) -> NSMenu {
             let item = NSMenuItem()
@@ -151,6 +166,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let app = section("CytoRhytm")
         app.addItem(withTitle:workspace.tr("About CytoRhytm","关于 CytoRhytm"),action:#selector(showAbout),keyEquivalent:"").target = self
+        app.addItem(withTitle:workspace.tr("Settings…","设置…"),action:#selector(showSettings),keyEquivalent:",").target = self
         app.addItem(withTitle:workspace.tr("MCP Connection…","MCP 连接…"),action:#selector(showMCP),keyEquivalent:"").target = self
         app.addItem(.separator())
         app.addItem(withTitle:workspace.tr("Check for Updates…","检查更新…"),
@@ -208,7 +224,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               Panel.allCases.indices.contains(sender.tag) else {return}
         workspace.navigate(Panel.allCases[sender.tag])
     }
-    static let releasesURL = URL(string: "https://github.com/chenzhh16-cyber/CytoRhytm/releases/latest")!
+    static let releasesURL = GitHubUpdate.releasesURL
     @MainActor @objc func checkForUpdates() {
         window.makeKeyAndOrderFront(nil)
         updates.checkManually()

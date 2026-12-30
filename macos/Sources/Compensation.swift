@@ -212,7 +212,7 @@ struct CompensationView: View {
                     .monospacedDigit().frame(height:15)
             }
         }.frame(width:side,height:side)
-        .background(active ? Theme.pale : diagonal ? Theme.background : Color.white,in:RoundedRectangle(cornerRadius:5))
+        .background(active ? Theme.pale : diagonal ? Theme.background : Theme.surface,in:RoundedRectangle(cornerRadius:5))
         .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(active ? Theme.green : Theme.grid,lineWidth:active ? 1.6 : 1))
         .overlay {
             if x == i, y == j, let stroke, stroke.small { MatrixArrow(stroke:stroke) }
@@ -255,7 +255,7 @@ struct CompensationView: View {
                             HStack(spacing:3) {
                                 Text("Y  \\  X").supporting().frame(width:81)
                                 ForEach(names.indices,id:\.self) { j in title(j).frame(width:side) }
-                            }.frame(height:26).background(.white)
+                            }.frame(height:26).background(Theme.surface)
                         }
                     }
                 }
@@ -281,7 +281,7 @@ struct CompensationView: View {
                     .overlay {
                         if let stroke, !stroke.small { MatrixArrow(stroke:stroke) }
                     }
-                    .background(.white).border(Theme.border).contentShape(Rectangle())
+                    .background(.white).environment(\.colorScheme,.light).border(Theme.border).contentShape(Rectangle())
                     .overlay {
                         MatrixDrag(move:{ drag($0,$1,x,y,small:false,shift:$2) },finish:finishDrag)
                     }
@@ -424,7 +424,7 @@ private struct MatrixStroke {
 
 private struct MatrixArrow: View {
     let stroke:MatrixStroke
-    static let amber = Color(red:0.76,green:0.32,blue:0.04)
+    static let amber = Theme.adaptive(0xc2520a,0xffb780)
     var body:some View {
         Canvas { c,size in
             let small = stroke.small, vertical = stroke.vertical

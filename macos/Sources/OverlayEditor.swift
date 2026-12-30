@@ -207,7 +207,7 @@ struct OverlayEditor: View {
                 VStack {
                     if let error {Text(error).foregroundStyle(.orange)}
                     else if let preview, rendered == key {
-                        ScrollView {FigurePanel(m:m,frame:frame,item:figure,preview:preview).frame(width:346)}
+                        ScrollView {FigurePanel(m:m,frame:frame,item:figure,preview:preview).frame(width:346).background(.white).environment(\.colorScheme,.light)}
                     } else {ProgressView()}
                 }.frame(width:380).frame(maxHeight:.infinity)
             }.frame(height:416)
@@ -221,7 +221,7 @@ struct OverlayEditor: View {
                     if updating {m.updateFigure(figure)} else {m.pinFigure(figure); m.navigate(.layout)}
                 }.keyboardShortcut(.defaultAction).disabled(rendered != key || error != nil)
             }
-        }.padding(20).background(.white).tint(Theme.green)
+        }.padding(20).background(Theme.surface).tint(Theme.green)
         .task(id:key) {
             error = nil
             guard let sources = figure.layerSources(m.project) else {

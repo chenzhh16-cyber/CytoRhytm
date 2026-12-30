@@ -23,12 +23,17 @@ final class BackgroundCalculations: ObservableObject {
     private var waiting = [Request]()
     private var running: Request?
     private var idleRelease: DispatchWorkItem?
+    private var releaseWhenIdle = false
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
     init(gateStore:URL) {
         worker = Bridge(background:true,gateStore:gateStore)
         pressure.setEventHandler { [weak self] in
-            guard let self, !self.active else {return}
+            guard let self else {return}
             self.idleRelease?.cancel()
+            if self.active {
+                self.releaseWhenIdle = true
+                return
+            }
             self.worker.cancel()
         }
         pressure.resume()
@@ -75,13 +80,19 @@ final class BackgroundCalculations: ObservableObject {
         idleRelease?.cancel()
         guard !waiting.isEmpty else {
             title = nil
+            if releaseWhenIdle {
+                releaseWhenIdle = false
+                worker.cancel()
+                return
+            }
             // The worker may hold an entire second copy of a large panel.
             let release = DispatchWorkItem { [weak self] in
                 guard let self, !self.active else {return}
                 self.worker.cancel()
             }
             idleRelease = release
-            DispatchQueue.main.asyncAfter(deadline:.now()+180,execute:release)
+            let seconds:Double = ProcessInfo.processInfo.physicalMemory <= (8 << 30) ? 45 : 180
+            DispatchQueue.main.asyncAfter(deadline:.now()+seconds,execute:release)
             return
         }
         let next = waiting.removeFirst()

@@ -14,8 +14,19 @@ def check(app):
         raise SystemExit("Expected LSMinimumSystemVersion 14.0")
     if "SUFeedURL" in info or (root / "Frameworks/Sparkle.framework").exists():
         raise SystemExit("Unexpected in-app updater in GitHub build")
-    worker = root / "Resources/CytoEngine"
-    mlx = worker / "_internal/mlx"
+    check_binaries(root, root / "Resources/CytoEngine", [root / "MacOS/CytoRhytm"])
+
+
+def check_binaries(root, worker, required):
+    internal = worker / "_internal"
+    version = internal / "engine-version.txt"
+    if not version.is_file() or not re.fullmatch(r"[0-9a-f]{64}", version.read_text().strip()):
+        raise SystemExit("Missing engine version. Run bash macos/build-worker.sh first.")
+    for package in ("umap_learn-0.6.1", "pynndescent-0.8.2", "numba-0.68.1",
+                    "llvmlite-0.50.0", "scikit_learn-1.9.1"):
+        if not (internal / f"{package}.dist-info/METADATA").is_file():
+            raise SystemExit(f"Missing UMAP dependency metadata: {package}")
+    mlx = internal / "mlx"
     shaders = mlx / "lib/mlx.metallib"
     # Metal shader libraries do not have Mach-O deployment targets. Check the
     # exact shader payload from the pinned macOS 14 mlx-metal wheel instead.
@@ -33,9 +44,13 @@ def check(app):
         with path.open("rb") as src:
             if src.read(4).hex() in {"cffaedfe", "cefaedfe", "cafebabe", "cafebabf"}:
                 binaries.append(path)
-    for path in (root / "MacOS/CytoRhytm", worker / "CytoEngine",
+    for path in (*required, worker / "CytoEngine",
                  mlx / "core.cpython-311-darwin.so", mlx / "lib/libmlx.dylib",
-                 worker / "_internal/engine/som.dylib", worker / "_internal/engine/polygon.dylib"):
+                 internal / "engine/som.dylib", internal / "engine/polygon.dylib",
+                 internal / "llvmlite/binding/libllvmlite.dylib",
+                 internal / "numba/_dispatcher.cpython-311-darwin.so",
+                 internal / "numba/np/ufunc/workqueue.cpython-311-darwin.so",
+                 internal / "sklearn/utils/_openmp_helpers.cpython-311-darwin.so"):
         if path not in binaries:
             raise SystemExit(f"Missing native component: {path}")
     output = subprocess.check_output(["otool", "-arch", "arm64", "-l", *binaries], text=True)
@@ -56,4 +71,8 @@ def check(app):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve())
+    if sys.argv[1] == "--worker":
+        worker = Path(sys.argv[2]).resolve()
+        check_binaries(worker, worker, [])
+    else:
+        check(Path(sys.argv[1]).resolve())

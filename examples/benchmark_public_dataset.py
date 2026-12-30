@@ -1,11 +1,11 @@
-"""Reproducible public-dataset UMAP benchmark comparing CytoRhytm (MLX GPU) vs CPU (umap-learn).
+"""Reproducible public-dataset UMAP benchmark comparing CytoRhytm and a direct umap-learn Adam call.
 
 Designed for Apple silicon evaluations on public high-dimensional FCS 3.0/3.1 datasets
 (e.g., FlowRepository OMIP-069 40-color PBMC or FlowKit 8-color ICS) and generates
 paper-ready Markdown/CSV tables plus a matched FlowJo manual timing protocol.
 
 Example usage:
-  # Run on public FCS files (MLX GPU only, or add --cpu-python with umap-learn installed):
+  # Run on public FCS files (use --cpu-python for an independent reference environment):
   .cytorhytm/bundle-env/bin/python -m examples.benchmark_public_dataset \
       --fcs /path/to/public_fcs_dir \
       --sizes 10000 50000 100000 \
@@ -105,17 +105,11 @@ def _run_worker(args: argparse.Namespace) -> None:
     embed_out = Path(args.embed_out)
 
     backend = args.worker
-    peak_gpu_mb: float | None = None
-    backend_version = "unknown"
-
-    if backend == "mlx":
-        import mlx.core as mx
-        from importlib.metadata import version as pkg_version
-        from engine.reduction import embed
-
-        backend_version = f"mlx {pkg_version('mlx')}, mlx-vis {pkg_version('mlx-vis')}"
-        if hasattr(mx, "reset_peak_memory"):
-            mx.reset_peak_memory()
+    from importlib.metadata import version as pkg_version
+    backend_version = f"umap-learn {pkg_version('umap-learn')} · Adam"
+    if backend == "cytorhytm":
+        from engine.reduction import DEFAULT_LEARNING_RATE, embed, umap_jobs
+        learning_rate = DEFAULT_LEARNING_RATE
         xy, elapsed = embed(
             matrix,
             neighbors=args.neighbors,
@@ -123,21 +117,20 @@ def _run_worker(args: argparse.Namespace) -> None:
             min_dist=args.min_dist,
             seed=args.seed,
         )
-        if hasattr(mx, "get_peak_memory"):
-            peak_gpu_mb = mx.get_peak_memory() / (1024 * 1024)
     elif backend == "umap-learn":
+        import numba
         import umap
-        from importlib.metadata import version as pkg_version
-
-        backend_version = f"umap-learn {pkg_version('umap-learn')}"
         model = umap.UMAP(
             n_components=2,
             n_neighbors=args.neighbors,
             n_epochs=args.epochs,
             min_dist=args.min_dist,
             random_state=args.seed,
-            low_memory=True,
+            low_memory=True, n_jobs=min(10, numba.config.NUMBA_NUM_THREADS),
+            compatibility_layout=False, optimizer="adam", init="recursive",
+            nearest_neighbor_backend="pynndescent",
         )
+        learning_rate = model.learning_rate
         t0 = perf_counter()
         xy = np.asarray(model.fit_transform(matrix), dtype="<f4")
         elapsed = perf_counter() - t0
@@ -153,9 +146,11 @@ def _run_worker(args: argparse.Namespace) -> None:
             {
                 "backend": backend,
                 "backend_version": backend_version,
+                "learning_rate": learning_rate,
                 "seconds": round(float(elapsed), 4),
                 "peak_rss_mb": round(float(peak_rss_mb), 2),
-                "peak_gpu_mb": round(float(peak_gpu_mb), 2) if peak_gpu_mb is not None else None,
+                "embedding_sha256": hashlib.sha256(xy.tobytes()).hexdigest(),
+                "n_jobs": umap_jobs() if backend == "cytorhytm" else model.n_jobs,
                 "nn_overlap": round(float(overlap), 4) if overlap is not None else None,
             },
             indent=2,
@@ -233,25 +228,12 @@ def _prepare_matrix(
     finite_mask = np.isfinite(full).all(axis=1)
     if not finite_mask.all():
         full = full[finite_mask]
-    # Standardize per channel across the combined matrix (matching CytoRhytm).
+    # Freeze one pooled matrix for comparisons across sizes. The app standardizes after sampling.
     mean = full.mean(axis=0, dtype=np.float64)
     std = full.std(axis=0, dtype=np.float64)
     std[std == 0] = 1.0
     full = ((full - mean) / std).astype("<f4")
     return full, detectors, meta
-
-
-def _check_python_has(python_exe: str, module: str) -> bool:
-    try:
-        res = subprocess.run(
-            [python_exe, "-c", f"import {module}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        return res.returncode == 0
-    except OSError:
-        return False
 
 
 def _invoke_isolated(
@@ -311,9 +293,10 @@ def _write_reports(out_dir: Path, summary: dict) -> None:
                 "Backend",
                 "Median_Seconds",
                 "Runs_Seconds",
-                "Median_Peak_RSS_MB",
-                "Median_Peak_GPU_MB",
-                "NN15_Overlap_Pct",
+                "Median_Peak_RSS_MiB",
+                "Embedding_SHA256_Run_1",
+                f"NN{summary['umap']['neighbors']}_Overlap_Pct",
+                "Learning_Rate",
             ]
         )
         for r in rows:
@@ -325,41 +308,40 @@ def _write_reports(out_dir: Path, summary: dict) -> None:
                     f"{r['median_seconds']:.3f}",
                     " / ".join(f"{x:.3f}" for x in r["runs_seconds"]),
                     f"{r['median_peak_rss_mb']:.1f}",
-                    f"{r['median_peak_gpu_mb']:.1f}" if r["median_peak_gpu_mb"] is not None else "",
+                    r["embedding_sha256"][0],
                     f"{r['nn_overlap'] * 100:.2f}" if r["nn_overlap"] is not None else "",
+                    r["learning_rate"],
                 ]
             )
 
-    # Markdown table for manuscript
+    memory = summary["hardware"]["memory_gb"]
+    memory_label = f" ({memory} GB Unified Memory)" if memory is not None else ""
     md_lines = [
         "# Public Dataset Apple Silicon UMAP Benchmark",
         "",
-        f"- **Hardware:** {summary['hardware']['chip']} ({summary['hardware']['memory_gb']} GB Unified Memory), macOS {summary['hardware']['macos']}",
+        f"- **Hardware:** {summary['hardware']['chip']}{memory_label}, macOS {summary['hardware']['macos']}",
         f"- **Dataset:** {len(summary['samples'])} FCS file(s), {summary['total_events']:,} total events, {summary['n_channels']} signal channels ({summary['transform']} + z-score)",
         f"- **UMAP Parameters:** `n_neighbors={summary['umap']['neighbors']}`, `n_epochs={summary['umap']['epochs']}`, `min_dist={summary['umap']['min_dist']}`, `seed={summary['umap']['seed']}`",
         "",
-        "| Events | Backend | Median Time (s) | Individual Runs (s) | Peak RSS (MB) | Peak GPU (MB) | 15-NN Overlap |",
-        "| ---: | :--- | ---: | :--- | ---: | ---: | ---: |",
+        f"| Events | Backend | Learning rate | Median Time (s) | Individual Runs (s) | Peak RSS (MiB) | {summary['umap']['neighbors']}-NN overlap (run 1) |",
+        "| ---: | :--- | ---: | ---: | :--- | ---: | ---: |",
     ]
     for r in rows:
-        gpu_str = f"{r['median_peak_gpu_mb']:.1f}" if r["median_peak_gpu_mb"] is not None else "—"
         nn_str = f"{r['nn_overlap'] * 100:.2f}%" if r["nn_overlap"] is not None else "—"
         runs_str = " / ".join(f"{x:.2f}" for x in r["runs_seconds"])
         md_lines.append(
-            f"| {r['events']:,} | {r['backend']} | {r['median_seconds']:.2f} | {runs_str} | {r['median_peak_rss_mb']:.1f} | {gpu_str} | {nn_str} |"
+            f"| {r['events']:,} | {r['backend']} | {r['learning_rate']} | {r['median_seconds']:.2f} | {runs_str} | {r['median_peak_rss_mb']:.1f} | {nn_str} |"
         )
 
-    # Speedup summary if both mlx and umap-learn present
     by_size: dict[int, dict[str, dict]] = {}
     for r in rows:
         by_size.setdefault(r["events"], {})[r["backend"]] = r
-    speedups = []
-    for ev, bmap in sorted(by_size.items()):
-        if "mlx" in bmap and "umap-learn" in bmap:
-            ratio = bmap["umap-learn"]["median_seconds"] / bmap["mlx"]["median_seconds"]
-            speedups.append(f"- **{ev:,} events:** CytoRhytm (MLX GPU) is **{ratio:.2f}×** faster than CPU `umap-learn` ({bmap['mlx']['median_seconds']:.2f} s vs. {bmap['umap-learn']['median_seconds']:.2f} s).")
-    if speedups:
-        md_lines.extend(["", "## MLX GPU vs. CPU (`umap-learn`) Speedup", *speedups])
+    md_lines.extend(["", "## Adam coordinate checks", "",
+                     "Each timed fit runs in a fresh process after a separate warm-up process."])
+    for ev, records in sorted(by_size.items()):
+        hashes = {h for result in records.values() for h in result["embedding_sha256"]}
+        status = "identical float32 coordinates" if len(hashes) == 1 else "coordinate mismatch"
+        md_lines.append(f"- {ev:,} events across all runs and both calls — {status}")
 
     (out_dir / "benchmark_table.md").write_text("\n".join(md_lines) + "\n")
 
@@ -377,23 +359,17 @@ def _write_reports(out_dir: Path, summary: dict) -> None:
         "",
         "## Timing & Memory Record (fill in after running on the same Mac)",
         "",
-        "| Events | Software & Version | Execution Mode | Run 1 (s) | Run 2 (s) | Run 3 (s) | Median (s) | Peak Memory (MB, Activity Monitor) | Notes |",
+        "| Events | Software & Version | Execution Mode | Run 1 (s) | Run 2 (s) | Run 3 (s) | Median (s) | Peak Memory (MiB, process RSS) | Notes |",
         "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
     ]
     for ev in sorted(by_size.keys()):
-        mlx_r = by_size[ev].get("mlx")
-        if mlx_r:
+        for key, label in (("cytorhytm", "CytoRhytm"), ("umap-learn", "Direct call")):
+            record = by_size[ev][key]
+            times = [f"{t:.2f}" for t in record["runs_seconds"][:3]]
+            cells = " | ".join(times + ["—"] * (3 - len(times)))
             flowjo_lines.append(
-                f"| {ev:,} | CytoRhytm v0.3.4 (MLX) | Apple Silicon Metal GPU | "
-                f"{' | '.join(f'{x:.2f}' for x in (mlx_r['runs_seconds'] + [0, 0, 0])[:3])} | "
-                f"{mlx_r['median_seconds']:.2f} | {mlx_r['median_peak_rss_mb']:.1f} (GPU: {mlx_r['median_peak_gpu_mb'] or 0:.1f}) | Automated |"
-            )
-        cpu_r = by_size[ev].get("umap-learn")
-        if cpu_r:
-            flowjo_lines.append(
-                f"| {ev:,} | umap-learn (CPU) | Apple Silicon CPU | "
-                f"{' | '.join(f'{x:.2f}' for x in (cpu_r['runs_seconds'] + [0, 0, 0])[:3])} | "
-                f"{cpu_r['median_seconds']:.2f} | {cpu_r['median_peak_rss_mb']:.1f} | Automated |"
+                f"| {ev:,} | {label} ({record['backend_version']}) | Apple silicon CPU | {cells} | "
+                f"{record['median_seconds']:.2f} | {record['median_peak_rss_mb']:.1f} | learning_rate={record['learning_rate']} |"
             )
         flowjo_lines.append(
             f"| {ev:,} | FlowJo v10.x (UMAP plugin) | CPU (record Rosetta vs arm64) | — | — | — | — | — | Manual stopwatch / log |"
@@ -402,7 +378,7 @@ def _write_reports(out_dir: Path, summary: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Public FCS UMAP benchmark: CytoRhytm MLX GPU vs CPU umap-learn.")
+    parser = argparse.ArgumentParser(description="Public FCS UMAP benchmark: CytoRhytm vs direct umap-learn Adam.")
     parser.add_argument("--fcs", nargs="+", help="One or more .fcs files or directories. If omitted, uses the synthetic two-tube demo.")
     parser.add_argument("--channels", nargs="+", help="Explicit detector names (default: all signal channels).")
     parser.add_argument("--sizes", nargs="+", type=int, default=[10000, 50000, 100000], help="Event counts to benchmark.")
@@ -413,12 +389,12 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--min-dist", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--mlx-python", default=sys.executable, help="Python executable with mlx and mlx-vis installed.")
+    parser.add_argument("--app-python", default=sys.executable, help="Python with the desktop analysis dependencies.")
     parser.add_argument("--cpu-python", default=sys.executable, help="Python executable with umap-learn installed.")
-    parser.add_argument("--skip-overlap", action="store_true", help="Skip 15-NN overlap calculation.")
+    parser.add_argument("--skip-overlap", action="store_true", help="Skip the first-run neighborhood overlap calculation.")
     parser.add_argument("--out", default=".cytorhytm/public-benchmark", help="Output directory for JSON/CSV/Markdown reports.")
     # Internal worker arguments
-    parser.add_argument("--worker", choices=("mlx", "umap-learn"), help=argparse.SUPPRESS)
+    parser.add_argument("--worker", choices=("cytorhytm", "umap-learn"), help=argparse.SUPPRESS)
     parser.add_argument("--matrix-path", help=argparse.SUPPRESS)
     parser.add_argument("--result-json", help=argparse.SUPPRESS)
     parser.add_argument("--embed-out", help=argparse.SUPPRESS)
@@ -429,6 +405,8 @@ def main() -> None:
         _run_worker(args)
         return
 
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     with TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         if args.fcs:
@@ -452,23 +430,7 @@ def main() -> None:
         elif total_events not in valid_sizes and max(args.sizes) > total_events:
             valid_sizes.append(total_events)
 
-        backends: list[tuple[str, str]] = []
-        if _check_python_has(args.mlx_python, "mlx_vis"):
-            backends.append(("mlx", args.mlx_python))
-        else:
-            print(f"[WARN] mlx_vis not available in {args.mlx_python}; skipping MLX GPU backend.")
-
-        if _check_python_has(args.cpu_python, "umap"):
-            backends.append(("umap-learn", args.cpu_python))
-        else:
-            print(
-                f"[INFO] umap-learn not found in {args.cpu_python}; skipping CPU umap-learn backend.\n"
-                "       To include CPU baseline, create a venv with `pip install umap-learn` and pass `--cpu-python <venv>/bin/python`."
-            )
-
-        if not backends:
-            raise RuntimeError("No UMAP backends available to benchmark.")
-
+        backends = [("cytorhytm", args.app_python), ("umap-learn", args.cpu_python)]
         rng = np.random.default_rng(args.seed)
         results = []
         for size in valid_sizes:
@@ -486,7 +448,7 @@ def main() -> None:
                 print(f"[{backend}] n={size:,} (sha={mat_sha}) warm-up...", flush=True)
                 _invoke_isolated(py_exe, backend, mat_path, tmp_dir, f"{backend}_{size}_warm", args, compute_overlap=False)
 
-                runs_sec, runs_rss, runs_gpu = [], [], []
+                runs_sec, runs_rss, hashes = [], [], []
                 nn_overlap = None
                 backend_ver = ""
                 for r in range(args.repeats):
@@ -494,15 +456,13 @@ def main() -> None:
                     rec = _invoke_isolated(py_exe, backend, mat_path, tmp_dir, f"{backend}_{size}_r{r}", args, compute_overlap=compute_ov)
                     runs_sec.append(rec["seconds"])
                     runs_rss.append(rec["peak_rss_mb"])
-                    if rec["peak_gpu_mb"] is not None:
-                        runs_gpu.append(rec["peak_gpu_mb"])
+                    hashes.append(rec["embedding_sha256"])
                     if rec["nn_overlap"] is not None:
                         nn_overlap = rec["nn_overlap"]
                     backend_ver = rec["backend_version"]
                     print(
                         f"  run {r + 1}/{args.repeats}: {rec['seconds']:.2f} s | "
-                        f"peak RSS {rec['peak_rss_mb']:.1f} MB"
-                        + (f" | peak GPU {rec['peak_gpu_mb']:.1f} MB" if rec["peak_gpu_mb"] is not None else ""),
+                        f"peak RSS {rec['peak_rss_mb']:.1f} MiB",
                         flush=True,
                     )
 
@@ -512,10 +472,12 @@ def main() -> None:
                         "matrix_sha256_prefix": mat_sha,
                         "backend": backend,
                         "backend_version": backend_ver,
+                        "learning_rate": rec["learning_rate"],
+                        "n_jobs": rec["n_jobs"],
                         "runs_seconds": runs_sec,
                         "median_seconds": round(median(runs_sec), 4),
                         "median_peak_rss_mb": round(median(runs_rss), 2),
-                        "median_peak_gpu_mb": round(median(runs_gpu), 2) if runs_gpu else None,
+                        "embedding_sha256": hashes,
                         "nn_overlap": nn_overlap,
                     }
                 )
@@ -533,6 +495,8 @@ def main() -> None:
             "channels": detectors,
             "transform": args.transform,
             "umap": {
+                "optimizer": "adam", "init": "recursive", "compatibility_layout": False,
+                "nearest_neighbor_backend": "pynndescent",
                 "neighbors": args.neighbors,
                 "epochs": args.epochs,
                 "min_dist": args.min_dist,

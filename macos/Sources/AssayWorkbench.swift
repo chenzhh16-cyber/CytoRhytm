@@ -328,7 +328,7 @@ struct AssayWorkbench: View {
                     Text(op == "patterns" ? m.tr("Patterns","全组合") : op)
                         .font(.system(size:12,weight:.medium)).frame(maxWidth:.infinity,minHeight:26)
                         .foregroundStyle(selected ? Theme.green : Theme.ink)
-                        .background(selected ? Theme.pale : Color.white,in:RoundedRectangle(cornerRadius:6))
+                        .background(selected ? Theme.pale : Theme.surface,in:RoundedRectangle(cornerRadius:6))
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -619,7 +619,7 @@ private struct AssayTable: View {
                                     .padding(.horizontal,16).padding(.bottom,7)
                             }
                             Divider()
-                        }.background(row.item == "Annexin V+" && result.input.kind == .apoptosis ? Theme.pale : Color.white)
+                        }.background(row.item == "Annexin V+" && result.input.kind == .apoptosis ? Theme.pale : Theme.surface)
                     }
                 }
             }

@@ -228,7 +228,7 @@ struct GateNamingEditor: View {
                     .keyboardShortcut(.defaultAction).disabled(issue != nil)
             }
         }.font(.system(size:13)).foregroundStyle(Theme.ink).padding(22).frame(width:396)
-            .background { RoundedRectangle(cornerRadius:14).fill(.white)
+            .background { RoundedRectangle(cornerRadius:14).fill(Theme.surface)
                 .shadow(color:.black.opacity(0.16),radius:15,y:5) }
             .overlay(RoundedRectangle(cornerRadius:14).stroke(Theme.border))
             .tint(Theme.green)

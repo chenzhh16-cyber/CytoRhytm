@@ -189,7 +189,7 @@ struct StatisticsWorkbench: View {
                 }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 Spacer()
                 if m.comparingGroups { ComparisonTablePicker(m:m) }
-            }.padding(.horizontal,18).frame(height:44).background(.white)
+            }.padding(.horizontal,18).frame(height:44).background(Theme.surface)
             Divider()
             if m.comparingGroups {
                 GroupComparisonView(m:m,frame:frame)
@@ -329,6 +329,6 @@ private struct StatisticsDialog: View {
             }
         }.onChange(of:draft.includesTotal && draft.methods.contains("pctTotal"),initial:true) { _,duplicate in
             if duplicate {draft.methods.remove("pctTotal")}
-        }.padding(22).toggleStyle(.checkbox).tint(Theme.green).background(.white)
+        }.padding(22).toggleStyle(.checkbox).tint(Theme.green).background(Theme.surface)
     }
 }

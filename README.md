@@ -2,7 +2,7 @@
 
 [简体中文](#简体中文) · [Features](#what-it-does) · [Try the demo](#build-for-macos) · [Core algorithms](#core-algorithms) · [Validation](#validation) · [Architecture](docs/architecture.md) · [Roadmap](ROADMAP.md) · [Command line](#command-line) · [Contribute](#join-the-project) · [License](#license)
 
-**CytoRhytm is a native macOS app for flow cytometry.** Open FCS files, gate populations, run FlowSOM or K-means clustering, and compute joint UMAPs on the Apple silicon GPU. Analysis runs locally. Optional [MCP sharing](docs/mcp.md) lets a connected AI client inspect summaries and plots. Clients may forward results to their model providers.
+**CytoRhytm is a native macOS app for flow cytometry.** Open FCS files, gate populations, run FlowSOM or K-means clustering, and fit joint UMAPs with umap-learn on Apple silicon. Analysis runs locally. Optional [MCP sharing](docs/mcp.md) lets a connected AI client inspect summaries and plots. Clients may forward results to their model providers.
 
 **Free and open source, forever.** Every feature in the official app is free for everyone. We’ll publish the source for every release under [GNU GPLv3](#license). No subscriptions or paid editions.
 
@@ -14,26 +14,32 @@ Open the downloaded `.dmg`, drag **CytoRhytm** onto **Applications** in the same
 
 - **Native macOS workbench (Swift + Metal)** — Hardware-accelerated scatter and density plots built for Apple silicon without Rosetta. Name gates immediately after drawing while other tubes recalculate in the background (click a tube with a clock icon to prioritize it).
 - **Multi-tube gating & compensation** — Open FCS 3.0/3.1 files, align detectors across tubes with different channel orders, draw shared or per-tube gates, and adjust compensation matrices.
-- **GPU-accelerated joint UMAP & clustering (MLX)** — Fit a joint UMAP across multiple tubes on the Apple silicon GPU, run **FlowSOM** or **K-means**, and brush any cluster or region to inspect the exact same events in original scatter/fluorescence channels.
+- **Joint UMAP and clustering** — Fit a joint UMAP across multiple tubes with umap-learn and Adam, run **FlowSOM** or **K-means**, and brush any cluster or region to inspect the exact same events in original scatter/fluorescence channels.
 - **Statistics, layouts & cell cycle** — Saved frequency, mean, and median tables exported to multi-sheet **Excel (`.xlsx`)** or **CSV**, publication-ready **PNG** layouts, and exploratory DNA cell-cycle fitting.
 - **FlowJo `.wsp` import & Python CLI** — Read-only FlowJo workspace import (reporting unmatched files, unsupported gates, and count differences) plus a standalone [Python CLI](#command-line) sharing the same gating engine for scripted verification.
 
 ## Core algorithms
 
-CytoRhytm builds on established methods in flow cytometry, machine learning and statistics. The table identifies the method behind each result and the steps implemented in CytoRhytm. Apple silicon runs the computations locally. Clustering uses the selected marker channels, even when you view a cluster on a UMAP.
+Search these 16 methods in **⋯ → Settings → About the algorithms**. Each name below links to the code. Clustering uses the selected marker channels, even when you view the clusters on a two-dimensional UMAP.
 
-| Analysis | Method and implementation |
+| Analysis and source code | Method and implementation |
 | --- | --- |
-| Compensation and scaling | [FlowUtils](https://github.com/whitews/FlowUtils) applies the spillover matrix and Logicle transform. Linear and inverse hyperbolic sine (asinh) transforms are also available. Spectral FCS files must already be unmixed. |
-| Gating | [Geometric tests](engine/gates.py) determine which events fall inside each gate. Boolean operations combine membership sets. Sample IDs and original row numbers link events back to the FCS files. |
-| [FlowSOM](https://doi.org/10.1002/cyto.a.22625) | **Standard** (default) trains an online self-organizing map and applies [consensus clustering](engine/consensus.py) following [R FlowSOM](https://rdrr.io/bioc/FlowSOM/src/R/4_metaClustering.R). Each of 100 rounds samples 90% of the nodes without replacement and groups them by average linkage. The final groups use how often two nodes clustered together when both were sampled. **Fast** preserves the earlier trainer and clusters the prototypes directly by average linkage. |
+| [Joint UMAP](engine/reduction.py) | For [UMAP](https://joss.theoj.org/papers/10.21105/joss.00861), [umap-learn 0.6.1](https://github.com/lmcinnes/umap) builds the graph, initializes coordinates recursively and fits the two-dimensional map with Adam on the CPU. |
+| [FlowSOM](engine/clustering.py) | Our [FlowSOM](https://doi.org/10.1002/cyto.a.22625) implementation offers two modes. **Standard** (default) trains an online self-organizing map and applies [consensus clustering](engine/consensus.py) following [R FlowSOM](https://rdrr.io/bioc/FlowSOM/src/R/4_metaClustering.R). Each of 100 rounds samples 90% of the nodes without replacement and groups them by average linkage. If the subsample has fewer nodes than the requested number of groups, all nodes are used. The final groups use how often two nodes clustered together when both were sampled. **Fast** preserves the earlier trainer and clusters the prototypes directly by average linkage. |
 | [K-means](engine/clustering.py) | [K-means++](https://research.google/pubs/k-means-the-advantages-of-careful-seeding/) initializes the centers. Lloyd iterations alternate between nearest-center assignment and updating each center to the mean of its assigned events. |
-| [Joint UMAP](https://joss.theoj.org/papers/10.21105/joss.00861) | [mlx-vis](https://github.com/hanxiao/mlx-vis) builds a neighborhood graph and optimizes a two-dimensional embedding using MLX and Metal. A sampled map contains only the sampled events. |
-| Population summaries | Counts and marker medians include every assigned event in the parent gate, even after sampled training. The [exact median](engine/marker_ranks.py) is the middle value, or the mean of the two middle values for an even count. Optional three-seed stability checks use the adjusted Rand index (ARI). |
-| [Control-based measurements](engine/assay.py) | Fluorescence comparisons use the mean or median and report the difference and ratio relative to a control. The positivity threshold is a selected percentile of the control. Absolute counts use acquired volume or a reference bead count, with dilution correction. |
-| Group comparisons | Depending on pairing and group count, [tests](engine/group_comparison.py) include Welch and paired t-tests, Welch and repeated-measures ANOVA, Mann–Whitney, Wilcoxon signed-rank, Kruskal–Wallis and Friedman tests. Pairwise comparisons use Holm correction. [Differential cluster analysis](engine/differential.py) uses Welch tests across biological samples with Benjamini–Hochberg correction. |
-| Quality and trends | [Acquisition checks](engine/quality.py) examine binned event rates and signal changes. Trend analysis uses Pearson or Spearman correlation and principal component analysis by singular value decomposition of standardized features. |
-| Cell cycle and proliferation | Exploratory DNA fitting uses bounded least squares with two Gaussian peaks and a smoothed S-phase component. [Proliferation analysis](engine/proliferation.py) separates generations at log-scale peak midpoints and estimates precursor counts assuming binary division. Review peak positions before interpreting results. |
+| [Cluster profiles and stability](engine/clustering.py) | Counts and marker medians include every assigned event in the parent gate, even after sampled training. The [exact median](engine/marker_ranks.py) is the middle value, or the mean of the two middle values for an even count. Optional three-seed stability checks use the adjusted Rand index (ARI). |
+| [Compensation and scaling](engine/analysis.py) | [FlowUtils](https://github.com/whitews/FlowUtils) applies the spillover matrix and Logicle transform. Other [scales](engine/desktop.py) include wide Logicle, linear, log₁₀ and asinh. Unmix spectral data before importing. CytoRhytm skips compensation for data marked as unmixed. |
+| [Gating](engine/gates.py) | Geometric tests identify events inside rectangles, ellipses, polygons, quadrants and ranges. Sample identifiers and original row numbers link selections to the FCS files. |
+| [Scatter and density plots](macos/Sources/Raster.swift) | Events are binned by pixel. Point coverage sets opacity. Density colors use a Gaussian-weighted neighborhood on a logarithmic scale. Metal renders the plot with a CPU fallback. |
+| [UMAP sampling](engine/reduction.py) | The sampler divides a total quota evenly across tubes and redistributes unused slots from smaller tubes. It also supports per-tube limits. Seeded sampling draws without replacement. Only sampled events appear on the map. |
+| [Acquisition quality](engine/quality.py) | With valid timestamps, binned counts reveal gaps and rate changes. Bin medians, median absolute deviation (MAD) and interquartile ranges help flag signal shifts. |
+| [Population statistics](engine/statistics.py) | Gate counts determine frequencies and overlap. Channel summaries include means, medians, percentiles and coefficients of variation. Mode and graph geometric mean use 1,024 bins on the plot scale. |
+| [Cell assays](engine/assay.py) | Boolean operations combine gates. Fluorescence comparisons use the mean or median and report the difference and ratio relative to a control. The positivity threshold is a selected percentile of the control. Absolute counts use acquired volume or a reference bead count, with dilution correction. Apoptosis uses four quadrants. |
+| [Group comparisons](engine/group_comparison.py) | Depending on pairing and group count, tests include Welch and paired t-tests, Welch and repeated-measures ANOVA, Mann–Whitney, Wilcoxon signed-rank, Kruskal–Wallis and Friedman tests. Pairwise comparisons use Holm correction. |
+| [Cluster differences](engine/differential.py) | Two-sided Welch t-tests compare biological samples. Benjamini–Hochberg correction controls the false discovery rate across tests. |
+| [Correlations and PCA](engine/quality.py) | Pearson correlation measures linear association and Spearman correlation compares ranks. PCA uses singular value decomposition (SVD) of standardized features. |
+| [Cell cycle](engine/explore.py) | Exploratory DNA fitting uses bounded, weighted least squares. Two Gaussian peaks model G0/G1 and G2/M, with a Gaussian-smoothed uniform component for S phase. |
+| [Cell proliferation](engine/proliferation.py) | Dye dilution peaks are separated at midpoints on a log₂ scale. Precursor estimates assume binary division and equal recovery across generations. Review peak positions before interpreting results. |
 
 See the [analysis guide](docs/macos.md) for settings, small-grid exceptions and model limitations. The [validation record](docs/validation.md#flowsom-reference) describes the reference software, test inputs and reproducible comparisons.
 
@@ -43,7 +49,7 @@ See the [analysis guide](docs/macos.md) for settings, small-grid exceptions and 
 
 We built CytoRhytm to make that back-and-forth feel natural on a Mac. The app uses [Metal to draw scatter and density plots](macos/Sources/Raster.swift). Fit a joint UMAP once and you can switch tubes without moving the points, then select a population and inspect the same events in the original channels.
 
-**High-dimensional flow cytometry is becoming routine.** As full-spectrum flow cytometry becomes more widespread, [40- to 50-color panels](https://pubmed.ncbi.nlm.nih.gov/40843630/) are appearing regularly in the literature. Forty fluorescence channels alone give you 780 pairs to plot. CytoRhytm uses MLX and Metal to [fit a joint UMAP on the Apple silicon GPU](#core-algorithms) so you can explore many markers together on your own Mac. For spectral data, start with FCS files that have already been unmixed.
+**High-dimensional flow cytometry is becoming routine.** As full-spectrum flow cytometry becomes more widespread, [40- to 50-color panels](https://pubmed.ncbi.nlm.nih.gov/40843630/) are appearing regularly in the literature. Forty fluorescence channels alone give you 780 pairs to plot. CytoRhytm [fits a joint UMAP](#core-algorithms) locally so you can explore many markers together on your own Mac. For spectral data, start with FCS files that have already been unmixed.
 
 **Researchers need to revisit their work years later.** [Apple has announced](https://support.apple.com/en-us/102527) that starting with macOS 28, Rosetta will no longer run Intel-only scientific applications on Apple silicon Macs. Both the CytoRhytm interface and its analysis engine run natively on Apple silicon.
 
@@ -69,7 +75,7 @@ After acquisition, open the FCS files in **CytoRhytm**. Keep the plate layout be
 
 ## Build for macOS
 
-To build CytoRhytm v0.3.4 from source, use an Apple silicon Mac running macOS 14 or later, arm64 Python 3.11 and the Xcode command line tools. The [MLX dependencies](macos/requirements-mlx.txt) pin the macOS 14 binaries and Metal shaders even on newer Macs. Runtime testing so far covers macOS 27.
+To build CytoRhytm from source, use an Apple silicon Mac running macOS 14 or later, arm64 Python 3.11 and the Xcode command line tools. The [MLX dependencies](macos/requirements-mlx.txt) pin the macOS 14 binaries and Metal shaders even on newer Macs. Runtime testing so far covers macOS 27.
 
 Run these commands from the repository root. Installing the dependencies requires internet access. The resulting app bundles its Python worker and can analyze files offline.
 
@@ -83,7 +89,7 @@ open -n build/CytoRhytm.app --args --project "$PWD/.cytorhytm/demo/Two tubes.cyt
 
 If reusing an environment that already has MLX installed for a newer macOS, run `.cytorhytm/bundle-env/bin/python -m pip install --force-reinstall --no-deps -r macos/requirements-mlx.txt` before building.
 
-The [example generator](examples/make_workbench.py) creates a new directory. To reopen the demo, run only the last command. On first launch, CytoRhytm follows the Mac's preferred language order for English and Chinese. A language selected in **⋯** is remembered on this Mac.
+The [example generator](examples/make_workbench.py) creates a new directory. To reopen the demo, run only the last command. On first launch, CytoRhytm follows the Mac's preferred language order for English and Chinese. Open **⋯ → Settings** (⌘,) to switch languages, choose System, Light or Dark appearance, or check for updates. Preferences stay on this Mac. Exported figures keep their white background.
 
 ## Compare two tubes
 
@@ -92,6 +98,8 @@ The synthetic panel contains six signal channels, two scatter channels and a DNA
 1. **Workspace** — Compare Tube A (52,000 events) and Tube B (64,000). Double-click a plot to inspect the gate. Choose **All** as the parent for the following analyses.
 2. **Analysis → Populations** — Choose **Cluster + UMAP**, both tubes and **Signal 1–6** for both analyses. Select **K-means**, **K = 4** and **Training → All** to train on all 116,000 events. Clustering uses the transformed, standardized signal values. You can also run FlowSOM from this panel.
 3. **UMAP** — Set **Total N** to **100,000** for UMAP and run the analysis. In the UMAP view choose **Color → Cluster**, then switch **Tube** from **All** to **Tube B**. Drag a box on either plot to inspect the corresponding events on the other.
+
+Before the first new UMAP fit, choose **Start compilation**. Local setup usually takes 1–3 minutes and uses synthetic data. Interface-only updates reuse the files saved on this Mac. Existing maps keep their coordinates. A new Adam fit can produce different coordinates from older MLX versions, even with the same seed.
 
 **Which denominator should you use?** The preview samples 50,000 events from each tube. Selections and UMAP exports cover only those rows. Use the cluster table for frequencies within the full parent gate. In this example the denominators are 52,000 for Tube A and 64,000 for Tube B. Choose **All** for UMAP sampling to include all 116,000 events in the UMAP fit.
 
@@ -151,7 +159,7 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 [主要功能](#主要功能) · [本地构建](#build-for-macos) · [核心算法](#核心算法) · [一起参与](#一起参与) · [LabRhytm](#用-labrhytm-设计流式实验) · [工作台指南](docs/macos.md) · [技术架构](docs/architecture.md) · [开发计划](ROADMAP.md)
 
-**CytoRhytm 是一款为 Apple 芯片 Mac 开发的原生流式细胞术分析软件。** 从读取 FCS、圈门、FlowSOM/K-means 分群到用 GPU 做多管联合 UMAP，分析在本机完成。手动开启 [MCP 共享](docs/mcp.md) 后，外部 AI 客户端可以读取摘要和图像，并可能将结果发送给模型服务商。
+**CytoRhytm 是一款为 Apple 芯片 Mac 开发的原生流式细胞术分析软件。** 从读取 FCS、圈门、FlowSOM/K-means 分群到用 umap-learn 做多管联合 UMAP，分析在本机完成。手动开启 [MCP 共享](docs/mcp.md) 后，外部 AI 客户端可以读取摘要和图像，并可能将结果发送给模型服务商。
 
 **永久免费，永久开源。** 官方版的所有功能对每个人免费开放，无需订阅，不设付费版。每次发布，我们都会按 [GNU GPLv3](#license) 公开对应版本的源码。
 
@@ -161,26 +169,32 @@ In `.cytorhytm/example-result/statistics.csv`, both files should give **All = 6,
 
 - **Apple 芯片原生工作台（Swift + Metal）** — 使用 Metal 绘制散点图与密度图，无需 Rosetta。画完门即可命名，当前管出图后可继续圈子门，其余样本在后台计算（点选带小钟的样本可优先计算）。
 - **多管圈门与补偿** — 读取 FCS 3.0/3.1 文件，按检测器名称自动对齐通道顺序，支持共用或单管独立门树，以及补偿矩阵微调。
-- **GPU 加速联合 UMAP 与分群（MLX）** — 在本机 Apple 芯片 GPU 上对多管样本联合拟合 UMAP，支持 **FlowSOM** 与 **K-means** 分群，框选群体可联动回查原始通道表型。
+- **联合 UMAP 与分群** — 用 umap-learn 和 Adam 对多管样本联合拟合 UMAP，支持 **FlowSOM** 与 **K-means** 分群，框选群体可联动回查原始通道表型。
 - **统计、排图与细胞周期** — 每次分析独立保存，改门后保留原结果，支持导出多表 **Excel（`.xlsx`）**、**CSV** 与 **PNG**，内置探索性 DNA 细胞周期拟合。
 - **FlowJo `.wsp` 导入与 Python 命令行** — 支持只读导入 FlowJo 工作区（自动列出未匹配样本、不支持的门及计数差异），并提供共用同一圈门引擎的 [Python CLI](#command-line) 方便批量复核。
 
 ### 核心算法
 
-CytoRhytm 的核心分析采用流式细胞术、机器学习和统计学中已有的成熟方法。下表列出每项结果使用的算法和软件实现。Apple 芯片负责本地计算。即使在 UMAP 图上查看分群，聚类依据仍是所选标记通道的表达值。
+在 **⋯ → 设置 → 关于算法** 中可按名称或说明搜索下列 16 项方法。点击表格第一列可查看对应源码。分群使用所选标记通道的表达值，UMAP 用于显示这些事件在二维空间中的位置。
 
-| 分析项目 | 算法与实现 |
+| 分析项目与源码 | 算法与实现 |
 | --- | --- |
-| 补偿与信号变换 | 使用 [FlowUtils](https://github.com/whitews/FlowUtils) 按溢出矩阵做荧光补偿，并支持 Logicle 变换，也支持线性与反双曲正弦（asinh）变换。全光谱数据须先完成光谱解混。 |
-| 圈门 | 根据[几何边界](engine/gates.py)逐事件判断归属，用布尔运算组合门。样本标识和原始行号用于回查 FCS 中的同一事件。 |
-| [FlowSOM](https://doi.org/10.1002/cyto.a.22625) 分群 | 默认使用**标准模式**。参照 [R FlowSOM](https://rdrr.io/bioc/FlowSOM/src/R/4_metaClustering.R) 自主实现在线自组织映射（SOM）和[共识聚类](engine/consensus.py)。每轮无放回抽取 90% 的节点，以平均连接法分群，重复 100 次。对每对节点，计算它们在共同入选时被分到同一群的比例，据此划分最终群体。**快速模式**保留原训练方法，直接对原型做平均连接层次聚类。 |
-| [K-means 分群](engine/clustering.py) | 用 [K-means++](https://research.google/pubs/k-means-the-advantages-of-careful-seeding/) 初始化中心，再用 Lloyd 算法交替完成最近中心分配和簇内均值更新。 |
-| [联合 UMAP 降维](https://joss.theoj.org/papers/10.21105/joss.00861) | [mlx-vis](https://github.com/hanxiao/mlx-vis) 通过 MLX 和 Metal 构建近邻图，在二维空间优化各事件的位置。抽样拟合时，图中只包含被抽到的事件。 |
-| 分群统计 | 即使采用抽样训练，计数和标记中位数仍覆盖父门内全部归群事件。[精确中位数](engine/marker_ranks.py)取排序后居中的值，偶数个事件取中间两值的平均数。可用三个随机种子重复训练，以调整兰德指数（ARI）衡量分群稳定性。 |
-| [对照与计数](engine/assay.py) | 用荧光强度均值或中位数计算样本与对照的差值和比值。以对照管指定分位数为阳性阈值。绝对计数采用采集体积法或计数微球法，并校正稀释倍数。 |
-| 组间比较 | 根据配对关系与组数选择[统计检验](engine/group_comparison.py)，包括 Welch 或配对 t 检验、Welch 或重复测量方差分析、Mann–Whitney、Wilcoxon 符号秩、Kruskal–Wallis 和 Friedman 检验。两两比较采用 Holm 校正。[分群差异分析](engine/differential.py)以生物学样本为单位，使用 Welch 检验和 Benjamini–Hochberg 多重检验校正。 |
-| 质控与趋势 | [采集质控](engine/quality.py)分段检查事件速率和信号变化。趋势分析采用 Pearson 或 Spearman 相关分析，对标准化后的特征矩阵做奇异值分解以计算主成分（PCA）。 |
-| 细胞周期与增殖 | 细胞周期采用探索性简化模型，用有界最小二乘法拟合两个高斯峰和平滑的 S 期组分。[细胞增殖](engine/proliferation.py)按对数尺度上相邻峰的中点分代，再按二分裂回推起始细胞数。解释结果前需核对峰位。 |
+| [联合 UMAP](engine/reduction.py) | [UMAP](https://joss.theoj.org/papers/10.21105/joss.00861) 采用 [umap-learn 0.6.1](https://github.com/lmcinnes/umap)，在 CPU 上构建近邻图，递归初始化坐标，再用 Adam 优化二维布局。 |
+| [FlowSOM](engine/clustering.py) | [FlowSOM](https://doi.org/10.1002/cyto.a.22625) 默认使用**标准模式**。参照 [R FlowSOM](https://rdrr.io/bioc/FlowSOM/src/R/4_metaClustering.R) 自主实现在线自组织映射（SOM）和[共识聚类](engine/consensus.py)。每轮无放回抽取 90% 的节点（若不足以分出指定群数则使用全部节点），以平均连接法分群，重复 100 次。对每对节点，计算它们在共同入选时被分到同一群的比例，据此划分最终群体。**快速模式**保留原训练方法，直接对原型做平均连接层次聚类。 |
+| [K-means](engine/clustering.py) | 用 [K-means++](https://research.google/pubs/k-means-the-advantages-of-careful-seeding/) 初始化中心，再用 Lloyd 算法交替完成最近中心分配和簇内均值更新。 |
+| [分群表型与稳定性](engine/clustering.py) | 即使采用抽样训练，计数和标记中位数仍覆盖父门内全部归群事件。[精确中位数](engine/marker_ranks.py)取排序后居中的值，偶数个事件取中间两值的平均数。可用三个随机种子重复训练，以调整兰德指数（ARI）衡量分群稳定性。 |
+| [补偿与坐标变换](engine/analysis.py) | 使用 [FlowUtils](https://github.com/whitews/FlowUtils) 按溢出矩阵做荧光补偿和 Logicle 变换。[坐标标度](engine/desktop.py)还包括宽 Logicle、线性、log₁₀ 和反双曲正弦（asinh）。全光谱数据须先解混，已解混数据跳过补偿。 |
+| [圈门](engine/gates.py) | 按矩形、椭圆、多边形、象限或区间判断门内事件。根据样本标识和原始行号回查 FCS 中的同一事件。 |
+| [散点图与密度图](macos/Sources/Raster.swift) | 将事件按像素分箱，以点的覆盖程度决定透明度。密度图对邻近像素的计数做高斯加权，再按对数标度着色。优先使用 Metal 绘图，也支持 CPU。 |
+| [UMAP 抽样](engine/reduction.py) | 按总数抽样时各管平分名额，小样本未用完的名额再分给其他管。也可指定各管抽样量。按随机种子做不放回抽样，图中只包含抽中的事件。 |
+| [采集质控](engine/quality.py) | 时间有效时按时间分箱，检查采集中断和速率变化。结合各箱中位数、中位数绝对偏差（MAD）和四分位距标记信号漂移。 |
+| [群体统计](engine/statistics.py) | 由门内计数计算频率和重叠比例。通道统计包括均值、中位数、百分位数和变异系数。众数和图形几何均值按图轴标度划分为 1,024 个区间计算。 |
+| [专项统计](engine/assay.py) | 用布尔运算组合门。用荧光强度均值或中位数计算样本与对照的差值和比值。以对照管指定分位数为阳性阈值。绝对计数采用采集体积法或计数微球法，并校正稀释倍数。按四象限统计凋亡。 |
+| [组间比较](engine/group_comparison.py) | 根据配对关系与组数选择统计检验，包括 Welch 或配对 t 检验、Welch 或重复测量方差分析、Mann–Whitney、Wilcoxon 符号秩、Kruskal–Wallis 和 Friedman 检验。两两比较采用 Holm 校正。 |
+| [分群差异](engine/differential.py) | 以生物学样本为单位做双侧 Welch t 检验，使用 Benjamini–Hochberg 方法校正多重检验，控制错误发现率。 |
+| [相关性与主成分分析](engine/quality.py) | Pearson 相关衡量线性关联，Spearman 相关比较秩次。对标准化特征矩阵做奇异值分解（SVD），得到主成分（PCA）。 |
+| [细胞周期](engine/explore.py) | 用带边界约束的加权最小二乘法探索性拟合 DNA 直方图。两个高斯峰分别表示 G0/G1 和 G2/M 期，高斯平滑后的均匀分布表示 S 期。 |
+| [细胞增殖](engine/proliferation.py) | 在 log₂ 标度上，以相邻染料稀释峰的中点划分代次。假定细胞每次一分为二且各代回收率相同，反推起始细胞数。解释结果前需核对峰位。 |
 
 参数、网格较小时的处理和模型适用范围见[分析指南](docs/macos.md)。[验证记录](docs/validation.md#flowsom-reference)提供对照软件版本、输入数据及复测方法。
 
@@ -190,7 +204,7 @@ CytoRhytm 的核心分析采用流式细胞术、机器学习和统计学中已�
 
 我们开发 CytoRhytm，最初就是想让 Mac 上的圈门和逐管比较更流畅。工作台用 [Metal 绘制散点图和密度图](macos/Sources/Raster.swift)。多管样本只需联合拟合一次 UMAP，切换样本时，图上的点留在原处。框选感兴趣的群体，就能在旁边的原始通道图中查看同一批细胞。
 
-**高维流式正在成为常态。** 随着全光谱流式技术的普及，文献中已常见 [40 至 50 色的流式面板](https://pubmed.ncbi.nlm.nih.gov/40843630/)。40 个荧光通道两两作图，就有 780 种组合。我们想把 Apple 芯片的并行计算能力用在这里。CytoRhytm 通过 MLX 和 Metal 调用 GPU，[加速多管样本的联合 UMAP 降维](#核心算法)，让研究者在自己的 Mac 上就能同时探索多个标记物的表达模式。对于全光谱流式，分析从已解混的 FCS 文件开始。
+**高维流式正在成为常态。** 随着全光谱流式技术的普及，文献中已常见 [40 至 50 色的流式面板](https://pubmed.ncbi.nlm.nih.gov/40843630/)。40 个荧光通道两两作图，就有 780 种组合。我们想把 Apple 芯片的并行计算能力用在这里。CytoRhytm 在本机[对多管样本联合拟合 UMAP](#核心算法)，让研究者在自己的 Mac 上就能同时探索多个标记物的表达模式。对于全光谱流式，分析从已解混的 FCS 文件开始。
 
 **我们希望几年后，你依然能打开当初的项目，重新核对结果。** 根据 [Apple 公布的计划](https://support.apple.com/zh-cn/102527)，从 macOS 28 开始，搭载 Apple 芯片的 Mac 将无法再通过 Rosetta 运行仅支持 Intel 架构的科研软件。CytoRhytm 的桌面界面和分析引擎都原生运行在 Apple 芯片上，无需 Rosetta 转译。
 
@@ -214,11 +228,13 @@ CytoRhytm 的核心分析采用流式细胞术、机器学习和统计学中已�
 
 双击下载的 `.dmg`，把 **CytoRhytm** 拖到同一窗口中的「应用程序」，然后推出磁盘映像。启动或切回应用时，软件会在后台检查 GitHub 正式版，每 24 小时最多自动检查一次。发现新版时，底部状态栏会显示下载入口，下载与安装由你决定。在 **CytoRhytm** 菜单可关闭 **自动检查更新**，也可手动选择 **检查更新…**。
 
-按[构建步骤](#build-for-macos)在仓库根目录运行命令，即可打开两管合成样本。需要 Apple 芯片 Mac、arm64 Python 3.11 和 Xcode 命令行工具。构建时固定使用 macOS 14 版 MLX 和 Metal 着色器，目前仅在 macOS 27 上实测。首次启动按本机偏好选择简体中文或英文，在空白页或右上角 **⋯** 切换后，本机会记住选择。
+按[构建步骤](#build-for-macos)在仓库根目录运行命令，即可打开两管合成样本。需要 Apple 芯片 Mac、arm64 Python 3.11 和 Xcode 命令行工具。构建时固定使用 macOS 14 版 MLX 和 Metal 着色器，目前仅在 macOS 27 上实测。首次启动按本机偏好选择简体中文或英文，在右上角 **⋯ → 设置**（⌘,）可切换语言，选择跟随系统、浅色或深色外观，并检查更新。偏好保存在本机，导出图片保持白底。
 
 ![在 Mac 工作区并排比较通道顺序不同的两管合成样本](docs/screenshots/board.png)
 
 在 **分析 → 分群** 中选择 **分群 + UMAP**，选中两管样本，父门设为全部事件。分群和 UMAP 都只勾选 **Signal 1–6**。分群选择 **K-means**，设置 **K = 4**，训练抽样选全量，UMAP 总 N 设为 100,000。运行后在 UMAP 视图按聚类簇着色。聚类依据变换和标准化后的六个通道计算，颜色通过样本 ID 和原始行号对应到图中的每个点。
+
+首次新建 UMAP 时，点击「开始编译」。本机准备预计需要 1–3 分钟，只使用合成数据。仅更新界面时可继续使用本机保存的编译文件。旧项目保留原坐标。即使种子相同，Adam 重新拟合的结果也可能与旧版 MLX 坐标不同。
 
 **比较群体比例时，用各管父门内的全部事件作分母。** 这里 A 管的分母是 52,000，B 管的分母是 64,000。UMAP 预览每管抽取 50,000 个事件，框选和 UMAP 导出只覆盖抽中的事件。将 UMAP 抽样设为全量，可对全部 116,000 个事件联合降维。
 
@@ -268,7 +284,7 @@ python3.11 -m venv .venv
 
 ## Scientific software
 
-CytoRhytm uses [FlowIO](https://github.com/whitews/FlowIO) for FCS input, [FlowUtils](https://github.com/whitews/FlowUtils) for compensation and transforms, and [NumPy](https://numpy.org/) and [SciPy](https://scipy.org/) for numerical analysis. [mlx-vis](https://github.com/hanxiao/mlx-vis) runs UMAP through [MLX](https://github.com/ml-explore/mlx) on Metal. See the pinned versions for the [engine](requirements-engine.txt) and [GPU backend](requirements-umap.txt).
+CytoRhytm uses [FlowIO](https://github.com/whitews/FlowIO) for FCS input, [FlowUtils](https://github.com/whitews/FlowUtils) for compensation and transforms, and [NumPy](https://numpy.org/) and [SciPy](https://scipy.org/) for numerical analysis. [umap-learn](https://github.com/lmcinnes/umap) fits the embedding. [MLX](https://github.com/ml-explore/mlx) accelerates clustering on Metal. See the pinned versions for the [engine](requirements-engine.txt) and [desktop worker](requirements-umap.txt).
 
 The WSP biexponential transform draws on FlowKit 1.3.2. See its [BSD 3-Clause license](third_party/FlowKit-LICENSE.txt).
 

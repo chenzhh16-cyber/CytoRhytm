@@ -170,6 +170,7 @@ final class MCPService:ObservableObject {
         let server = try NWListener(using:parameters)
         listener = server; workspace = m; self.secret = secret
         enabled = true; problem = nil
+        m.checkUMAP()
         m.stopMCP = { [weak self] in self?.stop() }
         server.stateUpdateHandler = { [weak self, weak server] state in
             guard let self, let server, self.listener === server else {return}

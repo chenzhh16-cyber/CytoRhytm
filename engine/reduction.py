@@ -1,4 +1,4 @@
-"""Offline UMAP fits and source-row lookup. MLX is only imported on fit."""
+"""Offline UMAP fits and source-row lookup. Load the JIT stack only on a fit."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stdout
 from functools import lru_cache
@@ -13,6 +13,9 @@ from .fcs import AnalysisError, ColumnMatrix
 from .gates import gate_column
 
 SEED = 42
+UMAP_VERSION = "0.6.1"
+UMAP_BACKEND = f"umap-learn-{UMAP_VERSION}-adam-v1"
+DEFAULT_LEARNING_RATE = 1.0
 
 
 def integer(value, lo, hi, name):
@@ -196,8 +199,10 @@ def curve_parameters(spread, min_dist):
     raise AnalysisError(f"UMAP 距离曲线拟合失败，请调整分布范围或最小距离 (spread={spread}, min_dist={min_dist})")
 
 
-def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=1., negative_sample_rate=5,
-          progress=None):
+def embed_metal_research(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=.1,
+                         negative_sample_rate=5, progress=None):
+    """Historical MLX experiment. Never selected by the desktop or CLI."""
+    from . import metal_neighbors
     try:
         import mlx.core as mx
         from mlx_vis import UMAP
@@ -220,7 +225,16 @@ def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate
         # mlx-vis reports epoch 0 after initialization, then completed epochs.
         # Never retain or send the coordinate snapshots.
         callback = (lambda epoch, _: progress("umapEpochs", epoch, epochs)) if progress else None
-        xy = np.asarray(model.fit_transform(values, epoch_callback=callback), dtype="<f4")
+        graph = None
+        if metal_neighbors.supported(values.shape, neighbors):
+            try:
+                graph = metal_neighbors.search(values, neighbors, seed)
+            except (RuntimeError, ValueError) as exc:
+                print(f"Metal neighbor search unavailable, using mlx-vis: {exc}", file=sys.stderr)
+        if graph is None:
+            xy = np.asarray(model.fit_transform(values, epoch_callback=callback), dtype="<f4")
+        else:
+            xy = metal_neighbors.layout(model, graph, callback)
         mx.synchronize()
         elapsed = perf_counter() - start
         if xy.shape != (len(values), 2) or not np.isfinite(xy).all() or not np.ptp(xy, axis=0).all():
@@ -230,6 +244,120 @@ def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate
         mx.clear_cache()
 
 
+def umap_jobs():
+    import numba
+    return min(10, numba.config.NUMBA_NUM_THREADS)
+
+
+def embed(values, *, neighbors, epochs, min_dist, seed, spread=1., learning_rate=DEFAULT_LEARNING_RATE,
+          negative_sample_rate=5, progress=None):
+    """Use the official fit end to end, including its distance curve and graph."""
+    try:
+        import umap
+        jobs = umap_jobs()
+    except Exception as exc:
+        raise AnalysisError(f"无法加载 umap-learn {UMAP_VERSION}: {exc}") from exc
+    if umap.__version__ != UMAP_VERSION:
+        raise AnalysisError(f"需要 umap-learn {UMAP_VERSION}，当前版本为 {umap.__version__}")
+
+    # The reference environment has no optional RINND. Specify the native
+    # PyNNDescent path so an extra installation cannot change seeded fits.
+    # UMAP itself uses exact distances below its small-data threshold.
+    model = umap.UMAP(
+        n_components=2, metric="euclidean", low_memory=True, n_jobs=jobs,
+        nearest_neighbor_backend="pynndescent", compatibility_layout=False,
+        init="recursive", optimizer="adam", random_state=seed, n_neighbors=neighbors,
+        n_epochs=epochs, min_dist=min_dist, spread=spread, learning_rate=learning_rate,
+        negative_sample_rate=negative_sample_rate,
+    )
+    if progress:
+        progress("umapFit")
+    start = perf_counter()
+    try:
+        xy = np.asarray(model.fit_transform(values), dtype="<f4")
+    except Exception as exc:
+        raise AnalysisError(f"umap-learn {UMAP_VERSION} 拟合失败: {exc or type(exc).__name__}") from exc
+    elapsed = perf_counter() - start
+    if (model._compatibility_layout or model._init != "recursive"
+            or model._optimizer != "adam" or model.n_jobs != jobs):
+        raise AnalysisError("umap-learn 实际配置与请求不一致")
+    if xy.shape != (len(values), 2) or not np.isfinite(xy).all() or not np.ptp(xy, axis=0).all():
+        raise AnalysisError("UMAP 坐标无效")
+    return xy, elapsed
+
+
+def _input_key(session, options):
+    indices, parent = options["indices"], options["parent"]
+    if any(parent not in session.masks[i] for i in indices):
+        raise AnalysisError("样本或父门无效")
+    tokens = tuple(session.masks[i].records[parent].token for i in indices)
+    return tokens, config_key({k:options.get(k) for k in
+        ("indices", "parent", "limit", "perTube", "tubeLimits", "seed", "features", "transform", "standardize")})
+
+
+class JointPreview:
+    """Copy only the upcoming map's rows from unstandardized clustering blocks."""
+    @classmethod
+    def prepare(cls, session, cluster, fit, cache):
+        from .cache import ram
+        if (fit["indices"] != cluster["indices"] or fit["parent"] != cluster["parent"]
+                or fit.get("transform", "logicle") != cluster.get("transform", "logicle")
+                or not set(fit["features"]) <= set(cluster["features"])):
+            return None
+        key = _input_key(session, fit)
+        if cache.get("key") == key:
+            return None
+        budget = min(32 << 20, ram() // 512)
+        available = sum(session.masks[i].records[fit["parent"]].count for i in fit["indices"])
+        # Bound the preview before allocating row keys, including custom per-tube quotas.
+        if fit.get("tubeLimits") is not None:
+            limit = sum(fit["tubeLimits"])
+        elif fit.get("perTube"):
+            limit = fit["perTube"] * len(fit["indices"])
+        else:
+            limit = fit["limit"] or available
+        if min(limit, available) * (8 + 4 * len(fit["features"])) > budget:
+            return None
+        keys, total = select_rows(session, fit)
+        cols = [cluster["features"].index(name) for name in fit["features"]]
+        return cls(key, keys, total, cols) if len(keys) >= 32 else None
+
+    def __init__(self, key, keys, total, cols):
+        self.key, self.keys, self.total = key, keys, total
+        self.values = np.empty((len(keys), len(cols)), dtype="<f4")
+        self.cols = np.asarray(cols)
+        self.filled = 0
+
+    def collect(self, block, values):
+        # Full-parent training supplies all tubes at once. Streaming supplies
+        # one tube per block, in order, with at most one producer.
+        start = 0
+        while start < len(block) and self.filled < len(self.keys):
+            tube = block[start, 0]
+            stop = len(block) if block[-1, 0] == tube else block[:, 0].searchsorted(tube, "right")
+            rows = block[start:stop, 1]
+            lo = self.filled
+            if self.keys[lo, 0] == tube:
+                end = self.keys[:, 0].searchsorted(tube, "right")
+                wanted = self.keys[lo:end, 1]
+                count = wanted.searchsorted(rows[-1], "right")
+                if count:
+                    positions = rows.searchsorted(wanted[:count])
+                    if not np.array_equal(rows[positions], wanted[:count]):
+                        return
+                    # Limit the size of the temporary advanced-indexing result.
+                    for i in range(0, count, 8192):
+                        part = positions[i:i + 8192]
+                        self.values[lo+i:lo+i+len(part)] = values[np.ix_(part + start, self.cols)]
+                    self.filled += count
+            start = stop
+
+    def publish(self, cache):
+        if self.filled == len(self.keys):
+            cache.clear()
+            cache.update(key=self.key, pending=(self.keys, self.total, self.values))
+
+
 def fit(session, options, *, progress=None, cache=None):
     if progress:
         progress("sample")
@@ -237,15 +365,14 @@ def fit(session, options, *, progress=None, cache=None):
     # path. Keep only one bounded matrix, never a fitted graph or coordinates.
     cache_key = None
     if cache is not None:
-        indices, parent = options["indices"], options["parent"]
-        if any(parent not in session.masks[i] for i in indices):
-            raise AnalysisError("样本或父门无效")
-        tokens = tuple(session.masks[i].records[parent].token for i in indices)
-        cache_key = tokens, config_key({k:options.get(k) for k in
-            ("indices", "parent", "limit", "perTube", "tubeLimits", "seed", "features", "transform", "standardize")})
+        cache_key = _input_key(session, options)
         if cache.get("key") != cache_key:
             cache.clear()
-    if cache:
+    pending = cache.pop("pending", None) if cache else None
+    if pending is not None:
+        cache.clear()
+        keys, available, values = pending
+    elif cache:
         keys, available, values = cache["data"]
     else:
         keys, available = select_rows(session, options)
@@ -259,7 +386,7 @@ def fit(session, options, *, progress=None, cache=None):
     seed = options.get("seed", SEED)
     minimum = options.get("minDist",.1)
     spread = options.get("spread",1.)
-    rate = options.get("learningRate",1.)
+    rate = options.get("learningRate", DEFAULT_LEARNING_RATE)
     negatives = integer(options.get("negativeSampleRate",5),1,50,"negative_sample_rate")
     normalize = options.get("standardize", True)
     if (any(type(p) not in (float,int) or not np.isfinite(p) for p in (minimum,spread,rate))
@@ -267,7 +394,8 @@ def fit(session, options, *, progress=None, cache=None):
         raise AnalysisError("请检查最小距离、分布范围与学习率")
     transform = options.get("transform","logicle")
     if not cache:
-        values = gather(session, keys, features, transform=transform, progress=progress)
+        if pending is None:
+            values = gather(session, keys, features, transform=transform, progress=progress)
         if progress:
             progress("scale")
         mean, std = values.mean(axis=0, dtype=np.float64), values.std(axis=0, dtype=np.float64)
@@ -291,7 +419,10 @@ def fit(session, options, *, progress=None, cache=None):
     xy.tofile(session.directory / "umap.f32")
     keys.tofile(session.directory / "keys.u32")
     return dict(count=len(keys), available=available, seconds=seconds, seed=seed, neighbors=neighbors,
-                epochs=epochs, minDist=minimum, preprocessing=transform+"-signals-linear-other-"+("zscore" if normalize else "unscaled")+"-v1")
+                backend=UMAP_BACKEND, nJobs=umap_jobs(), optimizer="adam", init="recursive",
+                metric="euclidean", compatibilityLayout=False, spread=spread, learningRate=rate,
+                negativeSampleRate=negatives, epochs=epochs, minDist=minimum,
+                preprocessing=transform+"-signals-linear-other-"+("zscore" if normalize else "unscaled")+"-v1")
 
 
 def color_scale(session, name, low, high, pad):

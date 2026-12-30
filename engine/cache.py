@@ -80,6 +80,15 @@ class ColumnCache:
             self.budget = budget
             self._trim()
 
+    def trim_inactive(self):
+        """Release cold transforms without permanently lowering the LRU budget."""
+        with self.lock:
+            for key in list(self.entries):
+                if key[0] != self.active:
+                    self.size -= self.entries.pop(key)[1]
+            while self.size > self.budget // 4:
+                self.size -= self.entries.popitem(last=False)[1][1]
+
     def _trim(self):
         if self.size <= self.budget and len(self.entries) <= 4096:
             return

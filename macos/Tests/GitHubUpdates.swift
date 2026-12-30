@@ -21,6 +21,39 @@ enum GitHubUpdateTests {
         }
         precondition(GitHubUpdate.evaluate(Data(),status:200,installed:"0.3.9") == .unavailable)
 
+        let tagURL = "https://github.com/chenzhh16-cyber/CytoRhytm/releases/tag/v0.4.1"
+        func lookup(_ destination: String?, status: Int = 200, apiStatus: Int = 403,
+                    expectAPI: Bool = true) async -> GitHubUpdate {
+            var requests = 0
+            let result = await GitHubUpdate.check("0.4.0") { request in
+                requests += 1
+                if requests == 1 {
+                    precondition(request.url == GitHubUpdate.releasesURL && request.httpMethod == "HEAD")
+                    guard let destination else { throw URLError(.timedOut) }
+                    return (Data(), HTTPURLResponse(url:URL(string:destination)!,statusCode:status,
+                                                    httpVersion:nil,headerFields:nil)!)
+                }
+                precondition(request.url == GitHubUpdate.latest && request.httpMethod == "GET")
+                let data = Data(#"{"tag_name":"v0.4.0","draft":false,"prerelease":false}"#.utf8)
+                return (data, HTTPURLResponse(url:GitHubUpdate.latest,statusCode:apiStatus,
+                                              httpVersion:nil,headerFields:nil)!)
+            }
+            precondition(requests == (expectAPI ? 2 : 1))
+            return result
+        }
+        let fromPage = await lookup(tagURL,expectAPI:false)
+        precondition(fromPage == .newer("0.4.1"))
+        let fallback = await lookup(nil,apiStatus:200)
+        precondition(fallback == .current)
+        let limited = await lookup(tagURL,status:503)
+        precondition(limited == .unavailable)
+        for invalid in [tagURL + "-beta", tagURL + "/extra", "https://github.com/login",
+                        "https://github.com/other/CytoRhytm/releases/tag/v9.9.9",
+                        "https://example.org/chenzhh16-cyber/CytoRhytm/releases/tag/v9.9.9"] {
+            let result = await lookup(invalid)
+            precondition(result == .unavailable)
+        }
+
         let suite = "org.cytorhytm.updates.test." + UUID().uuidString
         let defaults = UserDefaults(suiteName:suite)!
         defer { defaults.removePersistentDomain(forName:suite) }

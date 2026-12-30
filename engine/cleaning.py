@@ -42,8 +42,9 @@ def profile(session, project, name):
     if not len(x) or name not in prepared.sample.detectors:
         raise AnalysisError("请选择非空样本和有效通道")
     y = prepared.corrected[:,prepared.sample.detectors.index(name)]
-    order = np.argsort(x, kind="stable")
-    clock = x[order]
+    reversed_time = channel is not None and bool(np.any(x[1:] < x[:-1]))
+    order = np.argsort(x, kind="stable") if reversed_time else None
+    clock = x[order] if reversed_time else np.ascontiguousarray(x)
     clock.astype("<f8",copy=False).tofile(session.directory / "acquisition.f64")
     # Summaries aid visual inspection only. Counts and masks use actual times.
     n = min(200, max(1, len(x)//30)) if clock[-1] > clock[0] else 1
@@ -51,6 +52,7 @@ def profile(session, project, name):
     cuts = np.r_[0, np.searchsorted(clock,edges[1:-1]), len(clock)]
     trace = []
     for lo,hi in zip(cuts,cuts[1:]):
-        trace.append(np.percentile(y[order[lo:hi]], [10,50,90]).tolist() if lo < hi else [])
+        rows = order[lo:hi] if reversed_time else slice(lo, hi)
+        trace.append(np.percentile(y[rows], [10,50,90]).tolist() if lo < hi else [])
     return dict(channel=channel, unit=unit, count=len(x), low=float(clock[0]), high=float(clock[-1]),
-                counts=np.diff(cuts).tolist(), trace=trace, reversed=bool(np.any(x[1:] < x[:-1])))
+                counts=np.diff(cuts).tolist(), trace=trace, reversed=reversed_time)

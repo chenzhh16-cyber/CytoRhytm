@@ -66,9 +66,8 @@ class AnalysisProgressTests(unittest.TestCase):
 
     def test_umap_pipe_survives_diagnostic_redirect_and_throttling(self):
         def fit(values, **options):
-            print("MLX diagnostic")
-            for i in range(options["epochs"] + 1):
-                options["progress"]("umapEpochs", i, options["epochs"])
+            print("UMAP diagnostic")
+            options["progress"]("umapFit")
             return values[:, :2], 0.1
 
         output = StringIO()
@@ -82,7 +81,9 @@ class AnalysisProgressTests(unittest.TestCase):
         self.assertTrue(all(e["protocol"] == 2 and e["serial"] == 47 for e in events))
         updates = [e["progress"] for e in events]
         self.assertIn({"stage": "umapInit"}, updates)
-        self.assertEqual([p["current"] for p in updates if p["stage"] == "umapEpochs"], [0, 12])
+        self.assertIn({"stage": "umapFit"}, updates)
+        self.assertFalse(any(p["stage"] == "umapEpochs" for p in updates))
+        self.assertEqual([p["current"] for p in updates if p["stage"] == "features"], [0, 6])
         self.assertEqual(updates[-1], {"stage": "write"})
 
     def test_opt_in_failure_and_next_request(self):

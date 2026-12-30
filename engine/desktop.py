@@ -182,7 +182,27 @@ def _probe_rows(n):
     return rows
 
 
-def _tube_limits(values, scale, edges=None):
+def _scatter_limits(ordered, lo, hi, width, support):
+    """Ignore a detached singleton or pair, never a probe-thinned population."""
+    # The probe always includes the first and last events. Even two acquisition
+    # spikes can therefore be overrepresented. Only consult the full root when
+    # an empty gap exceeds the width of the central 90% of this tube.
+    for count in (2, 1):
+        j = lo + count
+        if ordered[j] - ordered[j-1] > width and not support(
+                (float(ordered[j]) + float(ordered[j-1])) / 2, True):
+            lo = j
+            break
+    for count in (2, 1):
+        j = hi - count
+        if ordered[j] - ordered[j-1] > width and not support(
+                (float(ordered[j]) + float(ordered[j-1])) / 2, False):
+            hi = j
+            break
+    return lo, hi
+
+
+def _tube_limits(values, scale, edges=None, *, scatter_support=None):
     """Estimate in display units, without assuming $PnR bounds corrected events."""
     if not len(values):
         return None
@@ -210,7 +230,9 @@ def _tube_limits(values, scale, edges=None):
             span = max(span, left-float(ordered[1]), float(ordered[-2])-right)
     lo = ordered.searchsorted(left - 4*span)
     hi = ordered.searchsorted(right + 4*span, side="right")
-    if n >= 20 and right > left:
+    if scatter_support is not None and n >= 100 and right > left:
+        lo, hi = _scatter_limits(ordered, lo, hi, right-left, scatter_support)
+    elif n >= 20 and right > left:
         # Do not let a single isolated event exploit the nonlinear search floor.
         if ordered[lo+1]-ordered[lo] > 2*(right-left):
             lo += 1
@@ -441,6 +463,22 @@ class Session:
     cluster_cache: dict = field(default_factory=dict)
     gate_store: Path | None = None
     focused_rows: tuple | None = None
+    links: dict = field(default_factory=dict)
+    background: bool = False
+
+    def trim_caches(self):
+        """Called between requests only. Keep the verified panel and gate state."""
+        self.links.clear()
+        self.umap_cache.clear()
+        self.cluster_cache.clear()
+        self.focused_rows = None
+        self.views.clear()
+        if self.columns is not None:
+            self.columns.trim_inactive()
+        for item in self.prepared:
+            for matrix in (item.sample.raw, item.sample.acquired, item.corrected):
+                if hasattr(matrix, "trim_decoded"):
+                    matrix.trim_decoded()
 
     def cache_columns(self):
         # Bounded per-session cache. Skip transforms on unused channels, especially
@@ -562,7 +600,27 @@ class Session:
                 raw_edges = self.axis_bounds[i][:, channel]
                 if scale != "log10" or raw_edges[0] > 0:
                     edges = transform_axis(raw_edges, scale)
-            extent = _tube_limits(col if valid is None else col[valid], scale, edges)
+            def supported(cut, lower):
+                # Only a suspicious linear scatter tail needs this check. Count
+                # events in bounded blocks, without caching another full column.
+                if len(col) == len(prepared.corrected):
+                    return False  # The probe already contains every event.
+                total = 0
+                root = self.masks[i]["All"] if self.exclusions[i] else None
+                for start_row in range(0, len(prepared.corrected), 131072):
+                    block = slice(start_row, start_row + 131072)
+                    raw = prepared.corrected[block, channel]
+                    tail = raw < cut if lower else raw > cut
+                    if root is not None:
+                        tail &= root[block]
+                    total += np.count_nonzero(tail)
+                    if total > 2:
+                        return True
+                return False
+
+            scatter = scale == "linear" and prepared.sample.channels[channel].role in ("fsc", "ssc")
+            extent = _tube_limits(col if valid is None else col[valid], scale, edges,
+                                  scatter_support=supported if scatter else None)
             if extent is not None:
                 bounds = extent if bounds is None else (min(bounds[0], extent[0]), max(bounds[1], extent[1]))
         self.panel_axes[key] = len(self.prepared), bounds
@@ -704,6 +762,13 @@ class Session:
             fingerprints = dict(zip(paths, project["fingerprints"]))
             store = self.column_store(key)
             panel_bytes = sum(k[3] for k in key)
+            # Also consume existing private snapshots on larger Macs. Analysis
+            # can select just one tube from a large prefetched panel. Do not
+            # change first render, append, or selected-tube preload policy.
+            if (not prefetch_axes and self.gate_store is not None
+                    and len(fingerprints) == len(paths) and
+                    (panel_bytes >= SHARED_PANEL_BYTES or self.background)):
+                store = self.gate_store
             axes = (project["x"] or "FSC-A", project["y"] or "SSC-A")
             prefetch = (prefetch_axes and self.gate_store is not None and panel_bytes >= SHARED_PANEL_BYTES
                         and project["mode"] in ("auto","raw","already","unmixed")
@@ -780,6 +845,8 @@ class Session:
                 # at least 256 MiB for switching tubes and extra markers.
                 compact = sum(getattr(s.acquired, "preload_bytes", 0) for s in samples)
                 self.columns.resize(max(memory // 32, min(memory // 16, memory // 8 - compact)))
+            if self.background and not prefetch_axes and self.gate_store is not None:
+                self.columns.resize(min(self.columns.budget, memory // 64))
         rules = tuple(plan.get("sample_gates", {}).get(s.id, plan["gates"]) for s in samples)
         # Editing an isolated tube should not invalidate every other population.
         filters = tuple(plan.get("exclusions", {}).get(s.id) for s in samples)
@@ -954,6 +1021,13 @@ class Session:
             return self.summary(len(self.prepared)-1)
         if command == "handoff":
             from .handoff import export
+            # The handoff joins saved labels to original rows. Recheck source
+            # bytes independently even when every display snapshot was warm.
+            from hashlib import file_digest
+            for key, sample in zip(self.key, self.panel.samples):
+                with key[0].open("rb") as stream:
+                    if file_digest(stream, "sha256").hexdigest() != sample.fingerprint:
+                        raise AnalysisError("源数据已改变，取消导出")
             export(self, plan)
             return {}
         if command == "export":
@@ -1072,6 +1146,12 @@ class Session:
         if message["protocol"] != PROTOCOL:
             raise AnalysisError("请更新应用和分析内核")
         project = message["project"]
+        # The WSP importer transfers its session to the foreground bridge.
+        # Preserve the interactive cache policy on that handoff.
+        self.background = message.get("background") is True and message["command"] != "wsp"
+        if message["command"] == "trimCaches":
+            self.trim_caches()
+            return {}
         if message["command"] == "gateSummary":
             return self.gate_summary(project)
         if message["command"] == "gateSummaries":
@@ -1122,13 +1202,26 @@ class Session:
                 view = self
             if "prototype" in message:
                 opts["prototype"] = message["prototype"]
+            if opts["kind"] == "clusters" and message.get("options"):
+                from .reduction import JointPreview
+                preview = JointPreview.prepare(view, opts, message["options"], self.umap_cache)
+                result = analyze(view, opts, project["scales"], progress=progress, upcoming=preview)
+                if preview is not None:
+                    preview.publish(self.umap_cache)
+                return result
             return analyze(view, opts, project["scales"], progress=progress)
+        if message["command"] == "linkPopulation" or (message["command"] == "link" and "toolInput" in message):
+            from .linked_rows import link
+            return link(self, project, message)
         if message["command"] in ("umap", "link"):
             from . import reduction
             if message["command"] == "umap":
                 opts = message["options"]
                 view = self.analysis_view(project, opts["indices"], opts["parent"], progress)
                 return reduction.fit(view, opts, progress=progress, cache=self.umap_cache)
+            # Legacy protocol 2 writers can reuse the filename, never a
+            # previous output inode retained by the incremental reader.
+            (self.directory / "linked.f32").unlink(missing_ok=True)
             return reduction.link(self, project, message)
         return self.execute(message["command"], project, message.get("draft"),
                             point_tokens=message.get("pointTokens"), selected_only=message.get("selectedOnly") is True,

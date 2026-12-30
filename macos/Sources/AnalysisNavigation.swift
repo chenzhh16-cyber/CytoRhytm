@@ -38,7 +38,7 @@ struct AnalysisNavigation: View {
             row(compact:false)
             row(compact:true)
         }.padding(.horizontal,12).frame(maxWidth:.infinity).frame(height:41)
-            .background(.white).overlay(alignment:.bottom) { Rectangle().fill(Theme.border).frame(height:1) }
+            .background(Theme.surface).overlay(alignment:.bottom) { Rectangle().fill(Theme.border).frame(height:1) }
             .disabled(!m.canNavigate || m.importing)
     }
 }

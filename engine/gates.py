@@ -5,7 +5,7 @@ import numpy as np
 
 from .analysis import Prepared, fields, number, _transform
 from .fcs import AnalysisError
-from .cache import Masks, config_key
+from .cache import Masks, Population, config_key
 from . import polygon
 
 
@@ -96,7 +96,7 @@ def _time_rectangle(rule, x, y, clock):
     bounds = list(rule["bounds"])
     cols = [x,y]
     for j,axis in enumerate(("x","y")):
-        if j*2 >= len(bounds) or rule[axis].casefold() != "time" or not len(cols[j]):
+        if j*2 >= len(bounds) or rule[axis].casefold() != "time" or cols[j] is None or not len(cols[j]):
             continue
         cols[j] = cols[j].astype(np.float32).astype(float)
         if clock and "minimum" in clock:
@@ -201,7 +201,7 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
         if packed and focused_rows is not None and focused_rows[0] is masks.records[parent].token:
             return focused_rows[1]
         mask = masks[parent]
-        return np.flatnonzero(mask) if np.count_nonzero(mask) < .75 * len(mask) else None
+        return np.flatnonzero(mask) if packed or np.count_nonzero(mask) < .75 * len(mask) else None
 
     # Scoped arrays live for this evaluation only. Share them across siblings,
     # including quadrants, but never key the full-column cache by a row subset.
@@ -214,7 +214,7 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
             cached = subset(axis, transform, rows) if subset else None
             return cached if cached is not None else gate_column(prepared, axis, transform, rows=rows)
 
-    def pair(axes, transforms, parent, rows):
+    def pair(axes, transforms, parent, rows, kind):
         # Only the tube owner mutates scoped and masks. A spare worker may
         # transform the second independent axis while we compute the first.
         args = [(a, transforms.get(a), rows) for a in axes]
@@ -225,6 +225,11 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
                 and all(isinstance(t, dict) and t.get("kind") in ("logicle", "wsp") for _, t, _ in args)):
             future = axis_pool.submit(load, *args[1])
         for j, key in enumerate(keys):
+            # Desktop range gates leave the unused axis untransformed. Still
+            # evaluate any explicit transform supplied by an imported plan.
+            if args[j][1] is None and kind == ("rangeY", "rangeX")[j]:
+                yield None, None
+                continue
             if key in scoped:
                 yield scoped[key]
                 continue
@@ -281,11 +286,17 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
                 raise AnalysisError("Invalid population membership") from exc
             if len(payload) != (n+7)//8 or n%8 and payload[-1] >> (n%8):
                 raise AnalysisError("Invalid population length")
-            flags = np.unpackbits(np.frombuffer(payload,dtype=np.uint8), bitorder="little", count=n)
+            bits = np.frombuffer(payload, dtype=np.uint8)
             if packed:
-                masks.add(name, flags, parent, key)
+                # Both masks already have matching little-endian row order and
+                # zero padding. Intersect before counting, without an N-row copy.
+                selected = bits & masks.records[parent].bits
+                selected.setflags(write=False)
+                record = Population(selected, int(np.bitwise_count(selected).sum()))
+                masks.records[name] = masks.by_rule[key] = record
             else:
-                masks[name] = masks[parent] & flags.astype(bool)
+                flags = np.unpackbits(bits, bitorder="little", count=n).view(bool)
+                masks[name] = masks[parent] & flags
             continue
         transforms = rule.get("axis_transforms", {})
         fields(transforms, axes, "门坐标变换")
@@ -293,7 +304,7 @@ def populations(prepared: Prepared, gates, *, column=None, subset=None, exclusio
             with np.errstate(over="raise", invalid="raise"):
                 # The WSP acquisition-start correction needs the entire tube.
                 rows = parent_rows(parent) if parent != "All" and not rule.get("wspTimeEdge") else None
-                (x, vx), (y, vy) = pair(axes, transforms, parent, rows)
+                (x, vx), (y, vy) = pair(axes, transforms, parent, rows, rule["kind"])
                 inside = _inside(rule, x, y, prepared.time_axis)
                 if vx is not None and rule["kind"] != "rangeY":
                     inside &= vx

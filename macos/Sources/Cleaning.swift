@@ -202,7 +202,7 @@ struct CleaningDialog:View {
             } else {
                 HStack { if let error {Text(error)} else {ProgressView()}; Spacer();cancel }.frame(height:345)
             }
-        }.padding(22).frame(width:748).background(.white).tint(Theme.green)
+        }.padding(22).frame(width:748).background(Theme.surface).tint(Theme.green)
         .task(id:channel) {
             error = nil
             profile = nil

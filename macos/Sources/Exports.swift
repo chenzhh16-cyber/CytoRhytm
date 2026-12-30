@@ -39,10 +39,11 @@ struct DataExport {
             }
         } else if panel == .umap, let run, let linked {
             let preview = run.details.count < run.details.available ? "preview" : "full"
-            line(common+",run_id,mode,row_index,umap_1,umap_2,selected,highlight_gate,in_highlight_gate,cluster,cluster_run_id,n_neighbors,min_dist,epochs,seed,spread,learning_rate,negative_sample_rate")
+            line(common+",run_id,mode,row_index,umap_1,umap_2,selected,highlight_gate,in_highlight_gate,cluster,cluster_run_id,n_neighbors,min_dist,epochs,seed,spread,learning_rate,negative_sample_rate,umap_backend,n_jobs")
             let clustering = doc.cluster
             let metadata = ",\(run.details.neighbors),\(run.details.minDist),\(run.details.epochs),\(run.details.seed)"
-                + ",\(run.options.spread ?? 1),\(run.options.learningRate ?? 1),\(run.options.negativeSampleRate ?? 5)"
+                + ",\(run.options.spread ?? 1),\(run.options.effectiveLearningRate),\(run.options.negativeSampleRate ?? 5)"
+                + "," + quote(run.details.backend ?? "mlx-legacy") + "," + (run.details.nJobs.map(String.init) ?? "")
             let gate = quote(linked.filter.gate ?? "")
             let base = prefixes.map { $0 + "," + run.id.uuidString + "," + preview }
             run.keys.withUnsafeBytes { raw in

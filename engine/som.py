@@ -127,3 +127,30 @@ def advance(values, codes, side, order, first, steps, radius, schedule=None):
         return False
     codes[:] = scratch
     return True
+
+
+@lru_cache(maxsize=1)
+def _histogram_kernel():
+    try:
+        func = _library().uniform_counts
+    except AttributeError:
+        return None
+    func.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p]
+    func.restype = ct.c_int
+    return func
+
+
+def histogram(values, bins, bounds):
+    """Uniform counts with the same float64 edges and endpoint rules as NumPy."""
+    if (values.ndim == 1 and values.size >= 4096 and values.dtype == np.float64
+            and values.flags.c_contiguous and values.flags.aligned and 0 < bins <= 65536):
+        fn = _histogram_kernel()
+        if fn is not None:
+            left, right = bounds
+            edges = np.linspace(left, right, bins+1, dtype=np.float64)
+            # Preserve NumPy's handling of degenerate ranges and collapsed bins.
+            if np.all(edges[1:] > edges[:-1]):
+                counts = np.zeros(bins, dtype=np.intp)
+                if fn(values.ctypes.data, len(values), edges.ctypes.data, bins, counts.ctypes.data):
+                    return counts
+    return np.histogram(values, bins=bins, range=bounds)[0]

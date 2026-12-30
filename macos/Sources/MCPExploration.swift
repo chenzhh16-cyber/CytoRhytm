@@ -90,7 +90,8 @@ struct MCPExploration {
         let maps:[MCPObject] = (doc.embeddings ?? []).enumerated().map { i,map in
             ["map_id":map.id.uuidString,"chosen":doc.embeddingIndex == i,"current":current(map),
              "parent":map.options.parent,"features":map.options.features,"mapped":map.details.count,
-             "available":map.details.available,"has_brush":map.selection != nil]
+             "available":map.details.available,"backend":map.details.backend ?? "mlx-legacy",
+             "has_brush":map.selection != nil]
         }
         return MCPAnswer(data:["panel":panel(channels.map(\.name)),"tubes":doc.paths.count,
                                "clusters":clusters,"umaps":maps,"processing":doc.mode,
@@ -239,8 +240,11 @@ struct MCPExploration {
         var data:MCPObject = ["map_id":id.uuidString,"parent":map.options.parent,"mapped":n,
             "available":map.details.available,"sampled":n < map.details.available,"seed":map.details.seed,
             "neighbors":map.details.neighbors,"min_dist":map.details.minDist,"epochs":map.details.epochs,
+            "backend":map.details.backend ?? "mlx-legacy","learning_rate":map.options.effectiveLearningRate,
+            "spread":map.options.spread ?? 1,"negative_sample_rate":map.options.negativeSampleRate ?? 5,
             "preprocessing":map.details.preprocessing,"features":map.options.features,"brushed":selected.reduce(0,+),"brush_only":brush.boolValue,
             "scope":"Whole embedding, full extent. Brush and overlay counts apply only to mapped points. Gray indicates dimmed or unmatched events."]
+        if let jobs = map.details.nJobs {data["n_jobs"] = jobs}
         if let run {
             data["run_id"] = run.id.uuidString
             data["cluster_parent"] = run.options.parent

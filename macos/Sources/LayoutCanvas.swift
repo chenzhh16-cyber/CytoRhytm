@@ -165,6 +165,7 @@ struct LayoutCanvas:View {
                         if let p = positions[item.id.uuidString] {figure(item,at:p,zoom:zoom)}
                     }
                 }.frame(width:max(width,area.maxX*zoom+extra),height:max(proxy.size.height-40,area.maxY*zoom+extra))
+                .environment(\.colorScheme,.light)
                 .dropDestination(for:String.self) {items,p in
                     drop(items.first,nil,page.isFree ? CGPoint(x:p.x/zoom,y:p.y/zoom) : nil)
                 }.padding(20)

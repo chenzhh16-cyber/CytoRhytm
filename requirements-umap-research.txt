@@ -1,0 +1,3 @@
+# Optional dependencies for the experimental Metal layout only.
+-r requirements-umap.txt
+mlx-vis==0.7.0

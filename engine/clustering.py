@@ -56,44 +56,64 @@ BLOCK = 100_000
 ASYNC_WRITE_ROWS = 1_000_000
 
 
-def nearest(values, codes):
+def nearest(values, codes, *, return_distances=True):
     """Shared by standalone fits, streaming assignment and stability runs."""
     if len(values) >= som.METAL_MIN_ROWS:
         mx = som.metal()
         if mx is not None:
             try:
-                return _nearest_metal(mx, values, codes)
+                return _nearest_metal(mx, values, codes, return_distances=return_distances)
             except som.METAL_ERRORS:
                 # Discard partial blocks, including on a failed device sync.
                 pass
-    return _nearest_cpu(values, codes)
+    if return_distances:
+        return _nearest_cpu(values, codes)
+    return _nearest_cpu(values, codes, return_distances=False)
 
 
-def _nearest_metal(mx, values, codes):
+def _resolve(values, codes, idx, close, distances):
+    # Even label-only runs must recheck ambiguous rows in prototype order.
+    # Bound the SciPy matrix for degenerate panels with many duplicate codes.
+    batch = max(1, (8 << 20) // (8 * (len(codes) + codes.shape[1])))
+    for start in range(0, len(close), batch):
+        rows = close[start:start+batch]
+        ambiguous = np.asarray(values[rows], dtype=np.float64)
+        idx[rows] = cdist(ambiguous, codes, "sqeuclidean").argmin(1)
+        del ambiguous
+    if distances is None:
+        return
+    # Keep NumPy's exact double reduction order. Gather into a small private
+    # buffer and subtract in place, widening float32 Metal inputs on demand.
+    batch = max(1, (1 << 20) // (8 * codes.shape[1]))
+    for start in range(0, len(idx), batch):
+        sl = slice(start, start+batch)
+        delta = codes[idx[sl]]
+        np.subtract(values[sl], delta, out=delta, dtype=np.float64)
+        np.einsum("ij,ij->i", delta, delta, out=distances[sl])
+        del delta
+    np.sqrt(distances, out=distances)
+
+
+def _nearest_metal(mx, values, codes, *, return_distances=True):
     c = np.asarray(codes, dtype=np.float64)
     nodes = np.empty(len(values), dtype=np.int32)
-    distances = np.empty(len(values), dtype=np.float64)
+    distances = np.empty(len(values), dtype=np.float64) if return_distances else None
     for sl, ids, _, _ in som.metal_blocks(mx, values, c):
-        x = np.asarray(values[sl], dtype=np.float64)
         idx = nodes[sl]
         idx[:] = ids
-        close = np.flatnonzero(idx < 0)
-        if len(close):
-            idx[close] = cdist(x[close], c, "sqeuclidean").argmin(1)
-        # Preserve the existing float64 distance and file rounding semantics.
-        delta = x - c[idx]
-        distances[sl] = np.sqrt(np.einsum("ij,ij->i", delta, delta))
+        _resolve(np.asarray(values[sl]), c, idx, np.flatnonzero(idx < 0),
+                 distances[sl] if return_distances else None)
     return nodes, distances
 
 
-def _nearest_cpu(values, codes):
+def _nearest_cpu(values, codes, *, return_distances=True):
     """BLAS candidate search, with direct differences for close calls and distances."""
     c = np.asarray(codes, dtype=np.float64)
     norms = np.einsum("ij,ij->i", c, c)
     # Bound the double precision distance matrix to 32 MiB even for a 20x20 grid.
     block = max(1, (32 << 20) // (8 * len(c)))
     nodes = np.empty(len(values), dtype=np.int32)
-    distances = np.empty(len(values), dtype=np.float64)
+    distances = np.empty(len(values), dtype=np.float64) if return_distances else None
     for start in range(0, len(values), block):
         sl = slice(start, start+block)
         x = np.asarray(values[sl], dtype=np.float64)
@@ -112,11 +132,8 @@ def _nearest_cpu(values, codes):
         tolerance = 16 * np.finfo(float).eps * x.shape[1] * (x2 + norms.max())
         close = np.flatnonzero(d2.min(1) <= best + tolerance)
         del d2
-        if len(close):
-            idx[close] = cdist(x[close], c, "sqeuclidean").argmin(1)
-        delta = x - c[idx]
+        _resolve(x, c, idx, close, distances[sl] if return_distances else None)
         nodes[sl] = idx
-        distances[sl] = np.sqrt(np.einsum("ij,ij->i", delta, delta))
     return nodes, distances
 
 
@@ -172,7 +189,7 @@ def kmeans(data):
         return Partition(None, codes, backend=backend)
     if data.progress:
         data.progress("assign")
-    labels, _ = nearest(data.values, codes)
+    labels, _ = nearest(data.values, codes, return_distances=False)
     if len(np.unique(labels)) != data.k:
         raise AnalysisError("存在空簇，请减少聚类数")
     return Partition(labels, codes, backend=backend)
@@ -502,7 +519,7 @@ def _scale(x, offset, scale):
         raise AnalysisError("Nonfinite scaled data")
 
 
-def cluster(session, opts, *, progress=None):
+def cluster(session, opts, *, progress=None, upcoming=None):
     features = opts["features"]
     method = opts.get("algorithm", "kmeans")
     som = method == "flowsom"
@@ -546,6 +563,8 @@ def cluster(session, opts, *, progress=None):
             offset, scale = cache["full_fit"]
         else:
             pool = gather(session, fit_keys, features, transform=transform, progress=progress)
+            if upcoming is not None and training == n:
+                upcoming.collect(fit_keys, pool)
             if progress:
                 progress("scale")
             sd = pool.std(axis=0,dtype=float)
@@ -642,6 +661,8 @@ def cluster(session, opts, *, progress=None):
 
         def prepare_block(block):
             x = gather(session, block, features, transform=transform, executor=feature_pool)
+            if upcoming is not None:
+                upcoming.collect(block, x)
             _scale(x, offset, scale)
             return x
 
@@ -651,7 +672,7 @@ def cluster(session, opts, *, progress=None):
                 distances.astype("<f4", copy=False).tofile(distance_file)
             np.column_stack((block, assigned)).astype("<u4", copy=False).tofile(assignments)
 
-        upcoming = writing = None
+        next_read = writing = None
         boundaries = keys[:, 0].searchsorted([*opts["indices"], opts["indices"][-1]+1])
         for i, start, end in zip(opts["indices"], boundaries, boundaries[1:]):
             pending = None
@@ -665,14 +686,14 @@ def cluster(session, opts, *, progress=None):
                 hi = min(lo+BLOCK, end)
                 block = keys[lo:hi]
                 if pool is None:
-                    x = upcoming.result() if upcoming is not None else prepare_block(block)
+                    x = next_read.result() if next_read is not None else prepare_block(block)
                     if reader and hi < n:
                         # Cross tube boundaries, skipping empty parents. Never
                         # combine two tubes into the same numerical block.
                         stop = end if hi < end else boundaries[boundaries.searchsorted(hi, side="right")]
-                        upcoming = reader.submit(prepare_block, keys[hi:min(hi+BLOCK,stop)])
+                        next_read = reader.submit(prepare_block, keys[hi:min(hi+BLOCK,stop)])
                     else:
-                        upcoming = None
+                        next_read = None
                     if retained is not None:
                         retained[lo:hi] = x
                 else:
@@ -680,7 +701,7 @@ def cluster(session, opts, *, progress=None):
                 if reuse_nodes:
                     nodes, distances = cached_nodes[lo:hi], cached_distances[lo:hi]
                 else:
-                    nodes, distances = nearest(x, part.codes)
+                    nodes, distances = nearest(x, part.codes, return_distances=som)
                     if cached_nodes is not None:
                         cached_nodes[lo:hi], cached_distances[lo:hi] = nodes, distances
                 if som:
@@ -699,7 +720,7 @@ def cluster(session, opts, *, progress=None):
                         weights = np.concatenate((sums[:, j], x[:, j]))
                         sums[:, j] = np.bincount(bins, weights=weights, minlength=k)
                 for table, other in zip(tables, parts[1:]):
-                    ids, _ = nearest(x, other.codes)
+                    ids, _ = nearest(x, other.codes, return_distances=False)
                     other_group = other.groups[ids] if som else ids
                     table += np.bincount(k*group + other_group, minlength=k*k).reshape(k, k)
                 # At most one immutable result block in flight. Join before

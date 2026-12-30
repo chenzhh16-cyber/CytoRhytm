@@ -204,6 +204,62 @@ class PlotRangeTests(TestCase):
         rebuilt = desktop.Session(self.root).execute("render", self.doc)
         self.assertEqual(rebuilt["axes"], after["axes"])
 
+    def test_append_isolated_scatter_spikes_do_not_flatten_other_tubes(self):
+        n = 50000
+        top = 2**22
+        for _ in range(2):
+            self.add(*self.rng.uniform(0, top, (2, n)), top)
+        before, _ = self.render()
+        self.doc["fingerprints"] = [s["sha"] for s in before["samples"]]
+        # Both endpoints are always in the viewport probe. A spike on either
+        # side is closer than twice the central 90% width on a broad scatter.
+        x, y = self.rng.uniform(0, top, (2, n))
+        x[[0,-1]] = 10000000
+        y[0] = -5800000
+        self.add(x, y, top, reverse=True)
+        batch = self.session.execute("appendBatch", self.doc)
+        self.doc["fingerprints"].append(batch["samples"][0]["sha"])
+        self.assertGreater(batch["autoLimits"]["SSC-A"][0], -4e5)
+        self.assertLess(batch["autoLimits"]["FSC-A"][1], 4.6e6)
+        after, _ = self.render()
+        self.assertEqual(before["samples"], after["samples"][:2])
+        appended, xy = self.render(selected=2)
+        for frame in (after, appended, self.render()[0]):
+            for name, ax in zip(("FSC-A", "SSC-A"), frame["axes"]):
+                self.assertEqual(batch["autoLimits"][name], [ax["minimum"], ax["maximum"]])
+        self.assertEqual(appended["piled"], 2)
+        self.assertEqual(xy[0,1], -1)
+        self.assertEqual(appended["count"], n)
+        gate = dict(id="negative", parent="All", kind="rangeY", x="FSC-A", y="SSC-A",
+                    bounds=[-6e6, -5e6])
+        child, _ = self.render(selected=2, gates=[gate], focus="negative")
+        self.assertEqual(child["count"], 1)
+        full, _ = self.render(selected=2, fullRange=True)
+        self.assertEqual(full["piled"], 0)
+        manual, _ = self.render(selected=2, ranges={"SSC-A":[-6e6,4.4e6]})
+        self.assertEqual(manual["axes"][1]["minimum"], -6e6)
+        fresh = desktop.Session(self.root).execute("render", self.doc)
+        self.assertEqual(fresh["axes"], after["axes"])
+
+    def test_scatter_extreme_with_support_outside_probe_stays_visible(self):
+        n = 50000
+        x, y = self.rng.uniform(0, 2**22, (2, n))
+        missed = np.setdiff1d(np.arange(n), desktop._probe_rows(n))
+        y[0] = -5800000
+        y[missed[:20]] = -5750000
+        self.add(x, y, 2**22)
+        frame, _ = self.render()
+        self.assertEqual(frame["piled"], 0)
+        self.assertLess(frame["axes"][1]["minimum"], -5800000)
+        # Excluded events cannot support a tail, even if the probe itself
+        # (including row zero) stays unchanged.
+        sha = frame["samples"][0]["sha"]
+        self.doc["fingerprints"] = [sha]
+        cleaned, _ = self.render(exclusions={sha:dict(intervals=[[2, int(missed[19])+1]])})
+        self.assertGreater(cleaned["axes"][1]["minimum"], -4e5)
+        self.assertEqual(cleaned["piled"], 1)
+        self.assertEqual(self.render()[0]["axes"], frame["axes"])
+
     def test_cleaning_another_tube_invalidates_shared_view_only(self):
         n = 18000
         self.add(self.rng.normal(3e4,1e3,n),np.arange(n))

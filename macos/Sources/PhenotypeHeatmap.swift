@@ -189,7 +189,7 @@ struct HeatmapThresholdEditor:View {
                 Button(m.tr("Cancel","取消")) {dismiss()}.keyboardShortcut(.cancelAction)
                 Button(m.tr("Apply correction","应用背景校正"),action:apply).keyboardShortcut(.defaultAction).disabled(!valid)
             }
-        }.padding(21).frame(width:580).background(.white)
+        }.padding(21).frame(width:580).background(Theme.surface)
             .task {await Task.yield(); focused = markers.first}
     }
 }

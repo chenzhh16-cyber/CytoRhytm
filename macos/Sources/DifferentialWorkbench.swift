@@ -110,7 +110,7 @@ struct DifferentialWorkbench: View {
             } else {
                 prompt(m.tr("Cluster samples from both groups in a single run first.","请先将两组样本放在同一次分群中分析。"))
             }
-        }.background(.white)
+        }.background(Theme.surface)
     }
 }
 
@@ -293,10 +293,10 @@ private struct DifferentialEditor: View {
                 Section {
                     ForEach(rows) { row in
                         Button { selected = row.id } label: {
-                            tableLine(row).background(active.id == row.id ? Theme.pale : Color.white).contentShape(Rectangle())
+                            tableLine(row).background(active.id == row.id ? Theme.pale : Theme.surface).contentShape(Rectangle())
                         }.buttonStyle(.plain).help(title(row)).accessibilityAddTraits(active.id == row.id ? .isSelected : [])
                     }
-                } header: { tableLine(nil).background(.white) }
+                } header: { tableLine(nil).background(Theme.surface) }
             }
         }.id(expression)
     }

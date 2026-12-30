@@ -9,6 +9,7 @@ struct ExploreWorkbench: View {
             ExploreSetup(m:m,frame:frame,canCancel:hasRuns)
         } else {
             VStack(spacing:0) {
+                if m.mapOpen { UMAPPreparationBar(m:m) }
                 HStack(spacing:14) {
                     Picker("",selection:Binding(get:{m.panel},set:m.navigate)) {
                         Text("UMAP").tag(Panel.umap)
@@ -57,7 +58,9 @@ struct ExploreWorkbench: View {
                 } else {
                     ExplorePlaceholder(m:m,tasks:m.calculations)
                 }
-            }.canvasPane()
+            }.canvasPane().onChange(of:m.mapOpen,initial:true) { _,open in
+                if open { m.checkUMAP() }
+            }
         }
     }
 }
@@ -157,7 +160,7 @@ private struct ExploreSetup: View {
     @State private var minDist = "0.1"
     @State private var iterations = "200"
     @State private var spread = "1.0"
-    @State private var learningRate = "1.0"
+    @State private var learningRate = String(FitOptions.defaultLearningRate)
     @State private var negatives = "5"
     @State private var advanced = false
     @State private var transform = "logicle"
@@ -262,8 +265,14 @@ private struct ExploreSetup: View {
              tubeLimits:preview.limits(counts),spread:Double(spread),learningRate:Double(learningRate),negativeSampleRate:Int(negatives)) : nil
         return (opts,fit)
     }
+    private var needsPreparation:Bool {
+        guard mapping, m.umapPreparation != .ready else {return false}
+        guard m.copyExploration && reuse, error == nil else {return true}
+        let (options,fit) = request()
+        return ExplorePlan(m.project,options,fit,reuse:true).map == .train
+    }
     private func run() {
-        guard error == nil, !m.training else {return}
+        guard error == nil, !m.training, !needsPreparation else {return}
         let (options,fit) = request()
         m.runExplore(options,fit,reuse:m.copyExploration && reuse)
     }
@@ -277,7 +286,7 @@ private struct ExploreSetup: View {
         method = "flowsom"; metaMode = .standard; grid = "10"; k = "10"; epochs = "10"; stability = false
         train = SamplingPlan(n:"40000"); preview = SamplingPlan(n:"100000")
         neighbors = "15"; minDist = "0.1"; iterations = "200"
-        spread = "1.0"; learningRate = "1.0"; negatives = "5"
+        spread = "1.0"; learningRate = String(FitOptions.defaultLearningRate); negatives = "5"
         seed = "42"; transform = "logicle"; zscore = true; advanced = false
     }
     private func loadSettings() {
@@ -288,8 +297,8 @@ private struct ExploreSetup: View {
         guard m.copyExploration else {return}
         if let i = m.project.embeddingIndex, let o = m.project.embeddings?[i].options {
             map = Set(o.features); preview.restore(o.limit,o.perTube,o.indices,o.tubeLimits)
-            spread = String(o.spread ?? 1); learningRate = String(o.learningRate ?? 1); negatives = String(o.negativeSampleRate ?? 5)
-            advanced = (o.spread ?? 1) != 1 || (o.learningRate ?? 1) != 1 || (o.negativeSampleRate ?? 5) != 5
+            spread = String(o.spread ?? 1); learningRate = String(o.effectiveLearningRate); negatives = String(o.negativeSampleRate ?? 5)
+            advanced = (o.spread ?? 1) != 1 || o.effectiveLearningRate != FitOptions.defaultLearningRate || (o.negativeSampleRate ?? 5) != 5
             neighbors = String(o.neighbors ?? 15); minDist = String(o.minDist ?? 0.1); iterations = String(o.epochs ?? 200)
             if m.mapOpen { restoreCommon(o.parent,o.indices,o.seed,o.transform,o.standardize) }
         }
@@ -415,7 +424,7 @@ private struct ExploreSetup: View {
                 Text(m.tr("Profile-only markers appear in the heatmap without affecting clustering.","只勾选「表型」的通道进入热图，不参与分群。分群通道自动显示。"))
                     .supporting().fixedSize(horizontal:false,vertical:true)
             }
-        }.padding(16).background(.white)
+        }.padding(16).background(Theme.surface)
     }
     private var channelSummary:String {
         var parts = [String]()
@@ -464,7 +473,13 @@ private struct ExploreSetup: View {
         ScrollView {
             VStack(alignment:.leading,spacing:9) {
                 if mapping {
-                    heading("UMAP","Metal")
+                    heading("UMAP","umap-learn · Adam")
+                    if m.copyExploration, let i = m.project.embeddingIndex,
+                       m.project.embeddings?[i].details.usesAdam == false {
+                        Text(m.tr("Adam will create a new map. The original coordinates are preserved.",
+                                  "将用 Adam 另算一份 UMAP，保留原坐标。"))
+                            .supporting().fixedSize(horizontal:false,vertical:true)
+                    }
                     sampling(m.tr("Events","坐标抽样"),$preview)
                     number(m.tr("Neighbors","近邻数"),$neighbors,"n_neighbors")
                     number(m.tr("Minimum distance","最小距离"),$minDist,"min_dist")
@@ -509,7 +524,7 @@ private struct ExploreSetup: View {
                 Toggle(m.tr("Standardize channels (Z-score)","逐通道标准化（Z-score）"),isOn:$zscore)
                 number(m.tr("Random seed","随机种子"),$seed)
             }.padding(16)
-        }.background(.white)
+        }.background(Theme.surface)
     }
     var body:some View {
         VStack(spacing:0) {
@@ -528,9 +543,10 @@ private struct ExploreSetup: View {
                     .help(m.tr("Reset channels and parameters, keeping the parent and tubes","恢复默认通道与参数，保留父门和样本"))
                 if canCancel {Button(m.tr("Cancel","取消")) {m.editingExploration = false}.buttonStyle(.plain)}
                 Button {run()} label: {Label(m.tr("Run","开始计算"),systemImage:"play.fill")}
-                    .buttonStyle(ActionStyle(primary:true)).disabled(error != nil || m.training)
-            }.padding(.horizontal,16).frame(height:Theme.bar).background(.white)
+                    .buttonStyle(ActionStyle(primary:true)).disabled(error != nil || m.training || needsPreparation)
+            }.padding(.horizontal,16).frame(height:Theme.bar).background(Theme.surface)
             Divider()
+            if mapping { UMAPPreparationBar(m:m) }
             if m.copyExploration {
                 HStack(spacing:14) {
                     Toggle(m.tr("Reuse matching results","复用相同结果"),isOn:$reuse)
@@ -566,7 +582,11 @@ private struct ExploreSetup: View {
                     settings.frame(width:max(312,g.size.width*0.295))
                 }
             }
-        }.toggleStyle(.checkbox).tint(Theme.green).onAppear(perform:loadSettings)
+        }.toggleStyle(.checkbox).tint(Theme.green).onAppear {
+            loadSettings()
+            if mapping {m.checkUMAP()}
+        }
+        .onChange(of:mapping) { _,active in if active { m.checkUMAP() } }
         .onChange(of:m.panel) { _,panel in
             if !canCancel {mode = panel == .umap ? 2 : 1}
         }

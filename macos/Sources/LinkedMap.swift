@@ -57,13 +57,23 @@ struct LinkedMap {
     }
     // Both lists are sorted by source tube and original row. Zero = not clustered.
     static func match(_ run: Embedding, _ labels: Data?) -> [Int] {
-        guard let labels else { return [] }
-        var result = [Int](repeating:0,count:run.details.count)
-        run.keys.withUnsafeBytes { raw in
+        match(keys:run.keys,labels)
+    }
+    static func match(keys data:Data,_ labels:Data?) -> [Int] {
+        guard let labels, !data.isEmpty else {return []}
+        var result = [Int](repeating:0,count:data.count/8)
+        data.withUnsafeBytes { raw in
             let keys = raw.bindMemory(to:UInt32.self)
             labels.withUnsafeBytes { ids in
                 let assignments = ids.bindMemory(to:UInt32.self)
-                var j = 0
+                // A gate projection can start at a late tube in a large
+                // parent. Skip all preceding tubes before the sorted merge.
+                var lo = 0, hi = assignments.count/3
+                while lo < hi {
+                    let mid = (lo+hi)/2
+                    if assignments[3*mid] < keys[0] {lo = mid+1} else {hi = mid}
+                }
+                var j = lo*3
                 for i in result.indices {
                     let tube = keys[2*i], row = keys[2*i+1]
                     while j < assignments.count && (assignments[j] < tube ||
@@ -81,7 +91,7 @@ struct LinkedMap {
     static func normalize(_ run: Embedding, extent: MapExtent) throws -> [SIMD2<Float>] {
         try coordinates(run,extent:extent).points
     }
-    static func coordinates(_ run:Embedding,extent:MapExtent) throws -> (points:[SIMD2<Float>],axes:[Domain]) {
+    static func coordinates(_ run:Embedding,extent:MapExtent,range:Range<Int>? = nil) throws -> (points:[SIMD2<Float>],axes:[Domain]) {
         try run.xy.withUnsafeBytes { raw in
             let pts = raw.bindMemory(to:SIMD2<Float>.self)
             var lo = pts[0], hi = pts[0]
@@ -123,12 +133,15 @@ struct LinkedMap {
                 }
                 return Domain(low:low,high:low+width,minimum:low,maximum:low+width,ticks:ticks)
             }
-            return (pts.map { ($0-lo)/span + margin },axes)
+            return (pts[range ?? pts.indices].map { ($0-lo)/span + margin },axes)
         }
     }
-    func brush(_ rect: CGRect, original: Bool, run: Embedding) -> Data {
+    func brush(_ rect: CGRect, original: Bool, run: Embedding, metal:MapMetal? = .shared) -> Data {
         let x = Float(rect.minX)...Float(rect.maxX)
         let y = Float(1-rect.maxY)...Float(1-rect.minY)
+        if let result = metal?.brush(keys:run.keys,positions:normalized,original:original ? source : nil,
+                                    allowed:sampleGroups.indices.map(includes),
+                                    bounds:SIMD4(x.lowerBound,y.lowerBound,x.upperBound,y.upperBound)) {return result}
         var bits = Data(count:run.details.count)
         bits.withUnsafeMutableBytes { buffer in
             let marked = buffer.bindMemory(to:UInt8.self)
@@ -150,17 +163,13 @@ struct LinkedMap {
     static let size = 900
     // Source keys are grouped by tube. Shuffle only the paint order so the last
     // tube does not always obscure the others in dense regions.
-    static func drawOrder(_ count: Int) -> [Int] {
-        var order = Array(0..<count)
-        var state: UInt64 = 42
-        for i in stride(from:count-1,through:1,by:-1) {
-            state = 6364136223846793005 &* state &+ 1442695040888963407
-            order.swapAt(i,Int((state >> 32) % UInt64(i+1)))
-        }
-        return order
+    static func drawOrder(_ count:Int) -> LazyMapSequence<[UInt32],Int> {
+        MapDrawOrder.get(count).rows.lazy.map(Int.init)
     }
     static func bitmap(_ pixels: [UInt32]) throws -> CGImage {
-        let data = pixels.withUnsafeBytes { Data($0) }
+        try bitmap(pixels.withUnsafeBytes { Data($0) })
+    }
+    static func bitmap(_ data:Data) throws -> CGImage {
         guard let provider = CGDataProvider(data:data as CFData),
               let image = CGImage(width:size,height:size,bitsPerComponent:8,bitsPerPixel:32,
                 bytesPerRow:4*size,space:CGColorSpaceCreateDeviceRGB(),
@@ -179,7 +188,7 @@ struct LinkedMap {
     }
     static func render(index: Int, run: Embedding, filter: MapFilter, rows: LinkedRows, clusters: [Int],
                        normalized: [SIMD2<Float>], groups:Set<Int>? = nil, sampleGroups:[String],
-                       colors:[String:UInt32]) throws -> LinkedMap {
+                       colors:[String:UInt32], metal:MapMetal? = .shared) throws -> LinkedMap {
         let tubeColors = sampleGroups.map{colors[$0]!}
         // Emphasis changes paint only. Brush membership and gate statistics
         // continue to use the full visible scope, including grey points.
@@ -196,11 +205,34 @@ struct LinkedMap {
             }
         case nil: break
         }
-        var a = [UInt32](repeating:0xffffff,count:size*size), b = a
         var counts = [Int:Int](), totals = [Int:Int]()
         var groupCounts = [Int:Int](), groupTotals = [Int:Int]()
         var outside = 0
         let highlight = groups.map{!$0.isEmpty} ?? (filter.gate != nil || run.selection != nil)
+        let allowed = sampleGroups.indices.map{filter.includes($0,names:sampleGroups)}
+        func result(_ left:CGImage,_ right:CGImage) -> LinkedMap {
+            LinkedMap(index:index,filter:filter,rows:rows,normalized:normalized,
+                      left:left,right:right,counts:counts,totals:totals,
+                      sampleGroups:sampleGroups,groupPalette:colors,highlighting:highlight,outside:outside,
+                      clusterIDs:clusters,groupCounts:groupCounts,groupTotals:groupTotals)
+        }
+        if let output = metal?.map(keys:run.keys,points:normalized,source:rows.points,clusters:clusters,
+                                   selection:run.selection,filter:filter,groups:groups,tubeColors:tubeColors,
+                                   allowed:allowed,bright:bright,brightClusters:brightClusters,minimum:minimum) {
+            let stats = output.stats, n = sampleGroups.count
+            for t in 0..<n {
+                if stats[t] > 0 { totals[t] = stats[t] }
+                if stats[n+t] > 0 { counts[t] = stats[n+t] }
+            }
+            for g in 0..<MapMetal.labels {
+                let j = 2*n+g
+                if stats[j] > 0 { groupTotals[g] = stats[j] }
+                if stats[j+MapMetal.labels] > 0 { groupCounts[g] = stats[j+MapMetal.labels] }
+            }
+            outside = stats[2*(n+MapMetal.labels)]
+            return result(output.images[0],output.images[1])
+        }
+        var a = [UInt32](repeating:0xffffff,count:size*size), b = a
         run.keys.withUnsafeBytes { keys in
             let ids = keys.bindMemory(to:UInt32.self)
             rows.points.withUnsafeBytes { raw in
@@ -212,7 +244,7 @@ struct LinkedMap {
                         (filter.gate == nil ? run.selection?[i] == 1 : v[4*i+3] == 1)
                     totals[tube,default:0] += 1
                     if selected { counts[tube,default:0] += 1 }
-                    if !filter.includes(tube,names:sampleGroups) { continue }
+                    if !allowed[tube] { continue }
                     if !clusters.isEmpty {
                         groupTotals[clusters[i],default:0] += 1
                         if selected {groupCounts[clusters[i],default:0] += 1}
@@ -234,9 +266,6 @@ struct LinkedMap {
                 }
             }
         }
-        return try LinkedMap(index:index,filter:filter,rows:rows,normalized:normalized,
-                             left:bitmap(a),right:bitmap(b),counts:counts,totals:totals,
-                             sampleGroups:sampleGroups,groupPalette:colors,highlighting:highlight,outside:outside,clusterIDs:clusters,
-                             groupCounts:groupCounts,groupTotals:groupTotals)
+        return try result(bitmap(a),bitmap(b))
     }
 }

@@ -283,7 +283,7 @@ struct PlotBoard: View {
         }
     }
 
-    private func interior(xTicks: [Tick], yTicks: [Tick]) -> some View {
+    private func interior(xTicks: [Tick], yTicks: [Tick], histogram:HistogramSeries?) -> some View {
         GeometryReader { _ in
             ZStack {
                 Color.white
@@ -303,8 +303,8 @@ struct PlotBoard: View {
                     Text(model.tr("No events in this gate","此门内没有事件")).foregroundColor(.secondary)
                 } else if frame.visibleCount(histogram:doc.isHistogram) == 0 {
                     Text(model.tr("No events in view. Check the scale or limits.","图内没有事件，请检查标度或范围")).foregroundColor(.secondary)
-                } else if doc.isHistogram {
-                    HistogramPlot(series:HistogramSeries(frame.histogram,mode:doc.histogramMode ?? .count,total:frame.count),hover:start == nil && hot == nil ? hover : nil)
+                } else if let histogram {
+                    HistogramPlot(series:histogram,hover:start == nil && hot == nil ? hover : nil)
                 } else if let img = model.image {
                     Image(decorative:img, scale:1).resizable().interpolation(.high).scaledToFit()
                 }
@@ -351,7 +351,14 @@ struct PlotBoard: View {
                 PointerSurface(workspace:model,update:pointer, gateAt:{target($0,$1)?.gate.id}, hover:{ p,size in
                     let hit = model.polygon.isEmpty && model.draft == nil ? p.flatMap { target($0,size)?.gate.id } : nil
                     if hit != hot { hot = hit }
-                    if doc.isHistogram || !model.polygon.isEmpty || hover != nil { hover = p }
+                    if let histogram,model.polygon.isEmpty,let p,size.width > 0,!histogram.bins.isEmpty {
+                        // The tooltip is anchored to the bin. Vertical mouse
+                        // movement within it need not redraw all gate labels.
+                        let n = histogram.bins.count
+                        let bin = min(n-1,max(0,Int(p.x/size.width*CGFloat(n))))
+                        let center = CGPoint(x:(CGFloat(bin)+0.5)*size.width/CGFloat(n),y:0)
+                        if hover != center {hover = center}
+                    } else if !model.polygon.isEmpty || hover != nil {hover = p}
                     return hit != nil
                 })
                 }
@@ -370,9 +377,11 @@ struct PlotBoard: View {
     }
     private func chart(_ rect: CGRect) -> some View {
         let side = rect.width
-        let xTicks = ticks(a,side:side), yTicks = ticks(doc.isHistogram ? HistogramSeries(frame.histogram,mode:doc.histogramMode ?? .count,total:frame.count).axis : b,side:side)
+        let histogram = doc.isHistogram ? HistogramSeries(frame.histogram,mode:doc.histogramMode ?? .count,total:frame.count) : nil
+        let xTicks = ticks(a,side:side), yTicks = ticks(histogram?.axis ?? b,side:side)
         return ZStack(alignment:.topLeading) {
-            interior(xTicks:xTicks, yTicks:yTicks).frame(width:side,height:side)
+            interior(xTicks:xTicks, yTicks:yTicks,histogram:histogram).frame(width:side,height:side)
+                .environment(\.colorScheme,.light)
             Canvas { ctx,size in
                 var axes = Path()
                 axes.move(to:.zero)

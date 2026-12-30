@@ -17,7 +17,7 @@ import SwiftUI
         func wait(_ condition:()->Bool) throws {
             let start = Date()
             while !condition() {
-                if Date().timeIntervalSince(start) > 100 {throw Failure("Timeout")}
+                if Date().timeIntervalSince(start) > (m.training || m.umapPreparation == .compiling ? 300 : 100) {throw Failure("Timeout")}
                 RunLoop.current.run(until:Date().addingTimeInterval(0.01))
             }
         }
@@ -196,12 +196,20 @@ import SwiftUI
         let check = try call("cluster_profiles",["run_id":mergedID])
         precondition(check["k"] as? Int == 2 && m.project.clusterRuns?.count == 4)
         print("Marker coloring, add marker, recut and merge OK")
-        if CommandLine.arguments.contains("--gpu") {
+        if CommandLine.arguments.contains("--umap") || CommandLine.arguments.contains("--gpu") {
+            try wait {m.umapProcess == nil}
+            if m.umapPreparation == .required {
+                _ = try call("run_analysis",["method":"umap","parent":"All","features":features,"epochs":10,"limit":300],error:true)
+                m.prepareUMAP()
+                try wait {m.umapProcess == nil}
+            }
+            precondition(m.umapPreparation == .ready)
             let fit = try complete(call("run_analysis",["method":"umap","parent":"All","features":features,"epochs":10,"limit":300]))
-            _ = try call("umap_view",["map_id":fit["map_id"]!,"run_id":id])
+            let view = try call("umap_view",["map_id":fit["map_id"]!,"run_id":id])
+            precondition(view["backend"] as? String == FitDetails.adamBackend && view["n_jobs"] as? Int != nil)
             m.removeEmbedding(UUID(uuidString:fit["map_id"] as! String)!)
             try idle()
-            print("Bundled GPU UMAP OK")
+            print("Bundled umap-learn Adam OK")
         }
         if CommandLine.arguments.contains("--sheets") {
             _ = NSApplication.shared

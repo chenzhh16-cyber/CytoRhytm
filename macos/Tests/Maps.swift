@@ -7,10 +7,12 @@ import CoreGraphics
 enum MapSmoke {
     static func main() throws {
         signal(SIGPIPE,SIG_IGN)
+        let checkUMAP = CommandLine.arguments.contains("--umap") || CommandLine.arguments.contains("--metal")
         let m = Workspace()
         defer {m.shutdownWorkers()}
         func ready() throws {
-            let timeout = Date().addingTimeInterval(60)
+            // The first official fit can compile Numba kernels on this Mac.
+            let timeout = Date().addingTimeInterval(m.training ? 180 : 60)
             while m.busy != nil || m.training || m.calculations.active {
                 guard Date() < timeout else {throw Failure("Map test timed out")}
                 RunLoop.current.run(until:Date().addingTimeInterval(0.01))
@@ -21,8 +23,16 @@ enum MapSmoke {
         guard doc.sampleGroups == nil, doc.paths.count == 2 else {throw Failure("Legacy project")}
         let features = ["Blue-A","Red-A","Green-A"]
         let opts = FitOptions(indices:[0,1],features:features,limit:1200,parent:"All")
-        let details = FitDetails(count:1200,available:2000,epochs:10,neighbors:15,seed:42,seconds:0,
+        let legacyJSON = #"{"indices":[0,1],"features":["Blue-A","Red-A"],"limit":1200,"parent":"All"}"#
+        let legacyFit = try JSONDecoder().decode(FitOptions.self, from:Data(legacyJSON.utf8))
+        let savedFit = try JSONDecoder().decode(FitOptions.self, from:JSONEncoder().encode(opts))
+        guard legacyFit.effectiveLearningRate == 1, opts.learningRate == 1, savedFit == opts
+        else {throw Failure("UMAP learning rate defaults and legacy projects")}
+        var details = FitDetails(count:1200,available:2000,epochs:10,neighbors:15,seed:42,seconds:0,
                                  minDist:0.1,preprocessing:"fixture")
+        let historical = details
+        details.backend = FitDetails.adamBackend
+        details.nJobs = 10
         var xy = [Float](), keys = [UInt32]()
         for tube in 0...1 {
             for row in 0..<600 {
@@ -48,6 +58,12 @@ enum MapSmoke {
         let another = Embedding(id:UUID(),options:parent,details:details,fingerprints:doc.fingerprints,
                                 gates:doc.gates,xy:run.xy,keys:run.keys)
         doc.embeddings = [run,another]; doc.selectedEmbedding = run.id
+        var oldDoc = doc
+        oldDoc.embeddings = [Embedding(id:run.id,options:opts,details:historical,fingerprints:doc.fingerprints,
+                                       gates:doc.gates,xy:run.xy,keys:run.keys)]
+        guard ExplorePlan(oldDoc,nil,opts,reuse:true).map == .train,
+              ExplorePlan(doc,nil,opts,reuse:true).map == .reuse,
+              historical.backendLabel == "MLX · Metal" else {throw Failure("UMAP reuse across backends")}
         doc.wspGroups = ["Both":doc.fingerprints]
         m.load(doc); try ready()
         let stats = m.frame!.samples.map(\.stats)
@@ -232,9 +248,11 @@ enum MapSmoke {
         m.fitMap(fit); m.cancelTraining(); try ready()
         guard m.project == prior, m.linked?.left === image else {throw Failure("Cancel lost the map")}
         print("Automatic framing, training failure and cancellation retain the map OK")
-        if CommandLine.arguments.contains("--metal") {
+        if checkUMAP {
             m.fitMap(fit); try ready()
             guard let fresh = m.project.embeddings?.last, fresh.options == fit,
+                  fresh.details.usesAdam, fresh.details.nJobs != nil, fresh.details.`init` == "recursive",
+                  fresh.details.optimizer == "adam", fresh.details.compatibilityLayout == false,
                   m.linked?.totals == [1:500], m.trainingIssue == nil, !m.editingExploration,
                   m.linked?.filter.extent == .automatic else {throw Failure("Spread retry or original tube IDs")}
             m.selectMap(CGRect(x:0,y:0,width:0.5,height:1)); try ready()
@@ -243,7 +261,7 @@ enum MapSmoke {
             m.filterMap{$0.extent = .full}; try ready()
             guard m.project.embeddings == fitted, m.linked?.outside == 0,
                   m.linked?.totals == [1:500] else {throw Failure("Viewport changed source selection")}
-            print("Metal spread 5, selected tube, brush and range changes OK")
+            print("Adam spread 5, selected tube, brush and range changes OK")
             m.runExplore(settings,fit); try ready()
             guard let joint = m.population, let active = m.project.embeddings?.last, joint.mapped == 500
             else {throw Failure("Missing joint result")}
@@ -294,7 +312,7 @@ enum MapSmoke {
         m.displayMap(0); try ready()
         guard m.linked?.clusterIDs == LinkedMap.match(maps[0],originalCluster.result.assignments)
         else {throw Failure("Changed historical labels")}
-        if CommandLine.arguments.contains("--metal") {
+        if checkUMAP {
             m.recomputeMap(maps[1].id); try ready()
             guard let updated = m.project.embeddings, updated.count == maps.count + 1,
                   updated.dropLast().elementsEqual(maps), updated.last?.current(m.project) == true,
@@ -312,7 +330,7 @@ enum MapSmoke {
         let reopened = try Project.open(saved)
         guard reopened == m.project, reopened.currentTable == table, reopened.reportFor(.cycle) == cycle,
               reopened.cycleResults.count == 2, reopened.tables?.count == 2,
-              reopened.embeddings?.count == maps.count + (CommandLine.arguments.contains("--metal") ? 1 : 0)
+              reopened.embeddings?.count == maps.count + (checkUMAP ? 1 : 0)
         else {throw Failure("History lost on undo or reopen")}
         let priorCSV = try DataExport(doc:reopened,frame:m.frame!,linked:nil).csv(.statistics)
         m.removeBranch("Region A"); try ready()

@@ -2,6 +2,8 @@
 
 [Back to CytoRhytm](../README.md) · [Validation and public files](validation.md) · [Run the demo benchmark](../examples/benchmark_umap.py)
 
+**Historical MLX results.** The current source uses umap-learn 0.6.1 and Adam. Running the commands below on this checkout measures the current backend.
+
 All three tests used an Apple M1 Pro with 16 GB of memory and macOS 27.0. The input, software version and timing boundaries differ between tests. Compare numbers **within** each table. The Mac was in ordinary use. System load, caches and temperature were uncontrolled.
 
 ## Two synthetic tubes
@@ -95,6 +97,6 @@ for n in (5000, 50000, 100000):
 
 ## 中文复测说明
 
-按 [README](../README.md#build-for-macos) 安装依赖后，在仓库根目录运行 `.cytorhytm/bundle-env/bin/python -m examples.benchmark_umap` 即可复测第一张表中的一轮。脚本自动生成两管合成样本，预热一次，每档测三次。计时从拟合开始到 GPU 同步完成，读文件、抽样、变换和绘图均在计时范围外。
+按 [README](../README.md#build-for-macos) 安装依赖后，在仓库根目录运行 `.cytorhytm/bundle-env/bin/python -m examples.benchmark_umap` 可用当前的 umap-learn Adam 后端运行相同规模的演示，表中旧版 MLX 数据仅供历史参考。脚本自动生成两管合成样本，预热一次，每档测三次。当前计时覆盖官方拟合并返回坐标的过程，读文件、抽样、变换和绘图均在计时范围外。
 
 第二张表记录两份公开 FCS 已加载后，从提交任务到两张图的位图就绪所需的时间，其中已包含拟合。第三张表单独比较两个 UMAP 实现，使用另一组 30 维模拟矩阵。最后一列是降维前后 15 个最近邻的平均重合率。比较速度时，也应检查邻域保留情况和目标群体在原始通道中的表现。

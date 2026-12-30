@@ -90,6 +90,7 @@ struct GateProjection {
     struct Point {
         let position:SIMD2<Float>
         let row:UInt32
+        var group:UInt32 = 0
     }
     let figure:Figure
     let tile:BoardTile
@@ -99,7 +100,6 @@ struct GateProjection {
               run.id == map.run, map.exists(in:doc),run.current(doc) else {throw Failure("Missing UMAP source")}
         var source = doc
         source.selected = tube; source.focus = gate
-        let plane = try LinkedMap.coordinates(run,extent:.full)
         let range = run.keys.withUnsafeBytes { raw -> Range<Int> in
             let keys = raw.bindMemory(to:UInt32.self)
             func lower(_ index:Int)->Int {
@@ -112,30 +112,64 @@ struct GateProjection {
             }
             return lower(tube)..<lower(tube+1)
         }
+        let plane = try LinkedMap.coordinates(run,extent:.full,range:range)
         let keys = run.keys.subdata(in:range.lowerBound*8..<range.upperBound*8)
         let matches = keys.isEmpty ? Data() : try bridge.linkRows(source,keys,"",token)
         let labels = doc.clusterRuns?.first{$0.id == map.cluster}?.result.assignments
-        let groups = LinkedMap.match(run,labels)
-        var pixels = Array(repeating:UInt32(0xffffff),count:LinkedMap.size*LinkedMap.size)
+        let groups = LinkedMap.match(keys:keys,labels)
         var ids = Set<Int>(), points = [Point]()
         matches.withUnsafeBytes { raw in
             let flags = raw.bindMemory(to:Float.self)
             keys.withUnsafeBytes { rows in
                 let values = rows.bindMemory(to:UInt32.self)
                 for i in LinkedMap.drawOrder(range.count) where flags[4*i+3] == 1 {
-                    let j = i+range.lowerBound
-                    let color:UInt32
-                    if !groups.isEmpty {
-                        ids.insert(groups[j]);color = LinkedMap.clusterColor(groups[j])
-                    } else {color = LinkedMap.tubes[tube % LinkedMap.tubes.count]}
-                    points.append(Point(position:plane.points[j],row:values[i*2+1]))
-                    LinkedMap.dot(&pixels,plane.points[j],color,false)
+                    let group = groups.isEmpty ? 0 : groups[i]
+                    if !groups.isEmpty {ids.insert(group)}
+                    points.append(Point(position:plane.points[i],row:values[i*2+1],group:UInt32(group)))
                 }
             }
         }
-        var tile = BoardTile(image:try LinkedMap.bitmap(pixels),bins:nil,axes:plane.axes,count:points.count,visible:points.count)
+        let image = try Self.image(points,tube:tube,clustered:!groups.isEmpty)
+        var tile = BoardTile(image:image,bins:nil,axes:plane.axes,count:points.count,visible:points.count)
         tile.mapCounts = MapCounts(selected:nil,outside:0,clusters:ids.sorted())
         return GateProjection(figure:figure,tile:tile,points:points)
+    }
+
+    static func image(_ points:[Point],tube:Int,clustered:Bool,metal:MapMetal? = .shared) throws -> CGImage {
+        if let image = metal?.projection(points,tube:tube,clustered:clustered) {return image}
+        var pixels = Array(repeating:UInt32(0xffffff),count:LinkedMap.size*LinkedMap.size)
+        for point in points {
+            let color = clustered ? LinkedMap.clusterColor(Int(point.group)) : LinkedMap.tubes[tube % LinkedMap.tubes.count]
+            LinkedMap.dot(&pixels,point.position,color,false)
+        }
+        return try LinkedMap.bitmap(pixels)
+    }
+
+    // CGRect uses half-open Double bounds, including the Double subtraction
+    // on the inverted y axis. Find the first Float satisfying each inequality
+    // so rounding the brush cannot add or drop a boundary event.
+    static func selection(_ points:[Point],_ rect:CGRect,n:Int,metal:MapMetal? = .shared) -> (Data,Int) {
+        if let metal, !rect.isEmpty, !rect.isInfinite, !rect.isNull {
+            func first(_ test:(Double)->Bool) -> Float {
+                var lo:UInt32 = 0, hi = Float(1).nextUp.bitPattern
+                while lo < hi {
+                    let mid = (lo+hi)/2
+                    if test(Double(Float(bitPattern:mid))) {hi = mid} else {lo = mid+1}
+                }
+                return Float(bitPattern:lo)
+            }
+            // Projection points always use the full, padded [0,1] extent.
+            let bounds = SIMD4(first{$0 >= rect.minX},first{1-$0 < rect.maxY},
+                               first{$0 >= rect.maxX}.nextDown,first{1-$0 < rect.minY}.nextDown)
+            if let result = metal.projectionSelection(points,n:n,bounds:bounds) {return result}
+        }
+        var bits = Data(count:(n+7)/8), count = 0
+        for point in points {
+            let p = CGPoint(x:Double(point.position.x),y:1-Double(point.position.y))
+            let index = Int(point.row)
+            if rect.contains(p),index < n {bits[index/8] |= 1 << (index%8);count += 1}
+        }
+        return (bits,count)
     }
 }
 
@@ -154,12 +188,7 @@ extension Workspace {
         guard let view = gateProjection,let map = view.figure.map,let tube = map.filter.tube,
               let frame,let n = frame.samples[tube].acquired,project.selected == tube,
               project.focus == map.filter.gate,gateNaming == nil,busy == nil else {return}
-        var bits = Data(count:(n+7)/8), count = 0
-        for point in view.points {
-            let p = CGPoint(x:Double(point.position.x),y:1-Double(point.position.y))
-            let index = Int(point.row)
-            if rect.contains(p),index < n {bits[index/8] |= 1 << (index%8);count += 1}
-        }
+        let (bits,count) = GateProjection.selection(view.points,rect,n:n)
         guard count > 0 else {note = tr("No events in selection","选区中没有事件");return}
         var child = Gate(id:"Preview",parent:project.focus,kind:"membership",x:project.x,y:project.y,
                          members:[project.fingerprints[tube]:bits],origin:"UMAP",embeddingID:map.run)
@@ -338,6 +367,6 @@ struct MapGateSheet:View {
                 Button(m.tr("Create and view","创建并查看")) {dismiss();m.saveMapSelection(clean)}
                     .keyboardShortcut(.defaultAction).disabled(!valid || tubes.isEmpty)
             }
-        }.padding(22).frame(width:455).background(.white)
+        }.padding(22).frame(width:455).background(Theme.surface)
     }
 }

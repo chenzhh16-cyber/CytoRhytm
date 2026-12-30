@@ -150,7 +150,12 @@ final class Workspace: ObservableObject {
     let calculations:BackgroundCalculations
     private var pendingGateWork: Progress?
     let trainingBridge:Bridge
+    @Published var umapPreparation = UMAPPreparation.unchecked
+    @Published var umapStepsDone = 0
+    var umapStarted = Date()
+    var umapProcess:Process?
     func shutdownWorkers() {
+        cancelUMAPPreparation()
         calculations.worker.shutdown()
         trainingBridge.shutdown()
         bridge.shutdown()
@@ -176,7 +181,8 @@ final class Workspace: ObservableObject {
             self.trainingBridge.cancel()
         }
         trainingRelease = release
-        DispatchQueue.main.asyncAfter(deadline:.now()+180,execute:release)
+        let seconds: Double = ProcessInfo.processInfo.physicalMemory <= (8 << 30) ? 45 : 180
+        DispatchQueue.main.asyncAfter(deadline:.now()+seconds,execute:release)
     }
     var matrixDraft: Adjustment?
     func warmUp() {
@@ -265,6 +271,9 @@ final class Workspace: ObservableObject {
         }
     }
     private var populationCache = [SavedPopulation]()
+    private var viewBudget: Int {
+        ProcessInfo.processInfo.physicalMemory <= (8 << 30) ? 48 << 20 : 96 << 20
+    }
     private func showPopulation(_ result:PopulationLink) {
         population = result
         populationCache.removeAll { $0.view.id == result.id }
@@ -274,7 +283,7 @@ final class Workspace: ObservableObject {
         var bytes = 0
         populationCache = Array(populationCache.prefix(3).prefix { entry in
             bytes += entry.view.source.count + entry.view.normalized.count * 16 + 8*LinkedMap.size*LinkedMap.size
-            return bytes <= 96 << 20 || entry.view.id == result.id
+            return bytes <= viewBudget || entry.view.id == result.id
         })
     }
     private func resetMaps() {
@@ -295,9 +304,10 @@ final class Workspace: ObservableObject {
         // Keep at most three views, or just the active one for a huge fit.
         var bytes = 0
         mapCache = Array(mapCache.prefix(3).prefix { entry in
+            let active = bytes == 0
             bytes += 8*LinkedMap.size*LinkedMap.size + entry.view.source.count +
                 8*(entry.view.normalized.count + entry.view.clusterIDs.count)
-            return bytes <= 96 << 20 || entry.key.run.id == run.id
+            return active || bytes <= viewBudget
         })
     }
     @Published private(set) var population: PopulationLink?
@@ -679,8 +689,8 @@ final class Workspace: ObservableObject {
                     f.samples[i] = previousFrame.samples[i]
                 }
             }
+            let finishImage = doc.isHistogram ? nil : self.raster.beginImage(f,density:doc.density,pointSize:doc.dotSize)
             let parent = try self.makeParent(calculated,previous:cached,drawnOn:drawnOn,token:token)
-            let bitmap = doc.isHistogram ? nil : self.raster.image(f, density: doc.density, pointSize:doc.dotSize)
             var projection:GateProjection?, problem:String?
             if let id = calculated.gateMapID {
                 if let figure = calculated.projectionFigure(id,gate:calculated.focus),
@@ -695,6 +705,7 @@ final class Workspace: ObservableObject {
                     }
                 } else {problem = self.tr("No UMAP for this tube","本管没有对应的 UMAP 坐标")}
             }
+            let bitmap = finishImage?()
             return (f, calculated, parent, bitmap, doc.isHistogram ? "CPU" : self.raster.backend, projection,problem,quadrantCounts)
         } apply: { f, calculated, parent, bitmap, backend,projection,problem,quadrantCounts in
             if let creating, creating.quadrants {
@@ -851,9 +862,9 @@ final class Workspace: ObservableObject {
         if d.isHistogram || dots == project.dotSize { project = d; return }
         let updated = d
         job(tr("Updating view","切换显示"),interactive:true) { _ in
-            self.raster.image(frame,density:updated.density,pointSize:updated.dotSize)
-        } apply: { bitmap in
-            self.image = bitmap; self.project = updated
+            (self.raster.image(frame,density:updated.density,pointSize:updated.dotSize),self.raster.backend)
+        } apply: { bitmap,backend in
+            self.image = bitmap; self.backend = backend; self.project = updated
         }
     }
     func setDensity(_ density: Bool) {
@@ -1896,10 +1907,7 @@ extension Workspace {
     func makeTile(_ doc: Project, _ token: Int, large: Bool, worker:Bridge? = nil) throws -> BoardTile {
         let f = try (worker ?? bridge).render(doc,token,selectedOnly:worker == nil)
         let renderer = worker === calculations.worker ? calculations.raster : raster
-        let image = doc.isHistogram ? nil : renderer.image(f,density:doc.density,thumbnail:!large,pointSize:doc.dotSize)
-        return BoardTile(image:image,bins:doc.isHistogram ? f.histogram : nil,axes:f.axes,count:f.count,
-                         visible:f.visibleCount(histogram:doc.isHistogram),
-                         piled:f.outsideCount(histogram:doc.isHistogram))
+        return renderer.beginTile(f,doc,large:large)()
     }
     func refreshLayout() {
         let doc = project
@@ -1913,6 +1921,9 @@ extension Workspace {
         let view = viewport
         calculate(.layout,status) { worker, token in
             var result = [UUID:BoardTile](), errors = [UUID:String]()
+            // Keep one draw in flight while fetching the next plane. Overlays
+            // still use their common-axis pass before rendering any layers.
+            var drawing:(id:UUID,finish:()->BoardTile)?
             for item in pending {
                 if let map = item.map,let index = doc.embeddings?.firstIndex(where:{$0.id == map.run}),
                    let fit = doc.embeddings?[index] {
@@ -1934,9 +1945,18 @@ extension Workspace {
                         errors[item.id] = error.localizedDescription
                     }
                 } else if let docs = item.layerSources(doc) {
-                    result[item.id] = try self.overlayTile(docs,token:token,large:true,worker:worker)
+                    if docs.count == 1, var source = docs.first {
+                        if source.fitGate == true {source.ranges = nil}
+                        let frame = try worker.render(source,token,selectedOnly:false)
+                        let finish = self.calculations.raster.beginTile(frame,source,large:true)
+                        if let drawing {result[drawing.id] = drawing.finish()}
+                        drawing = (item.id,finish)
+                    } else {
+                        result[item.id] = try self.overlayTile(docs,token:token,large:true,worker:worker)
+                    }
                 }
             }
+            if let drawing {result[drawing.id] = drawing.finish()}
             return (result,errors)
         } apply: { result,errors in
             guard self.viewport == view, self.project.sampleGroups == doc.sampleGroups, self.project.sampleGroupColors == doc.sampleGroupColors else {return}
@@ -2104,7 +2124,8 @@ extension Workspace {
                 report = try worker.updateMarkers(doc,run:source,markers:options.markers ?? options.features,token:token)
                 name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k) · " + self.tr("Markers","表型")
             } else {
-                report = try worker.analyze(doc,options,token,progress:self.analysisProgress(method,token,worker:worker))
+                report = try worker.analyze(doc,options,token,upcomingMap:fit,
+                                            progress:self.analysisProgress(method,token,worker:worker))
                 name = "\(options.method) \((doc.clusterRuns?.count ?? 0)+1) · K \(options.k)"
             }
             let modeName = options.metaMode == .fast ? self.tr("Fast","快速") : self.tr("Standard","标准")

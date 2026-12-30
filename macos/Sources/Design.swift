@@ -4,14 +4,26 @@ enum Theme {
     static let rail: CGFloat = 280
     static let header: CGFloat = 58
     static let bar: CGFloat = 54
-    static let background = Color(.sRGB, red:243/255,green:246/255,blue:247/255)
-    static let green = Color(.sRGB,red:6/255,green:104/255,blue:94/255)
+    static func adaptive(_ light:Int, _ dark:Int) -> Color {
+        func rgb(_ value:Int) -> NSColor {
+            NSColor(srgbRed:CGFloat(value >> 16)/255,green:CGFloat(value >> 8 & 255)/255,
+                    blue:CGFloat(value & 255)/255,alpha:1)
+        }
+        let day = rgb(light), night = rgb(dark)
+        return Color(nsColor:NSColor(name:nil) { appearance in
+            appearance.bestMatch(from:[.aqua,.darkAqua]) == .darkAqua ? night : day
+        })
+    }
+    static let surface = adaptive(0xffffff,0x202629)
+    static let background = adaptive(0xf3f6f7,0x191e21)
+    static let green = adaptive(0x06685e,0x72d9c6)
+    static let onGreen = adaptive(0xffffff,0x10332d)
     static let brand = green
-    static let pale = Color(.sRGB,red:223/255,green:234/255,blue:233/255)
-    static let ink = Color(.sRGB,red:25/255,green:37/255,blue:45/255)
-    static let muted = Color(.sRGB,red:89/255,green:105/255,blue:117/255)
-    static let border = Color(.sRGB,red:222/255,green:229/255,blue:232/255)
-    static let grid = Color(.sRGB,red:229/255,green:236/255,blue:239/255)
+    static let pale = adaptive(0xdfeae9,0x244440)
+    static let ink = adaptive(0x19252d,0xedf3f5)
+    static let muted = adaptive(0x596975,0xacbbc3)
+    static let border = adaptive(0xdee5e8,0x3c484f)
+    static let grid = adaptive(0xe5ecef,0x354147)
     static let spectrum = Raster.ramp.map {
         Color(.sRGB,red:Double($0.x)/255,green:Double($0.y)/255,blue:Double($0.z)/255)
     }
@@ -37,9 +49,9 @@ struct ActionStyle: ButtonStyle {
     @Environment(\.isEnabled) var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size:13,weight:.medium))
-            .foregroundStyle(primary ? Color.white : Theme.ink)
+            .foregroundStyle(primary ? Theme.onGreen : Theme.ink)
             .padding(.horizontal,plain ? 5 : 12).frame(height:33)
-            .background(primary ? Theme.green : (plain ? Color.clear : Color.white), in:RoundedRectangle(cornerRadius:8))
+            .background(primary ? Theme.green : (plain ? Color.clear : Theme.surface), in:RoundedRectangle(cornerRadius:8))
             .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(primary || plain ? .clear : Theme.border))
             .contentShape(Rectangle()).opacity(!enabled ? 0.44 : (configuration.isPressed ? 0.64 : 1))
     }
@@ -68,7 +80,7 @@ private struct WorkbenchRail: ViewModifier {
 extension View {
     func workbenchRail() -> some View { modifier(WorkbenchRail()) }
     func canvasPane() -> some View {
-        frame(maxWidth:.infinity,maxHeight:.infinity).background(.white)
+        frame(maxWidth:.infinity,maxHeight:.infinity).background(Theme.surface)
     }
     func sectionHeading() -> some View { font(.system(size:14,weight:.semibold)).foregroundColor(Theme.ink) }
     func supporting() -> some View { font(.system(size:12)).foregroundColor(Theme.muted) }
@@ -100,7 +112,7 @@ struct SearchField: View {
                     .buttonStyle(.plain).accessibilityLabel(locale.language.languageCode?.identifier == "zh" ? "清除" : "Clear")
             }
         }.padding(.horizontal,9).frame(height:30)
-        .background(.white,in:RoundedRectangle(cornerRadius:7))
+        .background(Theme.surface,in:RoundedRectangle(cornerRadius:7))
         .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(focused ? Theme.green : Theme.border).allowsHitTesting(false))
         .task { if autofocus { await Task.yield(); focused = true } }
     }

@@ -76,7 +76,7 @@ struct ReportSheet: View {
         Text(sample(i)).lineLimit(1).truncationMode(.middle).frame(width:190,alignment:.leading).help(sample(i))
     }
     private func cell(_ value: Double) -> some View {
-        let color = value < 0 ? Color(red:0.18,green:0.42,blue:0.64) : Theme.green
+        let color = value < 0 ? Color(red:0.18,green:0.42,blue:0.64) : Color(plotRGB:0x06685e)
         return Text(String(format:"%.2f",value)).monospacedDigit().frame(width:69,height:29)
             .foregroundStyle(abs(value) > 1.1 ? Color.white : Theme.ink)
             .background(color.opacity(min(1,abs(value)*0.58+0.05)),in:RoundedRectangle(cornerRadius:3))
@@ -226,7 +226,7 @@ struct PopulationTable: View {
             cell(m.tr("Population","群体"),width:gateWidth)
             cell(freq ? m.tr("Parent","父门") : m.tr("Channel","通道"),width:nameWidth)
             ForEach(columns,id:\.self) { c in cell(c.title(m,opts),width:width(c),right:true) }
-        }.fontWeight(.medium).foregroundStyle(Theme.muted).frame(height:34).background(.white)
+        }.fontWeight(.medium).foregroundStyle(Theme.muted).frame(height:34).background(Theme.surface)
             .overlay(alignment:.bottom){Rectangle().fill(Theme.border).frame(height:1)}
     }
     @ViewBuilder private func entries(_ row: SummaryRow) -> some View {
@@ -246,7 +246,7 @@ struct PopulationTable: View {
                              width:width(c),right:true)
                     }
                 }.frame(minHeight:printed ? 31 : 34)
-                .background((freq ? row.index : j) % 2 == 0 ? Color.white : Theme.background.opacity(0.62))
+                .background((freq ? row.index : j) % 2 == 0 ? Theme.surface : Theme.background.opacity(0.62))
             }
         }
     }

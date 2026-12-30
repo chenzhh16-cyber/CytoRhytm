@@ -1,4 +1,4 @@
-# Public High-Dimensional Dataset Benchmark Protocol (CytoRhytm vs. CPU `umap-learn` vs. FlowJo)
+# Public High-Dimensional Dataset Benchmark Protocol (CytoRhytm vs. direct `umap-learn` vs. FlowJo)
 
 This protocol produces reproducible, manuscript-ready head-to-head benchmarks on public high-dimensional flow cytometry datasets for *Cytometry Part A* / *Bioinformatics* evaluation.
 
@@ -13,16 +13,16 @@ This protocol produces reproducible, manuscript-ready head-to-head benchmarks on
 
 Save downloaded `.fcs` files into a local ignored directory such as `.cytorhytm/public-omip069/`.
 
-## 2. Optional: Prepare an Isolated CPU `umap-learn` Baseline Environment
+## 2. Optional: Prepare an Isolated direct `umap-learn` Baseline Environment
 
-To compare Apple Silicon MLX GPU against standard CPU `umap-learn` without touching CytoRhytm's pinned bundle dependencies:
+The benchmark compares the app engine against a direct call with the same Adam parameters. Both use the current Python environment unless you supply a second interpreter. To prepare one, run
 
 ```sh
 python3.11 -m venv .cytorhytm/cpu-umap-env
-.cytorhytm/cpu-umap-env/bin/python -m pip install umap-learn numpy scipy flowio flowutils
+.cytorhytm/cpu-umap-env/bin/python -m pip install -r requirements-engine.txt
 ```
 
-## 3. Run the Automated Apple Silicon Benchmark (MLX GPU vs. CPU)
+## 3. Run the Automated Apple Silicon Benchmark (app engine and official Adam)
 
 ```sh
 .cytorhytm/bundle-env/bin/python -m examples.benchmark_public_dataset \
@@ -34,12 +34,12 @@ python3.11 -m venv .cytorhytm/cpu-umap-env
 ```
 
 Each backend executes in a fresh isolated subprocess on the exact same preprocessed `float32` matrix (Logicle-transformed + z-scored signal channels), recording:
-- Wall-clock UMAP fitting time (median of 3 repeats after 1 warm-up)
-- Peak process resident memory (`ru_maxrss`, MB) and MLX peak GPU memory (MB)
+- Wall-clock UMAP fitting time (median of 3 repeats after a separate warm-up process)
+- Peak process resident memory (`ru_maxrss`, MiB) and SHA-256 of each float32 embedding
 - Exact 15-nearest-neighbor overlap across 1,024 fixed query points
 
 Generated files in `--out`:
-- `benchmark_table.md` — Direct Markdown table + GPU/CPU speedup summary
+- `benchmark_table.md` — Timings and a coordinate equality check across calls and repeats
 - `benchmark_table.csv` — Raw table for plotting Figure 3
 - `benchmark_summary.json` — Full provenance (chip, unified memory, macOS version, FCS SHA-256)
 - `flowjo_comparison_template.md` — Pre-filled worksheet for manual FlowJo comparison

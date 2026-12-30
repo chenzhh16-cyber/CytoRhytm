@@ -24,8 +24,8 @@ private struct AnalysisProgressRow: View {
         case "sample": return m.tr("Selecting events…","正在选取事件…")
         case "features": return m.tr("Reading channel columns","提取通道数据列")
         case "scale": return m.tr("Preprocessing features…","正在预处理特征…")
-        case "umapInit": return m.tr("Building the neighbor graph and initializing…","正在构建近邻图并初始化坐标…")
-        case "umapEpochs": return m.tr("Optimization epochs","坐标优化轮数")
+        case "umapInit": return m.tr("Loading umap-learn…","正在加载 umap-learn…")
+        case "umapFit": return m.tr("Fitting UMAP with Adam…","正在用 Adam 拟合 UMAP…")
         case "som": return m.tr("Training steps","训练步数")
         case "kmeans": return m.tr("Iterations","迭代轮数")
         case "meta": return activity.update.total == nil ? m.tr("Grouping SOM nodes…","正在合并 SOM 节点…")
@@ -63,6 +63,37 @@ private struct AnalysisProgressRow: View {
     }
 }
 
+struct UpdateNotice: View {
+    @ObservedObject var m: Workspace
+    let updates: GitHubUpdates
+    let status: GitHubUpdate
+    var body: some View {
+        HStack(spacing:9) {
+            switch status {
+            case .checking:
+                ProgressView().controlSize(.small)
+                Text(m.tr("Checking GitHub for updates…","正在检查 GitHub 更新…"))
+            case .newer(let version):
+                Image(systemName:"arrow.down.circle.fill")
+                Text(m.tr("CytoRhytm \(version) available","发现新版本 \(version)")).fontWeight(.medium)
+                Link(m.tr("View on GitHub","前往 GitHub 下载"),destination:DesktopDelegate.releasesURL)
+            case .current:
+                Text(m.tr("CytoRhytm \(updates.installed) is up to date","CytoRhytm \(updates.installed) 已是最新版本"))
+            case .ahead(let version):
+                Text(m.tr("This build is newer than GitHub release \(version)","当前版本高于 GitHub 正式版 \(version)"))
+            case .unavailable:
+                Text(m.tr("Couldn’t check for updates","暂时无法检查更新"))
+                Link(m.tr("View on GitHub","查看 GitHub 发布页"),destination:DesktopDelegate.releasesURL)
+            }
+            if status != .checking {
+                Button(action:updates.dismiss) {
+                    Image(systemName:"xmark").frame(width:22,height:22).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(m.tr("Dismiss","关闭"))
+            }
+        }.font(.system(size:12)).foregroundStyle(Theme.green)
+    }
+}
+
 struct Workbench: View {
     @ObservedObject var m: Workspace
     @ObservedObject var updates: GitHubUpdates
@@ -96,31 +127,6 @@ struct Workbench: View {
             }
         }.canvasPane()
     }
-    @ViewBuilder private func updateNotice(_ status: GitHubUpdate) -> some View {
-        HStack(spacing:9) {
-            switch status {
-            case .checking:
-                ProgressView().controlSize(.small)
-                Text(m.tr("Checking GitHub for updates…","正在检查 GitHub 更新…"))
-            case .newer(let version):
-                Image(systemName:"arrow.down.circle.fill")
-                Text(m.tr("CytoRhytm \(version) available","发现新版本 \(version)")).fontWeight(.medium)
-                Link(m.tr("View on GitHub","前往 GitHub 下载"),destination:DesktopDelegate.releasesURL)
-            case .current:
-                Text(m.tr("CytoRhytm \(updates.installed) is up to date","CytoRhytm \(updates.installed) 已是最新版本"))
-            case .ahead(let version):
-                Text(m.tr("This build is newer than GitHub release \(version)","当前版本高于 GitHub 正式版 \(version)"))
-            case .unavailable:
-                Text(m.tr("Couldn’t check for updates","暂时无法检查更新"))
-                Link(m.tr("View on GitHub","查看 GitHub 发布页"),destination:DesktopDelegate.releasesURL)
-            }
-            if status != .checking {
-                Button(action:updates.dismiss) {
-                    Image(systemName:"xmark").frame(width:22,height:22).contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(m.tr("Dismiss","关闭"))
-            }
-        }.font(.system(size:12)).foregroundStyle(Theme.green).fixedSize()
-    }
     private var footer: some View {
         HStack(spacing:10) {
             if m.gateNaming != nil {
@@ -147,7 +153,7 @@ struct Workbench: View {
                         .buttonStyle(.plain).foregroundStyle(Theme.green)
                 }
                 if let status = updates.notice {
-                    updateNotice(status)
+                    UpdateNotice(m:m,updates:updates,status:status).fixedSize()
                 } else if let f = m.frame, let s = m.sample {
                     Text("FCS " + s.version); Divider().frame(height:11)
                     Text(m.tr("\(f.channels.count) channels","\(f.channels.count) 个通道")); Divider().frame(height:11)
@@ -157,11 +163,12 @@ struct Workbench: View {
                         Text(m.modeLabel(s))
                     }
                     Divider().frame(height:11)
-                    Text(m.mapOpen ? "MLX · Metal" : m.panel == .gating ? m.backend : "CPU")
+                    Text(m.mapOpen ? (m.project.embeddingIndex.flatMap { m.project.embeddings?[$0].details.backendLabel }
+                                      ?? "umap-learn · Adam") : m.panel == .gating ? m.backend : "CPU")
                 }
             }
         }.font(.system(size:11.5)).foregroundColor(Theme.muted).frame(height:31).padding(.horizontal,21)
-            .background(.white).overlay(alignment:.top) { Rectangle().fill(Theme.border).frame(height:1) }
+            .background(Theme.surface).overlay(alignment:.top) { Rectangle().fill(Theme.border).frame(height:1) }
     }
     var body: some View {
         VStack(spacing:0) {
@@ -181,7 +188,7 @@ struct Workbench: View {
                 } else if let f = m.frame, m.panel == .clusters || m.panel == .umap {
                     ExploreWorkbench(m:m,frame:f)
                 } else if m.panel.isTool {
-                    Color.white
+                    Theme.surface
                 } else if let f = m.frame, m.panel != .gating {
                     MapWorkbench(m:m,frame:f).id(m.panel)
                 } else if let f = m.frame {
@@ -216,7 +223,7 @@ struct Workbench: View {
                 }
             }.disabled(!m.canNavigate || (m.busy != nil && m.panel != .gating))
             footer
-        }.font(.system(size:13)).foregroundStyle(Theme.ink).background(.white)
+        }.font(.system(size:13)).foregroundStyle(Theme.ink).background(Theme.surface)
             .tint(Theme.green).environment(\.sidebarHidden,collapsed)
             .overlay { if targeted { RoundedRectangle(cornerRadius:14).stroke(Theme.green,lineWidth:3).padding(5) } }
             .dropDestination(for:URL.self) { urls,_ in

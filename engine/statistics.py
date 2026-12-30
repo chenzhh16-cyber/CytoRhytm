@@ -1,13 +1,19 @@
 """Batch population statistics. A missing gate is never counted as an empty one."""
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from .cache import worker_budget
+from .cache import ram, worker_budget
+from .som import histogram
 from .desktop import transform_axis
 from .fcs import AnalysisError, ColumnMatrix
 
 BINS = 1024
+_LOG_BINS = np.log(np.arange(1, BINS+1))
+_GRAPH = {"mode", "graphGeoMean"}
+_RANKS = {"p25", "p75", "percentile", "robustSD", "robustCV"}
+_CHANNELS = object()
 INTENSITY = {"mean", "median", "graphGeoMean", "mode", "sd", "cv", "robustSD", "robustCV",
              "mad", "madPct", "p25", "p75", "percentile", "minimum", "maximum"}
 OVERLAP = {"intersection", "pctReference", "pctTarget"}
@@ -18,25 +24,59 @@ def ratio(value, denominator):
     return float(100 * value / denominator) if denominator else None
 
 
-def channel_stats(raw, scale, bounds, percentile, methods, *, plotted=None):
-    # Arithmetic and order statistics retain the actual corrected event values.
-    item = {"mean": float(raw.mean(dtype=float)), "median": float(np.median(raw))}
-    if methods.intersection({"p25", "p75", "percentile", "robustSD", "robustCV"}):
-        lo, q1, q3, hi, p = np.percentile(raw, [15.87, 25, 75, 84.13, percentile])
-        robust = (hi-lo)/2
-        item.update(robustSD=float(robust), robustCV=ratio(robust,item["median"]),
-                    p25=float(q1), p75=float(q3), percentile=float(p))
-    if methods.intersection({"sd", "cv"}):
-        sd = float(raw.std(dtype=float, ddof=1)) if len(raw) > 1 else None
+def _ranks(raw, percentile):
+    """Select all ranks once. Median averages the pair, unlike linear p50."""
+    q = [15.87, 25, 75, 84.13, percentile]
+    if raw.dtype != np.float64 or len(raw) < 256:
+        return float(np.median(raw)), np.percentile(raw, q)
+    positions = (len(raw)-1) * (np.asarray(q) / 100.)
+    lower = positions.astype(np.intp)
+    upper = np.minimum(lower+1, len(raw)-1)
+    i, j = (len(raw)-1)//2, len(raw)//2
+    selected = np.partition(raw, np.unique(np.r_[lower, upper, i, j]))
+    a, b = selected[lower], selected[upper]
+    t = positions - lower
+    # NumPy's linear percentile interpolates from the nearer endpoint.
+    quantiles = np.where(t < .5, a + (b-a)*t, b - (b-a)*(1-t))
+    return float(selected[i:j+1].mean()), quantiles
+
+
+def channel_stats(raw, scale, bounds, percentile, methods, *, plotted=None, previous=None):
+    # Keep the original event order for every floating-point reduction.
+    item = dict(previous or {})
+    if "mean" not in item:
+        item["mean"] = float(raw.mean(dtype=float))
+    missing = methods - item.keys()
+    if missing & _RANKS:
+        if "median" not in item:
+            item["median"], ranks = _ranks(raw, percentile)
+        elif "p25" in item:
+            item["percentile"] = float(np.percentile(raw, percentile))
+            ranks = None
+        else:
+            ranks = np.percentile(raw, [15.87, 25, 75, 84.13, percentile])
+        if ranks is not None:
+            lo, q1, q3, hi, p = ranks
+            robust = (hi-lo)/2
+            item.update(robustSD=float(robust), robustCV=ratio(robust,item["median"]),
+                        p25=float(q1), p75=float(q3), percentile=float(p))
+    if "median" not in item:
+        item["median"] = float(np.median(raw))
+    if missing & {"sd", "cv"}:
+        sd = (float(raw.std(dtype=float, ddof=1, mean=np.float64(item["mean"])))
+              if len(raw) > 1 else None)
         item.update(sd=sd, cv=ratio(sd,item["mean"]) if sd is not None else None)
-    if methods.intersection({"mad", "madPct"}):
-        mad = np.median(np.abs(raw-item["median"]))
+    if missing & {"mad", "madPct"}:
+        deviations = raw - item["median"]
+        np.abs(deviations, out=deviations)
+        mad = np.median(deviations, overwrite_input=True)
         item.update(mad=float(mad), madPct=ratio(mad,item["median"]))
-    if "minimum" in methods:
+        del deviations
+    if "minimum" in missing:
         item["minimum"] = float(raw.min())
-    if "maximum" in methods:
+    if "maximum" in missing:
         item["maximum"] = float(raw.max())
-    if methods.intersection({"mode", "graphGeoMean"}):
+    if missing & _GRAPH:
         # Bin numbers start at 1, so corrected intensities can include negatives.
         left, right = bounds
         if right == left:
@@ -45,8 +85,8 @@ def channel_stats(raw, scale, bounds, percentile, methods, *, plotted=None):
             width = (right-left)/BINS
             if plotted is None:
                 plotted = transform_axis(raw, scale)
-            counts = np.histogram(plotted, bins=BINS, range=bounds)[0]
-            geo_bin = np.exp(np.average(np.log(np.arange(1, BINS+1)), weights=counts))
+            counts = histogram(plotted, BINS, bounds)
+            geo_bin = np.exp(np.average(_LOG_BINS, weights=counts))
             centers = left + width * np.array([counts.argmax()+.5, geo_bin-.5])
             mode, geometric = transform_axis(centers,scale,inverse=True)
         item.update(graphGeoMean=float(geometric), mode=float(mode))
@@ -73,57 +113,90 @@ def extrema(session, i, col):
     return cache[col]
 
 
-def _gate_metrics(data, columns, axes, masks, gate, percentile, methods):
-    """Share one read-only selection per gate. Preserve the requested channel order."""
-    n = masks.records[gate].count
-    rows = _batch_rows(n) if n == masks.n else masks[gate]
-
-    def calculate(col, axis):
-        values = np.ascontiguousarray(data[rows, col])
-        return channel_stats(values, axis["scale"], axis["bounds"], percentile, methods)
-
-    workers = worker_budget(n, len(columns))
-    if workers > 1 and n >= 50_000:
-        with ThreadPoolExecutor(workers, thread_name_prefix="stats") as pool:
-            return list(pool.map(calculate, columns, axes))
-    return list(map(calculate, columns, axes))
-
-
-def _tube_metrics(data, columns, axes, masks, gates, percentile, methods):
-    """Only batch uncached gates when they would transform more than a full column."""
+def _tube_metrics(data, columns, axes, masks, gates, percentile, methods, cache, limit):
+    """Read each overlapping column once. Cache scalars only, scoped to a mask token."""
     if not columns:
-        for _ in gates:
-            yield ()
-        return
-
-    def expensive(scale):
-        return scale in ("logicle", "wide") or scale.startswith("wsp:logicle:")
-
-    if (not methods.intersection({"mode", "graphGeoMean"})
-            or not any(expensive(axis["scale"]) for axis in axes)
-            or sum(masks.records[g].count for g in gates) <= masks.n):
+        return [()] * len(gates)
+    required = (methods & INTENSITY) | {"mean", "median"}
+    # A new reference, channel order or method need not invalidate raw ranks.
+    # Only the graph statistics depend on the panel-wide display bounds.
+    results = [[] for _ in columns]
+    jobs = []
+    needed = set()
+    for col, axis, items in zip(columns, axes, results):
+        graph = axis["scale"], *axis["bounds"]
+        pending = []
         for gate in gates:
-            yield _gate_metrics(data, columns, axes, masks, gate, percentile, methods)
-        return
+            key = masks.records[gate].token, col
+            item = {}
+            if key in cache:
+                old_graph, old_p, old = cache[key]
+                cache.move_to_end(key)
+                item = old.copy()
+                if old_graph != graph:
+                    for field in _GRAPH:
+                        item.pop(field, None)
+                if old_p != percentile:
+                    item.pop("percentile", None)
+            if not required <= item.keys():
+                pending.append((gate, len(items), key))
+                needed.add(gate)
+            items.append(item)
+        if pending:
+            jobs.append((col, graph, items, pending))
+    if not jobs:
+        return zip(*results)
 
-    def calculate(col, axis):
-        scale, bounds = axis["scale"], axis["bounds"]
-        raw = np.ascontiguousarray(data[_batch_rows(masks.n), col])
-        plotted = transform_axis(raw, scale) if expensive(scale) and bounds[0] != bounds[1] else None
-        items = []
-        for gate in gates:
-            # Unpack just one mask at a time, regardless of the number of gates.
-            rows = slice(None) if masks.records[gate].count == masks.n else masks[gate]
-            items.append(channel_stats(raw[rows], scale, bounds, percentile, methods,
-                                       plotted=None if plotted is None else plotted[rows]))
-        return items
+    # Share sparse original-row indices and dense masks between readers.
+    # Above the budget unpack one temporary mask per worker at a time.
+    budget = min(16 << 20, ram() // 512)
+    selections = {}
+    for gate in gates:
+        if gate not in needed:
+            continue
+        n = masks.records[gate].count
+        if n == masks.n:
+            selections[gate] = _batch_rows(n)
+        elif min(n * np.dtype(np.intp).itemsize, masks.n) <= budget:
+            mask = masks[gate]
+            rows = np.flatnonzero(mask) if n * np.dtype(np.intp).itemsize < masks.n else mask
+            selections[gate] = rows
+            budget -= rows.nbytes
+            del mask
 
-    workers = worker_budget(masks.n, len(columns))
-    if workers > 1 and masks.n >= 50_000:
+    def calculate(job):
+        col, (scale, left, right), items, pending = job
+        total = sum(masks.records[g].count for g, _, _ in pending)
+        raw = plotted = None
+        if total > masks.n:
+            raw = np.ascontiguousarray(data[_batch_rows(masks.n), col])
+            if left != right and (scale in ("logicle", "wide") or scale.startswith("wsp:logicle:")):
+                scans = sum(masks.records[g].count for g, j, _ in pending
+                            if (required - items[j].keys()) & _GRAPH)
+                if scans > masks.n:
+                    plotted = transform_axis(raw, scale)
+        for gate, j, _ in pending:
+            rows = selections[gate] if gate in selections else masks[gate]
+            values = raw[rows] if raw is not None else np.ascontiguousarray(data[rows, col])
+            display = plotted[rows] if plotted is not None and (required - items[j].keys()) & _GRAPH else None
+            items[j] = channel_stats(values, scale, (left, right), percentile, methods,
+                                     plotted=display, previous=items[j])
+
+    workers = worker_budget(masks.n, len(jobs))
+    if workers > 1 and sum(masks.records[g].count for g in needed) >= 50_000:
         with ThreadPoolExecutor(workers, thread_name_prefix="stats") as pool:
-            yield from zip(*pool.map(calculate, columns, axes))
+            list(pool.map(calculate, jobs))
     else:
-        yield from zip(*map(calculate, columns, axes))
+        for job in jobs:
+            calculate(job)
+    # Publish in requested order, only after all reads and transforms succeeded.
+    for _, graph, items, pending in jobs:
+        for _, j, key in pending:
+            cache[key] = graph, percentile, items[j]
+            cache.move_to_end(key)
+            while len(cache) > limit:
+                cache.popitem(last=False)
+    return zip(*results)
 
 
 def summarize(session, opts, scales):
@@ -220,13 +293,19 @@ def summarize(session, opts, scales):
         if not pending:
             continue
         wanted = [row["gate"] for _, row in pending]
-        metrics = _tube_metrics(data[i], columns[i], axes, masks, wanted, percentile, methods)
+        channels = cache.get(_CHANNELS, OrderedDict())
+        # Budget about 1 KiB per gate/channel and 1/128 of RAM across tubes.
+        limit = min(1024, max(16, ram() // (128 * 1024 * len(session.masks))))
+        metrics = _tube_metrics(data[i], columns[i], axes, masks, wanted, percentile, methods, channels, limit)
         for (key, row), items in zip(pending, metrics, strict=True):
             for item in items:
-                row["means"].append(item.pop("mean"))
-                row["medians"].append(item.pop("median"))
-                row["metrics"].append({key:v for key,v in item.items() if key in methods})
+                row["means"].append(item["mean"])
+                row["medians"].append(item["median"])
+                row["metrics"].append({field: v for field, v in item.items()
+                                       if field in methods and field not in ("mean", "median")})
             cache[key] = row
-            if len(cache) > 512:
-                cache.popitem(last=False)
+        cache[_CHANNELS] = channels
+        cache.move_to_end(_CHANNELS)
+        while len(cache) > 512:
+            cache.popitem(last=False)
     return dict(rows=rows, cycles=[], profiles=[], statAxes=axes)

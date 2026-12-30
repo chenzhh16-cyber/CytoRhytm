@@ -96,7 +96,7 @@ struct PlotThumbnail: View {
             } else if let problem {
                 Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange).help(problem)
             } else {ProgressView().controlSize(.small)}
-        }.clipped().border(Theme.border)
+        }.environment(\.colorScheme,.light).clipped().border(Theme.border)
         .task(id:key) {
             tile = existing; problem = nil
             guard tile == nil else {return}
@@ -139,7 +139,7 @@ struct GateNavigator: View {
                     Text(percent(stat?.pct_parent))
                 }.font(.system(size:10.5)).monospacedDigit().foregroundStyle(active ? Theme.green : Theme.muted)
             }.padding(6).lineLimit(1).frame(width:width)
-            .background(.white)
+            .background(Theme.surface)
             .contentShape(Rectangle())
         }.buttonStyle(.plain).help(name+" · "+pair)
         .accessibilityAddTraits(active ? .isSelected : [])

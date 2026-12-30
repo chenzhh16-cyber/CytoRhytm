@@ -1,7 +1,7 @@
 """Time the desktop worker's UMAP fit on two synthetic FCS files.
 
-From the repository root, run python -m examples.benchmark_umap in the MLX
-environment. Each measurement is the worker's synchronized fit time in seconds.
+From the repository root, run python -m examples.benchmark_umap in the desktop
+environment. Each measurement is the worker's Adam fit time in seconds.
 """
 
 import json
@@ -17,7 +17,7 @@ from examples.make_workbench import create
 
 def main():
     print(f"macOS {platform.mac_ver()[0]} ({platform.machine()}), Python {platform.python_version()}")
-    print(", ".join(f"{name} {version(name)}" for name in ("numpy", "mlx", "mlx-metal", "mlx-vis")))
+    print(", ".join(f"{name} {version(name)}" for name in ("numpy", "umap-learn", "numba")))
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         project = json.loads(create(root / "demo").read_text())

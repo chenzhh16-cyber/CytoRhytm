@@ -69,13 +69,31 @@ struct FitOptions: Codable, Equatable {
     var transform: String?
     var standardize: Bool?
     var tubeLimits: [Int]?
-    var spread, learningRate: Double?
+    static let defaultLearningRate = 1.0
+    var spread: Double?
+    var learningRate: Double? = FitOptions.defaultLearningRate
+    // Projects saved before this field existed used the original MLX rate.
+    var effectiveLearningRate: Double { learningRate ?? 1.0 }
     var negativeSampleRate: Int?
 }
 struct FitDetails: Codable, Equatable {
     let count, available, epochs, neighbors, seed: Int
     let seconds, minDist: Double
     let preprocessing: String
+    // Results created before the Adam migration have no backend field.
+    static let adamBackend = "umap-learn-0.6.1-adam-v1"
+    var backend: String?
+    var nJobs: Int?
+    var optimizer, `init`, metric: String?
+    var compatibilityLayout: Bool?
+    var usesAdam: Bool { backend == Self.adamBackend }
+    var backendLabel: String {
+        usesAdam ? "umap-learn · Adam" : (backend ?? "MLX · Metal")
+    }
+    var methodSummary: String {
+        [backend ?? "MLX · Metal", self.`init`, metric, nJobs.map { "n_jobs \($0)" }]
+            .compactMap { $0 }.joined(separator:" · ")
+    }
 }
 struct Embedding: Codable, Identifiable, Equatable {
     var id: UUID

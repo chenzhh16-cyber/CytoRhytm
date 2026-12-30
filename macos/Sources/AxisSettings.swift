@@ -198,8 +198,8 @@ struct AxisInspector: View {
                         Text(item.label).font(.system(size:10.5,weight:active ? .semibold : .regular))
                             .lineLimit(1).minimumScaleFactor(0.8)
                             .frame(maxWidth:.infinity).frame(height:22)
-                            .foregroundStyle(active ? .white : Theme.ink)
-                            .background(active ? Theme.green : Color.white,in:RoundedRectangle(cornerRadius:5))
+                            .foregroundStyle(active ? Theme.onGreen : Theme.ink)
+                            .background(active ? Theme.green : Theme.surface,in:RoundedRectangle(cornerRadius:5))
                             .overlay(RoundedRectangle(cornerRadius:5).stroke(active ? Theme.green : Theme.border,lineWidth:1))
                     }.buttonStyle(.plain)
                 }
@@ -258,7 +258,7 @@ struct AxisInspector: View {
             }
         }
         .frame(width:258)
-        .background(Color(red:0.985,green:0.99,blue:0.988))
+        .background(Theme.surface)
         .overlay(alignment:.leading) { Rectangle().fill(Theme.border).frame(width:1) }
         .onAppear(perform:sync)
         .onChange(of:m.viewport) { _,_ in sync() }

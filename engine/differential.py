@@ -1,10 +1,17 @@
 """Exploratory contrasts on independent tubes from one saved clustering."""
+from hashlib import sha256
 import warnings
 
 import numpy as np
 from scipy.stats import false_discovery_control, ttest_ind
 
-from .fcs import AnalysisError
+from . import marker_ranks
+from .fcs import AnalysisError, ColumnMatrix
+from .reduction import row_blocks
+
+
+_MEDIANS = object()
+_BLOCK = 100_000
 
 
 def _validate(session, project, options):
@@ -39,15 +46,80 @@ def _validate(session, project, options):
 
 def _medians(prepared, rows, labels, sizes, markers):
     # Reuse a single permutation per tube. Never modify the source column.
-    order = np.argsort(labels.astype(np.uint8), kind="stable")
+    order = np.argsort(labels, kind="stable")
     indices = rows[order]
     boundaries = np.cumsum([0] + sizes)
     slices = [slice(a, b) for a, b in zip(boundaries, boundaries[1:])]
+    data = prepared.corrected
     for marker in markers:
         col = prepared.sample.detectors.index(marker)
-        values = np.asarray(prepared.corrected[indices, col], dtype=np.float64)
-        yield [float(np.median(values[s], overwrite_input=True)) if n and np.isfinite(values[s]).all()
-               else None for n, s in zip(sizes, slices)]
+        compact = data.unscaled_column(col) if isinstance(data, ColumnMatrix) else None
+        # Advanced indexing owns this buffer. Only validated unscaled columns
+        # can stay in float32 through partition, never through averaging.
+        values = compact[indices] if compact is not None else np.asarray(data[indices, col], dtype=np.float64)
+        medians = []
+        for n, sl in zip(sizes, slices):
+            group = values[sl]
+            if not n or (compact is None and not np.isfinite(group).all()):
+                medians.append(None)
+                continue
+            left, right = (n-1)//2, n//2
+            group.partition([left, right])
+            median = float(group[left])
+            if left != right:
+                median = (median + float(group[right])) / 2
+            medians.append(median)
+        yield medians
+
+
+def _parent_matches(masks, parent, rows):
+    """Compare every original row, including excluded tubes, with bounded scratch."""
+    if parent not in masks or len(rows) != masks.records[parent].count:
+        return False
+    bits = masks.records[parent].bits
+    offset = 0
+    width = max(1, _BLOCK // 8)
+    for start in range(0, len(bits), width):
+        n = min(width * 8, masks.n - start * 8)
+        mask = np.unpackbits(bits[start:start+width], count=n, bitorder="little")
+        expected = np.flatnonzero(mask)
+        expected += start * 8
+        if not np.array_equal(rows[offset:offset+len(expected)], expected):
+            return False
+        offset += len(expected)
+    return offset == len(rows)
+
+
+def _tube_medians(session, i, parent, block, sizes, markers):
+    # Only after the complete row and size checks is one byte per label
+    # lossless. A relabeling with unchanged cluster sizes must miss the cache.
+    labels = np.asarray(block[:, 2], dtype=np.uint8)
+    key = session.masks[i].records[parent].token, tuple(sizes), sha256(labels).digest()
+    cache = session.stat_cache[i]
+    last, saved = cache.get(_MEDIANS, (None, {}))
+    values = saved.copy() if key == last else {}
+    missing = [name for name in markers if name not in values]
+    if marker_ranks.eligible(session, len(block), missing):
+        blocks = [(part, start + part.start) for start in range(0, len(block), _BLOCK)
+                  for part in row_blocks(session, block[start:start+_BLOCK, :2])]
+        try:
+            pairs = marker_ranks.select(session, blocks, labels, missing, np.asarray(sizes), None)
+        except MemoryError:
+            pairs = {}
+        for name, pair in pairs.items():
+            medians = pair.astype(np.float64).mean(axis=1)
+            values[name] = [float(v) if n else None for v, n in zip(medians, sizes)]
+        missing = [name for name in missing if name not in values]
+    if missing:
+        fallback = _medians(session.prepared[i], block[:, 1], labels, sizes, missing)
+        values.update(zip(missing, fallback, strict=True))
+    # One label set per tube. Keep no views into the label file or event data.
+    recent = dict.fromkeys([*markers, *values])
+    cache[_MEDIANS] = key, {name: values[name] for name in list(recent)[:128]}
+    cache.move_to_end(_MEDIANS)
+    if len(cache) > 512:
+        cache.popitem(last=False)
+    return [values[name] for name in markers]
 
 
 def _contrast(cluster, marker, arms, values, states):
@@ -104,14 +176,18 @@ def run(session, project, options):
         count = sum(sizes)
         block = labels[offset:offset + count]
         offset += count
-        if (parent not in session.masks[i] or not np.all(block[:, 0] == i)
-                or not np.array_equal(block[:, 1], np.flatnonzero(session.masks[i][parent]))
-                or np.any(block[:, 2] >= k)
-                or not np.array_equal(np.bincount(block[:, 2], minlength=k), sizes)):
+        counts = np.zeros(k, dtype=np.int64)
+        for start in range(0, count, _BLOCK):
+            part = block[start:start+_BLOCK]
+            if not np.all(part[:, 0] == i) or np.any(part[:, 2] >= k):
+                break
+            counts += np.bincount(part[:, 2], minlength=k)
+        if (not np.array_equal(counts, sizes)
+                or not _parent_matches(session.masks[i], parent, block[:, 1])):
             raise AnalysisError("Clustering no longer matches parent / 原始事件、父门或群计数与分群不一致")
         if tube["arm"]:
             included.append(tube)
-            expression.append(list(_medians(session.prepared[i], block[:, 1], block[:, 2], sizes, markers)))
+            expression.append(_tube_medians(session, i, parent, block, sizes, markers))
 
     arms = [t["arm"] for t in included]
     totals = [sum(t["sizes"]) for t in included]

@@ -142,7 +142,7 @@ private struct ChannelPicker: View {
                     if matches.isEmpty && !matchesMap { Text(m.tr("No channels found","没有匹配的通道")).supporting().padding(12) }
                 }.padding(5)
             }.frame(height:min(275,CGFloat(channels.count)*30+10))
-        }.frame(width:266).font(.system(size:13)).background(.white)
+        }.frame(width:266).font(.system(size:13)).background(Theme.surface)
         .onAppear { typing = true }
         .onExitCommand { presented = false }
     }

@@ -23,7 +23,7 @@ struct WorkbenchHeader: View {
                     .keyboardShortcut("s",modifiers:[.control,.command])
             }
         }.padding(.leading,83).padding(.trailing,13).frame(width:Theme.rail,height:Theme.header)
-            .background(hasRail && !collapsed ? Theme.background : .white)
+            .background(hasRail && !collapsed ? Theme.background : Theme.surface)
             .overlay(alignment:.trailing) {
                 if hasRail && !collapsed { Rectangle().fill(Theme.border).frame(width:1) }
             }
@@ -96,8 +96,12 @@ struct WorkbenchHeader: View {
                         if m.language == .chinese { Label("简体中文",systemImage:"checkmark") } else { Text("简体中文") }
                     }
                 }
+                Divider()
+                Button {
+                    NSApp.sendAction(#selector(DesktopDelegate.showSettings),to:nil,from:nil)
+                } label: { Label(m.tr("Settings…","设置…"),systemImage:"gearshape") }
             } label: { Image(systemName:"ellipsis").barIcon() }
-                .quietMenu().help(m.tr("More · Language / 简体中文","更多 · 界面语言 / English"))
+                .quietMenu().help(m.tr("More · Settings / 简体中文","更多 · 设置 / English"))
             if !m.panel.isTool && !(m.panel == .statistics && m.comparingGroups) {
                 exportMenu
             }
@@ -145,6 +149,6 @@ struct WorkbenchHeader: View {
                 actions.disabled(m.busy != nil).frame(minWidth:155,maxWidth:.infinity,alignment:.trailing)
             }.padding(.horizontal,20).frame(height:Theme.header)
             .overlay(alignment:.bottom){ Rectangle().fill(Theme.border).frame(height:1) }
-        }.background(.white)
+        }.background(Theme.surface)
     }
 }
