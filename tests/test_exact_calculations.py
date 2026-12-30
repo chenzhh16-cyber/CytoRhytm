@@ -182,6 +182,9 @@ class ReuseTests(unittest.TestCase):
             self.assertEqual(run(), expected)
             if marker_ranks._kernel():
                 self.assertEqual([c.args[-1] for c in scalar.call_args_list], [["Time"], ["Time"]])
+            # The spy retains row views into the label file. Release them before
+            # replacing its contents, which Windows forbids while mapped.
+            scalar.reset_mock()
         with patch.object(differential, "_medians", side_effect=AssertionError):
             differential.run(self.s, self.doc, dict(opts, markers=self.names[:1], minimum=3))
             self.assertEqual(run(), expected)
@@ -190,6 +193,7 @@ class ReuseTests(unittest.TestCase):
         with patch.object(differential, "_medians", wraps=differential._medians) as scalar:
             self.assertNotEqual(run(), expected)
             self.assertEqual(scalar.call_count, 1)
+            scalar.reset_mock()
         triples[0, 1] = triples[1, 1]
         triples.tofile(path)
         with self.assertRaises(fcs.AnalysisError):

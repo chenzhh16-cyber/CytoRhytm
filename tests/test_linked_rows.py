@@ -1,6 +1,7 @@
 """The private linked-row protocol must exactly reproduce the public link."""
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -14,6 +15,7 @@ from engine.desktop import Session
 from examples.make_workbench import create
 
 
+@unittest.skipUnless(os.name == "posix", "Swift worker detaches an open upload before mapping it")
 class LinkedRowsTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

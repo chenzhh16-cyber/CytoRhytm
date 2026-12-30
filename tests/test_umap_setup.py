@@ -1,4 +1,5 @@
 """Version boundaries and per-user compilation, without JIT or personal files."""
+import os
 import shutil
 from pathlib import Path
 import tempfile
@@ -23,6 +24,7 @@ class UMAPSetupTests(unittest.TestCase):
             (folder / "fit.1.nbc").write_bytes(b"native code")
         completed(4)
 
+    @unittest.skipUnless(os.name == "posix", "Frozen Mac worker uses fcntl.flock for preparation")
     def test_cancel_retry_and_reuse(self):
         self.assertFalse(umap_setup.ready(self.root))
         with patch.object(umap_setup, "compile_examples", side_effect=InterruptedError):
@@ -44,6 +46,7 @@ class UMAPSetupTests(unittest.TestCase):
             (self.root / "umap/fit.nbi").unlink()
             self.assertFalse(umap_setup.ready(self.root))
 
+    @unittest.skipUnless(os.name == "posix", "Frozen Mac worker uses fcntl.flock for preparation")
     def test_no_false_success_on_missing_compiled_files(self):
         with patch.object(umap_setup, "compile_examples"):
             with self.assertRaises(RuntimeError):
