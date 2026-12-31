@@ -690,6 +690,42 @@ struct WSPImport: Decodable {
     let checked: Int
 }
 
+// Keep presentation out of Gate and TubeStrategy. Their equality is used to
+// decide whether saved memberships and fitted analyses are still current.
+struct GatePlot: Codable, Equatable {
+    let x, y: String
+    let scales: [String:String]
+    let ranges: [String:[Double]]?
+    let full, fit: Bool?
+    let histogram, density: Bool
+    let mode: HistogramMode?
+    let axes: GateAxes?
+
+    init(_ doc:Project) {
+        x = doc.x; y = doc.y
+        scales = doc.scales; ranges = doc.ranges
+        full = doc.fullRange; fit = doc.fitGate
+        histogram = doc.isHistogram; density = doc.density; mode = doc.histogramMode
+        axes = doc.gateAxes?.gate == doc.focus ? doc.gateAxes : nil
+    }
+
+    func apply(to doc:inout Project) {
+        doc.x = x; doc.y = y
+        doc.scales = scales; doc.ranges = ranges
+        doc.fullRange = full; doc.fitGate = fit
+        doc.isHistogram = histogram; doc.histogramMode = mode; doc.density = density
+        if let id = axes?.embedding, doc.embeddings?.contains(where:{$0.id == id && $0.options.indices.contains(doc.selected)}) != true {
+            doc.gateAxes = nil
+        } else { doc.gateAxes = axes }
+    }
+}
+
+struct GatePlots: Codable, Equatable {
+    // A population can have several children drawn on different planes.
+    var populations = [String:GatePlot]()
+    var drawings = [String:GatePlot]()
+}
+
 struct Project: Codable, Equatable {
     var schema = 2
     var paths: [String] = []
@@ -726,6 +762,41 @@ struct Project: Codable, Equatable {
     var scales: [String:String] = [:]
     var gates: [Gate] = []
     var tubeGates: [String:TubeStrategy]?
+    var gatePlots: [String:GatePlots]?
+    private func plotScope(_ i:Int) -> String {strategy(i) == nil ? "shared" : fingerprints[i]}
+    var activePlots:GatePlots {
+        get { gatePlots?[plotScope(selected)] ?? GatePlots() }
+        set {
+            if gatePlots == nil {gatePlots = [:]}
+            let scope = plotScope(selected)
+            gatePlots?[scope] = newValue
+        }
+    }
+    mutating func rememberPlot() {
+        guard !x.isEmpty, !y.isEmpty, hasPopulation(focus) else {return}
+        activePlots.populations[focus] = GatePlot(self)
+    }
+    mutating func restorePlot() {
+        gateAxes = nil
+        if let saved = activePlots.populations[focus] {
+            saved.apply(to:&self)
+            return
+        }
+        // Legacy projects only know the transforms frozen into each rule.
+        let own = activeGates.first{$0.id == focus}
+        let child = activeGates.first{$0.parent == focus && $0.kind != "membership"}
+        guard let gate = (wspSource == nil ? own ?? child : child ?? own), gate.kind != "membership" else {return}
+        self = plane(for:focus,definedBy:gate)
+    }
+    mutating func selectPopulation(sample:Int? = nil, focus target:String? = nil) {
+        let i = sample ?? selected
+        let name = target ?? focus
+        let destination = hasPopulation(name,in:i) ? name : "All"
+        let change = destination != focus || plotScope(i) != plotScope(selected)
+        if change {rememberPlot()}
+        selected = i; focus = destination
+        if change {restorePlot()}
+    }
     func strategy(_ i: Int) -> TubeStrategy? {
         fingerprints.indices.contains(i) ? tubeGates?[fingerprints[i]] : nil
     }
@@ -773,10 +844,13 @@ struct Project: Codable, Equatable {
         let sha = fingerprints[selected]
         if enabled {
             schema = max(3,schema)
+            let shared = gatePlots?["shared"]
+            gatePlots?[sha] = shared
             var saved = tubeGates ?? [:]
             saved[sha] = TubeStrategy(gates:activeGates,histogramIDs:activeHistograms)
             tubeGates = saved
         } else {
+            gatePlots?[sha] = nil
             tubeGates?[sha] = nil
             if tubeGates?.isEmpty == true { tubeGates = nil }
         }
@@ -893,12 +967,16 @@ struct Project: Codable, Equatable {
 
     mutating func shareActiveTree(keepingOverrides: Bool = false) {
         let active = activeGates, histograms = activeHistograms
+        rememberPlot()
+        let plots = activePlots
+        gatePlots?["shared"] = plots
         gates = active
         histogramGateIDs = histograms
         if keepingOverrides {
             isolate(false)
         } else {
             tubeGates = nil
+            gatePlots = ["shared":plots]
         }
         restoreFocus()
     }
@@ -916,9 +994,23 @@ struct Project: Codable, Equatable {
     func plane(for population: String, definedBy gate: Gate) -> Project {
         var d = self
         d.focus = population
+        let plots = activePlots
+        if let saved = plots.drawings[gate.id] ?? plots.populations[population] {
+            saved.apply(to:&d)
+        } else if wspSource == nil && (focus != population || gate.id == population) {
+            // No recorded limits in an older project. Do not reuse the
+            // outgoing population's crop for an unrelated gate.
+            d.ranges = nil; d.fitGate = nil; d.fullRange = nil
+        }
+        d.gateAxes = nil
         d.x = gate.x; d.y = gate.y
-        if d.scales[d.x] == nil, let s = gate.xScale { d.scales[d.x] = s }
-        if d.scales[d.y] == nil, let s = gate.yScale { d.scales[d.y] = s }
+        for (name,scale) in [(gate.x,gate.xScale),(gate.y,gate.yScale)] {
+            if let scale, d.scales[name] != scale {
+                d.scales[name] = scale
+                d.ranges?[name] = nil
+            }
+        }
+        if d.ranges?.isEmpty == true {d.ranges = nil}
         d.isHistogram = gate.kind == "rangeX" && activeHistograms?.contains(gate.id) == true
         return d
     }
@@ -934,7 +1026,15 @@ struct Project: Codable, Equatable {
         activeGates.removeAll { removed.contains($0.id) }
         activeHistograms?.subtract(removed)
         if activeHistograms?.isEmpty == true { activeHistograms = nil }
-        if removed.contains(focus) { focus = node.parent }
+        if gatePlots != nil {
+            var plots = activePlots
+            for name in removed {
+                plots.populations[name] = nil
+                plots.drawings[name] = nil
+            }
+            activePlots = plots
+        }
+        if removed.contains(focus) { focus = node.parent; restorePlot() }
     }
     static func validated(_ input: Project) throws -> Project {
         var doc = input

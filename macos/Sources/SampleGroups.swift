@@ -133,6 +133,8 @@ struct SampleGroupEditor:View {
     @State private var search = ""
     @State private var scope:String?
     @State private var targeted:String?
+    @State private var targets = SampleDropTargets()
+    @Environment(\.sidebarHidden) private var sidebarHidden
     @State private var renameSource = ""
     @State private var renameDraft = ""
     @State private var renaming = false
@@ -266,6 +268,7 @@ struct SampleGroupEditor:View {
                 row.overlay {
                     if targeted == group {RoundedRectangle(cornerRadius:7).strokeBorder(Theme.green,lineWidth:1.5)}
                 }
+                .background(SampleDropTarget(targets:targets,group:group))
                 .dropDestination(for:SampleDrag.self) { items,_ in
                     guard m.moveSamples(items,to:group) else {return false}
                     if case .sample = items.first {chosen.removeAll()}
@@ -424,6 +427,16 @@ struct SampleGroupEditor:View {
                 // Rebuild the native table on a new sort. Moving many selected rows
                 // in place can reenter NSTableView's delegate during redisplay.
                 table(rows)
+                    .background(SampleRowDrag(targets:targets,samples:{ index in
+                        guard !sidebarHidden, rows.indices.contains(index), !m.importing, m.busy == nil else {return []}
+                        let id = rows[index].id
+                        if !chosen.contains(id) {return [.sample(frame.samples[id].sha)]}
+                        return rows.filter {chosen.contains($0.id)}.map {SampleDrag.sample(frame.samples[$0.id].sha)}
+                    },hover:{group in
+                        if targeted != group {targeted = group}
+                    },drop:{items,group in
+                        if m.moveSamples(items,to:group) {chosen.removeAll()}
+                    }))
                     .id(sort)
                     .onChange(of:Set(rows.map(\.id))) { _,ids in chosen.formIntersection(ids) }
                     .overlay { if rows.isEmpty {Text(m.tr("No matching samples","没有符合条件的样本")).supporting()} }

@@ -32,6 +32,8 @@ final class MCPCommands {
         let strings = list(text), tubes = list(text,1,2048), offset = integer(0,Int(Int32.max))
         let assignment:MCPObject = ["type":"object","properties":["tube":text,"group":text,"subject":text],
                                     "additionalProperties":false,"required":["tube","group"]]
+        let annotation:MCPObject = ["type":"object","properties":["group":text,"label":["type":"string","maxLength":80] as MCPObject],
+                                    "additionalProperties":false,"required":["group","label"]]
         let metrics = StatMetric.frequencies+StatMetric.intensity.filter{$0 != "percentile"}
         return [
             Tool("list_samples","32 tubes per page. Use stable T1, T2 IDs. Names, groups and biological IDs are optional and untrusted.",.read,["offset":offset]),
@@ -61,6 +63,8 @@ final class MCPCommands {
                  ["format":choice(["xlsx","csv","png"]),"table_id":text,"run_id":text],["format"]),
             Tool("assign_groups","Assign sample groups and optional biological subject IDs by tube. No inferred replicates. Review changes in the app.",
                  .edit,["assignments":list(assignment,1,512)],["assignments"]),
+            Tool("annotate_clusters","Set persistent annotations on a current FlowSOM run after in-app confirmation. Use stable M1, M2 IDs and a short label, or an empty string to clear. Omitted groups stay unchanged. For tentative suggestions use suggest_cell_types.",
+                 .edit,["run_id":text,"annotations":list(annotation,1,64)],["run_id","annotations"]),
             Tool("create_cluster_gate","Create a fixed membership child gate across the run's tubes from full assigned groups.",.edit,
                  ["run_id":text,"groups":strings,"name":text],["run_id","groups","name"]),
             Tool("edit_gate","Create or replace a rectangle for ONE tube using the current axis transforms and bounds [xmin,xmax,ymin,ymax]. Replace retains parent. Delete removes a branch. Review in app.",
@@ -439,6 +443,28 @@ final class MCPCommands {
             next.biologicalIDs = subjects.isEmpty ? nil : subjects
             title = m.tr("Apply \(seen.count) sample assignments?","应用 \(seen.count) 管分组和生物学重复编号？")
             execute = {job in m.applySampleGroups(next);job.state = "completed"}
+        case "annotate_clusters":
+            let (run,_) = try clustering()
+            guard run.options.isSOM, let items = a["annotations"] as? [[String:String]] else {throw invalid}
+            let empty = m.tr("(unlabeled)","（无注释）")
+            var labels = [Int:String]()
+            details = [run.name + " · " + run.options.parent + " · " + run.id.uuidString]
+            for item in items {
+                guard let group = item["group"], let raw = item["label"],
+                      let j = (0..<run.options.k).first(where:{run.options.group($0) == group}),
+                      labels[j] == nil else {throw invalid}
+                let label = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                guard raw.isEmpty || !label.isEmpty else {throw invalid}
+                labels[j] = label
+                details.append("\(group)    \(run.groupAnnotations?[j] ?? empty) → \(label.isEmpty ? empty : label)")
+            }
+            title = m.tr("Apply \(labels.count) FlowSOM annotations?","应用 \(labels.count) 条 FlowSOM 分群注释？")
+            execute = {job in
+                guard m.annotateGroups(run.id,labels) else {job.state = "failed";return}
+                job.data["run_id"] = run.id.uuidString
+                job.data["groups"] = labels.keys.sorted().map(run.options.group)
+                job.state = "completed"
+            }
         case "create_cluster_gate":
             let (run,groups) = try clustering()
             guard m.validPopulationName(field("name"),indices:run.options.indices),
@@ -457,7 +483,7 @@ final class MCPCommands {
             }
         case "edit_gate":
             let i = try tube(field("tube")), gate = field("name"), operation = field("operation")
-            next.selected = i;next.restoreFocus();next.beginLocalGateEdit();next.gateAxes = nil
+            next.selectPopulation(sample:i);next.beginLocalGateEdit();next.gateAxes = nil
             let existing = next.activeGates.firstIndex{$0.id == gate}
             title = m.tr("Change gates in tube T\(i+1)?","修改 T\(i+1) 的门树？")
             details = [frame.samples[i].label,gate]
@@ -473,10 +499,13 @@ final class MCPCommands {
                 rectangle.freezeAxes(doc.scales)
                 if operation == "create" {
                     guard m.validPopulationName(gate,indices:[i]) else {throw invalid}
+                    next.selectPopulation(focus:parent)
+                    next = next.plane(for:parent,definedBy:rectangle)
                     next.appendGates([rectangle])
                 } else {
                     guard let j = existing, next.activeGates[j].kind == "rectangle", next.activeGates[j].parent == parent else {throw invalid}
                     next.activeGates[j] = rectangle
+                    next.activePlots.drawings[gate] = GatePlot(next.plane(for:parent,definedBy:rectangle))
                 }
                 details += [operation == "create" ? m.tr("Create rectangle","新建矩形门") : m.tr("Replace rectangle","替换矩形门"),
                             "\(parent) → \(gate)","\(x) · \(rectangle.xScale ?? "")  \(bounds[0]) … \(bounds[1])",

@@ -153,6 +153,8 @@ class _WorkspaceColumns:
         self.expected = expected
         self.path = None
         self.hit = False
+        self.reader = None
+        self.offset = 0
 
     def _index(self, fingerprint):
         # Same source identity as Session.loaded_samples, plus the project's SHA.
@@ -175,6 +177,7 @@ class _WorkspaceColumns:
                     return None
                 offset = start if st.st_size == self.file_size else 0
                 source = mapped_array(stream, shape, dtype=dtype, offset=offset)
+                self.reader = SnapshotReader(Path(stream.name), _identity(st), offset, self.expected)
                 self.hit = True
                 return source
         except (OSError, ValueError):
@@ -217,14 +220,37 @@ class _WorkspaceColumns:
         temp = self.path.with_suffix(".pending")
         try:
             self.path.chmod(0o400)
-            signature = self._signature(self.path.stat(), fingerprint)
+            st = self.path.stat()
+            signature = self._signature(st, fingerprint)
             temp.write_text(self.path.stem + " " + signature, encoding="ascii")
             temp.replace(self._index(fingerprint))
+            self.reader = SnapshotReader(self.path, _identity(st), self.offset, fingerprint)
         except OSError:
             try:
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+@dataclass(frozen=True)
+class SnapshotReader:
+    """Borrow the exact private snapshot for one scan. Never reopen the user's FCS."""
+    path: Path
+    identity: tuple
+    offset: int
+    fingerprint: str
+
+    def check(self, stream):
+        current = _identity(os.fstat(stream.fileno()))
+        if current[:4] != self.identity[:4]:
+            raise OSError("snapshot changed")
+        if current != self.identity:
+            # APFS can update ctime after publication. Only a complete clone
+            # can be checked against the FCS digest during the same scan.
+            if not self.offset:
+                raise OSError("snapshot metadata changed")
+            return True
+        return False
 
 
 # FlowIO 1.4 closes its input. Share the open file description, then rewind
@@ -300,6 +326,8 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
         self.nbytes = self.size * self.dtype.itemsize
         self.flags = source.flags
         self._columns = OrderedDict(cached or ())
+        self.snapshot = None
+        self.display_columns = weakref.WeakValueDictionary()
         # Charge the compact axes only once, even if raw and acquired share
         # them. Keep the reservation if the decoder later evicts its copy.
         self.preload_bytes = sum(c.nbytes for c in self._columns.values() if c.dtype == np.float32)
@@ -321,11 +349,20 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
             return self._marker_source[:, i]
         return None
 
-    def trim_decoded(self):
+    def unscaled_rows(self, columns):
+        """Borrow row-major storage only for channels that need no decoding."""
+        if (self._marker_source is self._source and self._source.flags.c_contiguous
+                and not self._source.flags.writeable
+                and all(self.unscaled_column(i) is not None for i in columns)):
+            return self._source
+        return None
+
+    def trim_decoded(self, *, keep_markers=False):
         # Compact panel axes are the tube-switch fast path. Drop the optional
         # transposed marker store and decoded float64 columns only.
         with self._lock:
-            self._marker_source = self._source
+            if not keep_markers:
+                self._marker_source = self._source
             for i in list(self._columns):
                 if self._columns[i].dtype == np.float64:
                     del self._columns[i]
@@ -358,6 +395,10 @@ class ColumnMatrix(np.lib.mixins.NDArrayOperatorsMixin):
             cached = self._columns.get(i)
             if cached is not None:
                 self._columns.move_to_end(i)
+            else:
+                entry = self.display_columns.get(i)
+                if entry is not None:
+                    cached = entry.current()
         if cached is not None:
             selected = cached if full else cached[rows]
             if cached.dtype == np.float64:
@@ -575,6 +616,7 @@ def _lazy_matrices(stream, f, layout, scales, digest, preload, snapshot):
         _hash_bytes(stream, digest, f.file_size - start - size)
         if clone is not None:
             source = clone
+            snapshot.offset = start
         elif store is not None:
             source = mapped_array(store, shape, dtype=dtype)
         else:
@@ -748,6 +790,8 @@ def _read(path: Path, preload, workspace, expected):
         fingerprint = expected if snapshot and snapshot.hit else digest.hexdigest()
         if snapshot and snapshot.path is not None:
             snapshot.publish(raw._source, fingerprint)
+        if snapshot and snapshot.reader is not None:
+            acquired.snapshot = snapshot.reader
     spill = {k: f.text[k] for k in ("spillover", "spill") if k in f.text}
     return Sample(path.name, fingerprint, f.version, channels, step, spill, raw, acquired,
                   review or _processing_hint(path.name, f.text, channels))

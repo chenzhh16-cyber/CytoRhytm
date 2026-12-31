@@ -110,7 +110,11 @@ extension DesktopDelegate {
                 }
                 let dir = URL(fileURLWithPath:path, isDirectory:true)
                 try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
-                if let path = ProcessInfo.processInfo.environment["CYTO_APPEND_AXES"] {
+                if ProcessInfo.processInfo.environment["CYTO_GATE_VIEWS"] != nil {
+                    try await verifyGateViews(dir)
+                } else if ProcessInfo.processInfo.environment["CYTO_FAILURE_SHEET"] != nil {
+                    try await verifyFailureSheet(dir)
+                } else if let path = ProcessInfo.processInfo.environment["CYTO_APPEND_AXES"] {
                     try await verifyAppendAxes(dir,folder:URL(fileURLWithPath:path))
                 } else if ProcessInfo.processInfo.environment["CYTO_SETTINGS"] != nil {
                     try await verifySettings(dir)
@@ -164,6 +168,44 @@ extension DesktopDelegate {
                 exit(3)
             }
         }
+    }
+    private func verifyFailureSheet(_ dir:URL) async throws {
+        let m = workspace
+        try await waitUntilReady()
+        window.setContentSize(NSSize(width:1040,height:645))
+        m.language = .chinese
+        let project = m.project
+        let details = (1...500).map {"\($0).fcs · 面板冲突，未合并\n第 10 列 BV510-A 标记物或单位不一致"}.joined(separator:"\n")
+        func findScroll(_ v:NSView) -> NSScrollView? {
+            if v.identifier?.rawValue == "operation.details" {return v as? NSScrollView}
+            for child in v.subviews {if let found = findScroll(child) {return found}}
+            return nil
+        }
+        for (key,code) in [("\u{1b}",UInt16(53)),("\r",UInt16(36))] {
+            m.failure = details
+            try await Task.sleep(nanoseconds:650_000_000)
+            guard let sheet = window.attachedSheet,let content = sheet.contentView,
+                  sheet.frame.height < 465, let scroll = findScroll(content),
+                  let view = scroll.documentView as? NSTextView, view.string == details,
+                  view.bounds.height > scroll.bounds.height else {throw Failure("Unbounded or truncated error sheet")}
+            try capture(code == 53 ? "conflicts" : "conflicts-return",in:dir,sheet:sheet)
+            view.scrollRangeToVisible(NSRange(location:(details as NSString).length-1,length:1))
+            try await Task.sleep(nanoseconds:200_000_000)
+            guard scroll.contentView.bounds.minY > 0 else {throw Failure("Cannot scroll error details")}
+            try capture("conflicts-end",in:dir,sheet:sheet)
+            guard sheet.makeFirstResponder(view) else {throw Failure("Cannot select details")}
+            for type in [NSEvent.EventType.keyDown,.keyUp] {
+                let event = NSEvent.keyEvent(with:type,location:.zero,modifierFlags:[],
+                    timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:sheet.windowNumber,
+                    context:nil,characters:key,charactersIgnoringModifiers:key,isARepeat:false,keyCode:code)!
+                NSApp.postEvent(event,atStart:false)
+            }
+            try await Task.sleep(nanoseconds:650_000_000)
+            guard m.failure == nil, window.attachedSheet == nil, m.project == project else {
+                throw Failure("Cannot dismiss error with key \(code)")
+            }
+        }
+        print("Bounded 1000-line diagnostic, scrolling, Escape, Return and unchanged project OK")
     }
     private func verifyAppendAxes(_ dir:URL,folder:URL) async throws {
         let m = workspace
@@ -331,6 +373,44 @@ extension DesktopDelegate {
             throw Failure("Moving rows by fingerprint")
         }
         if ProcessInfo.processInfo.environment["CYTO_GROUPS"] == "drag" {
+            func target(_ group:String,in view:NSView) -> NSView? {
+                if let zone = view as? SampleDropTarget.Zone, zone.group == group {return zone}
+                for child in view.subviews {
+                    if let zone = target(group,in:child) {return zone}
+                }
+                return nil
+            }
+            func moveRow(_ row:Int,to group:String) async throws {
+                guard let zone = target(group,in:window.contentView!) else {throw Failure("Missing target "+group)}
+                let cell = table.convert(table.frameOfCell(atColumn:0,row:row),to:nil)
+                let dest = zone.convert(zone.bounds.intersection(zone.visibleRect),to:nil)
+                guard !dest.isEmpty else {throw Failure("Hidden target "+group)}
+                let start = NSPoint(x:cell.midX,y:cell.midY), end = NSPoint(x:dest.midX,y:dest.midY)
+                let events:[(NSEvent.EventType,NSPoint)] = [
+                    (.leftMouseDown,start),(.leftMouseDragged,NSPoint(x:start.x-12,y:start.y)),
+                    (.leftMouseDragged,end),(.leftMouseUp,end)
+                ]
+                for (type,point) in events {
+                    let event = NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],
+                        timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+                        context:nil,eventNumber:0,clickCount:1,pressure:1)!
+                    NSApp.postEvent(event,atStart:false)
+                    try await Task.sleep(nanoseconds:40_000_000)
+                }
+                try await waitUntilReady()
+            }
+            table.selectRowIndexes([0,1],byExtendingSelection:false)
+            try await waitUntilReady()
+            try await moveRow(0,to:"Treatment")
+            guard m.project.groupNames == ["Treatment","Treatment"], table.selectedRowIndexes.isEmpty else {
+                throw Failure("Drag selected samples to empty group")
+            }
+            try capture("groups-moved",in:dir)
+            try await moveRow(1,to:"")
+            guard m.project.groupNames.filter({$0.isEmpty}).count == 1 else {throw Failure("Drag one sample to Ungrouped")}
+            m.assignSampleGroup("Control",to:[0])
+            m.assignSampleGroup("Model",to:[1])
+            try await waitUntilReady()
             let initial = m.project
             guard m.moveSamples([.group("Model")],to:"Control"), !m.moveSamples([.group("Control")],to:""),
                   m.project.orderedGroups == ["Model","Control","Treatment"],
@@ -1852,17 +1932,34 @@ extension DesktopDelegate {
         window.makeKeyAndOrderFront(nil)
         try await waitUntilReady()
         try capture("heatmap",in:dir)
-        let y:CGFloat = m.project.clusterReference == nil ? 573 : 598
-        try await click(226,506)
+        let y:CGFloat = m.project.clusterReference == nil ? 593 : 618
+        let markerX:CGFloat = m.project.clusterReference == nil ? 435 : 723
+        let point = NSPoint(x:markerX,y:window.contentView!.bounds.height-y)
+        let right = NSEvent.mouseEvent(with:.rightMouseDown,location:point,modifierFlags:[],
+            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,
+            eventNumber:1,clickCount:1,pressure:1)!
+        guard let surface = window.contentView?.hitTest(point),
+              let owner = surface as? NSViewToolTipOwner,
+              let menu = surface.menu(for:right),menu.items.count == 2 else {throw Failure("Heatmap cell menu")}
+        let tip = owner.view(surface,stringForToolTip:0,point:surface.convert(point,from:nil),userData:nil)
+        let values = link.heatmap.colors(run.heatmap,markers:markers)
+        guard tip.contains(labels[1]), tip.contains(String(link.heatmap.medians[0][1])) else {throw Failure("Cell tooltip")}
+        let gap = NSPoint(x:78,y:surface.bounds.midY)
+        guard owner.view(surface,stringForToolTip:0,point:gap,userData:nil).isEmpty else {throw Failure("Cell gap tooltip")}
+        for (i,value) in [link.heatmap.medians[0][1],values[0][1]].enumerated() {
+            menu.performActionForItem(at:i)
+            guard board.string(forType:.string) == String(value) else {throw Failure("Copy cell value")}
+        }
+        try await click(226,525)
         guard m.population?.filter.groups.count == run.options.k else {throw Failure("Select all button")}
-        try await click(262,506)
+        try await click(262,525)
         guard m.population?.filter.groups.isEmpty == true else {throw Failure("Clear button")}
         try await click(51,y)
         guard m.population?.filter.groups == [0] else {throw Failure("Row click \(String(describing:m.population?.filter.groups))")}
         try await click(51,y+58,modifiers:.shift)
         guard m.population?.filter.groups == [0,1,2] else {throw Failure("Shift click \(String(describing:m.population?.filter.groups))")}
         try capture("heatmap-selected",in:dir)
-        try await click(m.project.clusterReference == nil ? 425 : 720,y+29,modifiers:.shift)
+        try await click(markerX,y+29,modifiers:.shift)
         guard m.population?.filter.groups == [0,1], m.population?.filter.marker == run.options.features[1]
         else {throw Failure("Shift heatmap click \(String(describing:m.population?.filter))")}
         window.makeFirstResponder(nil)
@@ -1882,6 +1979,11 @@ extension DesktopDelegate {
         guard let pooled = m.project.cluster, pooled.heatmap.scale == .percentile,
               link.heatmap.colors(pooled.heatmap,markers:markers) == link.heatmap.percentiles
         else {throw Failure("P1–P99 scale picker")}
+        guard let updated = window.contentView?.hitTest(point)?.menu(for:right),updated.items.count == 2
+        else {throw Failure("Missing menu after scale change")}
+        updated.performActionForItem(at:1)
+        guard board.string(forType:.string) == String(link.heatmap.percentiles[0][1])
+        else {throw Failure("Stale heatmap cell color")}
         try capture("percentiles",in:dir)
         try link.heatmap.table(.colors,run:pooled,headers:labels,groups:[3,2],csv:true)
             .write(to:dir.appendingPathComponent("percentiles.csv"),atomically:true,encoding:.utf8)
@@ -2475,6 +2577,93 @@ extension DesktopDelegate {
         }
         print("Early Return before counts, background commit and single undo OK")
     }
+    // Synthetic ungated two-tube panel from examples/make_workbench.py.
+    private func verifyGateViews(_ dir:URL) async throws {
+        let m = workspace
+        window.setContentSize(NSSize(width:1150,height:780))
+        try await Task.sleep(nanoseconds:900_000_000)
+        try await waitUntilReady()
+        guard let root = m.frame, m.project.activeGates.isEmpty, root.samples.count == 2 else {throw Failure("Expected two ungated samples")}
+        m.switchLanguage(.chinese)
+        func draw(_ name:String) async throws {
+            let doc = m.project, axes = m.frame!.axes
+            let bounds = axes.flatMap{[$0.value(0.10),$0.value(0.87)]}
+            m.completeGate(Gate(id:"Preview",parent:doc.focus,kind:"rectangle",x:doc.x,y:doc.y,bounds:bounds))
+            try await waitUntilReady()
+            try await nameGate(name)
+        }
+        try await draw("Singlets")
+        m.setAxis(true,"Blue-A"); try await waitUntilReady()
+        m.setAxis(false,"Red-A"); try await waitUntilReady()
+        m.configureAxis("Blue-A",scale:"logicle",limits:[-300,45000]); try await waitUntilReady()
+        let first = GatePlot(m.project)
+        try await draw("T cells")
+        guard GatePlot(m.project) == first else {throw Failure("New gate did not inherit its drawing axes")}
+        m.setAxis(false,"Green-A"); try await waitUntilReady()
+        m.configureAxis("Blue-A",scale:"asinh",limits:[-30,13000]); try await waitUntilReady()
+        let second = GatePlot(m.project), stats = m.sample?.stats
+        var siblings = m.project
+        siblings.selectPopulation(focus:"Singlets")
+        siblings.ranges?["Blue-A"] = [-200,21000]
+        var sibling = siblings.activeGates.last!
+        sibling.id = "Sibling"
+        siblings.appendGates([sibling])
+        let prior = siblings.lineagePlot("T cells"), later = siblings.lineagePlot("Sibling")
+        guard prior.gate == "Singlets", later.gate == prior.gate, prior.xLimits == [-300,45000],
+              later.xLimits == [-200,21000] else {throw Failure("Sibling drawings overwrote each other")}
+        func verifyParent() throws {
+            guard m.project.focus == "Singlets", GatePlot(m.project) == first,
+                  m.frame?.axes.first?.maximum == 45000,
+                  m.project.activeGates.compactMap(m.project.visibleGate).map(\.id) == ["T cells"],
+                  m.sample?.stats == stats else {throw Failure("Parent channels, limits, transform or membership changed")}
+        }
+        try capture("gate-path",in:dir)
+        m.choose(focus:"Singlets"); try await waitUntilReady()
+        try verifyParent()
+        m.choose(focus:"T cells"); try await waitUntilReady()
+        guard GatePlot(m.project) == second, m.frame?.axes.first?.maximum == 13000 else {throw Failure("Child view lost")}
+        m.savedURL = dir.appendingPathComponent("views.cytorhytm")
+        guard m.save(), let url = m.savedURL else {throw Failure("Saving gate plots")}
+        m.newProject();m.open(url);try await waitUntilReady()
+        let plot = try plotRect()
+        try await click(plot.maxX+70,plot.minY+225)
+        try verifyParent()
+        guard m.selectedOutline == "T cells" else {throw Failure("Wrong review highlight")}
+        try capture("review-t-cells",in:dir)
+        let upper = try plotRect()
+        try await click(upper.maxX+70,upper.minY+70)
+        guard m.project.focus == "All", m.project.x == root.x, m.project.y == root.y,
+              m.frame?.points == root.points, m.sample?.stats == stats else {throw Failure("Singlet drawing lost")}
+        try capture("review-singlets",in:dir)
+        var legacy = m.project
+        legacy.gatePlots = nil
+        legacy.selectPopulation(focus:"T cells")
+        legacy.ranges = ["Blue-A":[1,100]]
+        legacy.selectPopulation(focus:"Singlets")
+        guard legacy.x == root.x, legacy.y == root.y, legacy.ranges == nil else {throw Failure("Legacy gate fallback")}
+        m.choose(focus:"T cells");try await waitUntilReady()
+        guard GatePlot(m.project) == second else {throw Failure("Child view after reopening")}
+        m.showHistogram();try await waitUntilReady()
+        m.setGateFit(true);try await waitUntilReady()
+        m.choose(focus:"Singlets");try await waitUntilReady()
+        try verifyParent()
+        m.choose(focus:"T cells");try await waitUntilReady()
+        guard m.project.isHistogram, m.project.fitGate == true else {throw Failure("Histogram/fit did not follow child")}
+        m.shareTree();try await waitUntilReady()
+        m.choose(sample:1,focus:"Singlets");try await waitUntilReady()
+        guard GatePlot(m.project) == first else {throw Failure("Shared gate plot missing")}
+        m.toggleStrategy();try await waitUntilReady()
+        m.setFullRange(true);try await waitUntilReady()
+        m.choose(sample:0);try await waitUntilReady()
+        guard GatePlot(m.project) == first else {throw Failure("Independent display leaked")}
+        m.choose(sample:1);try await waitUntilReady()
+        guard m.project.fullRange == true else {throw Failure("Independent range lost")}
+        m.removeBranch("T cells");try await waitUntilReady()
+        guard m.project.activePlots.drawings["T cells"] == nil, m.project.activePlots.populations["T cells"] == nil else {throw Failure("Deleted gate view survived")}
+        m.undo();try await waitUntilReady()
+        guard m.project.activePlots.drawings["T cells"] == first else {throw Failure("Undo lost gate plot")}
+        print("Independent axis ranges, transforms, navigation, review clicks, reopen, sharing, histogram, deletion and undo OK")
+    }
     private func verifyWindow(_ dir: URL) async throws {
         let m = workspace
         let w = min(1280, window.contentView!.bounds.width)
@@ -2524,6 +2713,8 @@ extension DesktopDelegate {
         guard let parent = m.parentPreview, parent.count == initial.count, parent.source.focus == "All",
               parent.image != nil, parent.gate == m.project.activeGates.last else { throw Failure("Wrong parent") }
         var adjusted = m.project
+        adjusted.gatePlots = nil // legacy document without independent views
+        adjusted.focus = "All"
         adjusted.ranges = [initial.x: [1000, 50000], initial.y: [1000, 60000]]
         let restored = adjusted.plane(for:"All",definedBy:parent.gate)
         guard restored.ranges == adjusted.ranges else { throw Failure("Returning to parent reset manual limits") }

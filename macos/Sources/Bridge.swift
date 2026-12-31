@@ -256,6 +256,7 @@ final class Bridge {
         inputDoc.reports = nil; inputDoc.cycleRuns = nil; inputDoc.selectedCycle = nil
         inputDoc.tables = nil
         inputDoc.biologicalIDs = nil
+        inputDoc.gatePlots = nil
         inputDoc.figures = nil
         inputDoc.layoutPages = nil; inputDoc.selectedLayout = nil
         inputDoc.sampleGroupOrder = nil; inputDoc.sampleGroups = nil; inputDoc.sampleGroupColors = nil; inputDoc.wspGroups = nil; inputDoc.wspScales = nil; inputDoc.wspSource = nil; inputDoc.wspReview = nil

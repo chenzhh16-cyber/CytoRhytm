@@ -204,6 +204,52 @@ class PlotRangeTests(TestCase):
         rebuilt = desktop.Session(self.root).execute("render", self.doc)
         self.assertEqual(rebuilt["axes"], after["axes"])
 
+    def test_spectral_append_changes_logicle_view_not_gate_membership(self):
+        x, y = "PE-Cy7-A", "BV711-A"
+        def tube(name, values, markers, reverse=False):
+            path = self.root / name
+            order = [1, 0] if reverse else [0, 1]
+            with path.open("xb") as stream:
+                flowio.create_fcs(stream, values[:, order].ravel(), [[x,y][i] for i in order],
+                                  [markers[i] for i in order], metadata_dict={"cyt":"Aurora"})
+            return str(path)
+
+        raw = self.rng.normal([350, -180], [850, 430], (80000, 2)).astype("f4")
+        markers = ["CD11b", "CD11c"]
+        name = "CD11b x CD11c"
+        # L-shaped gate. Left of x = 0 only the top arm is included.
+        zero = float(desktop.transform_axis(np.array([0.]), "logicle")[0])
+        gate = dict(id=name, parent="All", kind="polygon", x=x, y=y,
+                    vertices=[[-1,zero],[zero,zero],[zero,-1],[2,-1],[2,2],[-1,2]])
+        self.doc.update(schema=3, mode="auto", x=x, y=y, gates=[gate], focus=name,
+                        paths=[tube("first.fcs", raw, markers)], scales={x:"logicle", y:"logicle"})
+        first, xy = self.render()
+        self.assertEqual(first["samples"][0]["automatic"], "spectral")
+        self.doc["fingerprints"] = [first["samples"][0]["sha"]]
+        expected = (raw[:,0] >= 0) | (raw[:,1] >= 0)
+        np.testing.assert_array_equal(self.session.masks[0][name], expected)
+        bad = tube("conflict.fcs", raw, ["CD44", "CD62L"])
+        with self.assertRaisesRegex(desktop.AnalysisError, "面板冲突"):
+            self.session.execute("appendBatch", dict(self.doc, paths=self.doc["paths"]+[bad]))
+        unchanged, same = self.render()
+        self.assertEqual(unchanged, first)
+        np.testing.assert_array_equal(same, xy)
+
+        self.doc["paths"].append(tube("second.fcs", raw*100, markers, reverse=True))
+        result = self.session.execute("appendBatch", self.doc)
+        self.doc["fingerprints"].append(result["samples"][0]["sha"])
+        after, moved = self.render()
+        self.assertEqual(first["samples"][0], after["samples"][0])
+        self.assertNotEqual(first["axes"], after["axes"])
+        self.assertFalse(np.array_equal(moved, xy))
+        self.assertEqual(after["piled"], 0)
+        np.testing.assert_array_equal(self.session.prepared[0].corrected, raw)
+        for i in (0, 1):
+            np.testing.assert_array_equal(self.session.masks[i][name], expected)
+        ranges = {key:[axis["minimum"], axis["maximum"]] for key,axis in zip((x,y),first["axes"])}
+        _, fixed = self.render(ranges=ranges)
+        np.testing.assert_array_equal(fixed, xy)
+
     def test_second_batch_with_different_dynamic_range_does_not_flatten_first(self):
         n = 25000
         for _ in range(2):

@@ -49,12 +49,9 @@ extension Project {
     }
 
     func lineagePlot(_ name:String) -> Figure {
-        if name == focus || originalMap(for:name) != nil {return gateFigure(name)}
-        if let step = ancestry(focus,selected).first(where:{$0.parent == name}) {
-            return gateFigure(name,definedBy:step)
-        }
-        let gate = activeGates.first{$0.parent == name} ?? activeGates.first{$0.id == name}
-        return gateFigure(name,definedBy:gate)
+        guard let gate = activeGates.first(where:{$0.id == name}) else {return gateFigure(name)}
+        // The path card describes this gate, not the next gate in the chain.
+        return gateFigure(gate.kind == "membership" ? name : gate.parent,definedBy:gate)
     }
 
     func gallery(_ i:Int) -> [Figure] {

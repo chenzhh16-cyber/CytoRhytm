@@ -68,7 +68,7 @@ struct PlotThumbnail: View {
         if let p = m.parentPreview, item.sha == m.sample?.sha, p.source.focus == item.gate,
            item.x == p.source.x, item.y == p.source.y, item.histogram == p.source.isHistogram,
            item.xScale == p.source.scales[item.x], item.yScale == p.source.scales[item.y],
-           item.full == (p.source.fullRange == true), item.fitGate == p.source.fitGate, item.density,
+           item.dots == p.source.dotSize, item.full == (p.source.fullRange == true), item.fitGate == p.source.fitGate, item.density == p.source.density,
            item.xLimits == p.source.ranges?[item.x], item.yLimits == p.source.ranges?[item.y] {
             return BoardTile(image:p.image,bins:p.histogram,axes:p.axes,count:p.count,visible:p.count)
         }
@@ -84,7 +84,7 @@ struct PlotThumbnail: View {
                 else if let image = t.image {Image(decorative:image,scale:1).resizable().interpolation(.high)}
                 if let doc = item.source(m.project) {
                     Canvas { ctx,size in
-                        for gate in doc.activeGates.compactMap(doc.visibleGate) {
+                        for gate in doc.activeGates.compactMap(doc.visibleGate) where highlight == nil || highlight == gate.id {
                             let shape = GateOutline(gate,axes:t.axes,size:size)
                             let selected = highlight == gate.id
                             if selected {ctx.fill(shape.area,with:.color(Theme.green.opacity(0.17)))}
@@ -114,59 +114,91 @@ struct PlotThumbnail: View {
 struct GateNavigator: View {
     @ObservedObject var m: Workspace
     let width: CGFloat
-    private func entry(_ id:String, depth:Int, next:String?) -> some View {
+    private func axis(_ name:String) -> String {
+        let marker = m.frame?.channels.first{$0.name == name}?.marker ?? ""
+        return marker.isEmpty ? name : marker
+    }
+
+    private var side:CGFloat {min(142,width-12)}
+    private func preview(_ figure:Figure, id:String, pair:String, hint:String) -> some View {
+        let active = id == (m.selectedOutline ?? m.project.focus)
+        return Button {m.reviewGate(id)} label: {
+            VStack(spacing:4) {
+                PlotThumbnail(m:m,item:figure,highlight:id)
+                    .frame(width:side,height:side)
+                    .overlay(Rectangle().strokeBorder(active ? Theme.green : .clear,lineWidth:1.5))
+                Text(pair).font(.system(size:10)).foregroundStyle(Theme.muted)
+                    .minimumScaleFactor(0.85).truncationMode(.middle)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).help(hint)
+        .accessibilityLabel(hint)
+    }
+    private func population(_ id:String, name:String) -> some View {
         let active = id == m.project.focus
-        let figure = m.project.lineagePlot(id)
         let stat = m.sample?.stats.first{$0.id == id}
-        let name = m.gateLabel(id)
-        let pair = figure.map != nil ? "UMAP 1 × UMAP 2" : figure.histogram ? figure.x : figure.x + " × " + figure.y
-        return Button {
-            if !active {m.openFigure(figure)}
-        } label: {
-            VStack(alignment:.leading,spacing:5) {
-                PlotThumbnail(m:m,item:figure,highlight:next)
-                    .frame(width:width-14,height:width-14)
-                    .overlay(Rectangle().strokeBorder(active ? Theme.green : .clear,lineWidth:1.4))
-                HStack(spacing:4) {
-                    Image(systemName:active ? "checkmark.circle.fill" : depth == 0 ? "circle.grid.3x3" : "arrow.turn.down.right")
-                        .font(.system(size:10))
+        return Button {m.choose(focus:id)} label: {
+            VStack(spacing:3) {
+                HStack(spacing:3) {
                     Text(name).font(.system(size:12,weight:.semibold)).truncationMode(.middle)
                     Spacer(minLength:0)
+                    Image(systemName:active ? "checkmark.circle.fill" : "chevron.right")
+                        .font(.system(size:10,weight:.medium))
                 }.foregroundStyle(active ? Theme.green : Theme.ink)
-                HStack(spacing:3) {
+                HStack(spacing:2) {
                     Text(stat?.count.formatted() ?? "—")
-                    Spacer(minLength:1)
+                    Spacer(minLength:0)
                     Text(percent(stat?.pct_parent))
-                }.font(.system(size:10.5)).monospacedDigit().foregroundStyle(active ? Theme.green : Theme.muted)
-            }.padding(6).lineLimit(1).frame(width:width)
-            .background(Theme.surface)
-            .contentShape(Rectangle())
-        }.buttonStyle(.plain).help(name+" · "+pair)
+                }.font(.system(size:10.5)).monospacedDigit().foregroundStyle(Theme.muted)
+            }.frame(maxWidth:side).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(m.tr("Enter population","进入群体")+" · "+name)
         .accessibilityAddTraits(active ? .isSelected : [])
+    }
+    private func entry(_ gate:Gate) -> some View {
+        let id = gate.id, active = gate.id == (m.selectedOutline ?? m.project.focus)
+        let membership = gate.kind == "membership"
+        let figure = m.project.lineagePlot(id)
+        let name = m.gateLabel(id)
+        let pair = figure.map != nil ? "UMAP 1 × UMAP 2" : figure.histogram ? axis(figure.x) : axis(figure.x)+" × "+axis(figure.y)
+        let action = membership ? m.tr("Show population","查看群体") : m.tr("Show gate on parent","在父群中查看此门")
+        let hint = "\(action) · \(m.gateLabel(gate.parent)) → \(name)\n\(pair)"
+        return VStack(spacing:4) {
+            preview(figure,id:id,pair:pair,hint:hint)
+            population(id,name:name)
+        }.lineLimit(1).padding(6).frame(width:width)
+        .background(active ? Theme.pale : Theme.surface,in:RoundedRectangle(cornerRadius:7))
         .contextMenu {
+            Button(action) {m.reviewGate(id)}
+            Button(m.tr("Enter population","进入群体")) {m.choose(focus:id)}
             Button(m.tr("Add to Layout","加入排图")) {m.pinFigure(figure)}
-            if id != "All" {Button(m.tr("Delete gate","删除门"),role:.destructive){m.delete(id)}}
+            Button(m.tr("Delete gate","删除门"),role:.destructive){m.delete(id)}
         }
     }
     var body: some View {
-        let nodes = m.project.lineage
-        let current = nodes.firstIndex(where:{$0.0 == m.project.focus}) ?? 0
+        let doc = m.project
+        let path = Array(doc.ancestry(doc.focus,doc.selected).reversed())
+        let children = doc.activeGates.filter {
+            $0.parent == doc.focus && ($0.kind != "membership" || doc.hasPopulation($0.id))
+        }
         VStack(alignment:.leading,spacing:7) {
             HStack {
-                Text(m.tr("Gate path","门路径")).font(.system(size:12,weight:.semibold))
+                Text(path.isEmpty ? m.tr("Child gates","子门") : m.tr("Gate path","门路径"))
+                    .font(.system(size:12,weight:.semibold))
                 Spacer()
-                Text("\(current+1) / \(nodes.count)").font(.system(size:10)).monospacedDigit()
+                Text(String(path.isEmpty ? children.count : path.count)).font(.system(size:10)).monospacedDigit()
             }.foregroundStyle(Theme.muted).padding(.horizontal,5)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing:7) {
-                        ForEach(nodes.indices,id:\.self) { i in
-                            entry(nodes[i].0,depth:nodes[i].1,next:i < current ? nodes[i+1].0 : nil)
-                                .id(nodes[i].0)
+                        ForEach(path) { gate in entry(gate).id(gate.id) }
+                        if !path.isEmpty && !children.isEmpty {
+                            Divider()
+                            Text(m.tr("Child gates","子门")).font(.system(size:11,weight:.medium))
+                                .foregroundStyle(Theme.muted).frame(maxWidth:.infinity,alignment:.leading).padding(.leading,5)
                         }
+                        ForEach(children) { gate in entry(gate).id(gate.id) }
                     }.padding(.vertical,2)
-                }.onAppear {proxy.scrollTo(m.project.focus,anchor:.center)}
-                .onChange(of:m.project.focus) { _,name in proxy.scrollTo(name,anchor:.center) }
+                }.onAppear {proxy.scrollTo(doc.focus,anchor:.center)}
+                .onChange(of:doc.focus) { _,name in proxy.scrollTo(name,anchor:.center) }
             }
         }.frame(width:width)
     }

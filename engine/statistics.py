@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from .cache import ram, worker_budget
+from .cache import ram, worker_budget, yield_to_render
 from .som import histogram
 from .desktop import transform_axis
 from .fcs import AnalysisError, ColumnMatrix
@@ -111,6 +111,68 @@ def extrema(session, i, col):
             raw = data[_batch_rows(masks.n) if full else masks["All"], col]
             cache[col] = float(raw.min()), float(raw.max())
     return cache[col]
+
+
+def _stage_rows(source, workspace=None):
+    # One sequential copy of a private snapshot. Never populate or evict
+    # interactive columns, even when the user has just visited this tube.
+    yield_to_render(workspace, source.nbytes)
+    try:
+        return np.array(source, order="C", copy=True)
+    except MemoryError:
+        return None  # The ordinary column path needs no staging buffer.
+
+
+def _prime_tubes(session, columns, methods, percentile, limit):
+    """Fuse cold full-tube extrema and scalar metrics before building panel axes."""
+    # Keep at most two source buffers and a separate allowance for float64
+    # workers (values, partition/deviations and reduction scratch).
+    budget = min(256 << 20, ram() // 64)
+    jobs = []
+    for i, requested in columns.items():
+        data = session.prepared[i].corrected
+        masks = session.masks[i]
+        root = masks.records["All"]
+        if (not isinstance(data, ColumnMatrix) or data.bounds is not None
+                or root.count != masks.n or masks.n != len(data) or masks.n < 50_000):
+            continue
+        cached = session.stat_cache[i].get(_CHANNELS, {})
+        cold = [c for c in requested if c not in session.extrema[i] and (root.token, c) not in cached]
+        if len(cold) < 2 or len(cached) + len(cold) > limit:
+            continue
+        source = data.unscaled_rows(cold)
+        if source is not None and source.nbytes <= budget // 2 and masks.n * 32 <= budget:
+            jobs.append((i, root.token, cold, source))
+    if not jobs:
+        return
+
+    largest = max(len(source) for _, _, _, source in jobs)
+    workers = min(worker_budget(largest), budget // (32 * largest))
+    workspace = session.large_workspace()
+
+    def calculate(col):
+        values = np.ascontiguousarray(block[:, col], dtype=np.float64)
+        edges = float(values.min()), float(values.max())
+        item = channel_stats(values, "linear", edges, percentile, methods)
+        return col, edges, item
+
+    with ThreadPoolExecutor(1, thread_name_prefix="stats_read") as reader, \
+            ThreadPoolExecutor(workers, thread_name_prefix="stats") as pool:
+        future = reader.submit(_stage_rows, jobs[0][3], workspace)
+        for j, (i, token, cold, _) in enumerate(jobs):
+            block = future.result()
+            future = reader.submit(_stage_rows, jobs[j+1][3], workspace) if j+1 < len(jobs) else None
+            if block is None:
+                continue
+            results = list(pool.map(calculate, cold))
+            del block
+            # Publish a complete tube on the request thread. None means no
+            # graph fields: the true panel bounds are still computed below.
+            cache = session.stat_cache[i]
+            channels = cache.setdefault(_CHANNELS, OrderedDict())
+            for col, edges, item in results:
+                session.extrema[i][col] = edges
+                channels[token, col] = None, percentile, item
 
 
 def _tube_metrics(data, columns, axes, masks, gates, percentile, methods, cache, limit):
@@ -231,6 +293,11 @@ def summarize(session, opts, scales):
         prepared = session.prepared[i]
         data[i] = prepared.corrected
         columns[i] = [prepared.sample.detectors.index(name) for name in names]
+    # Budget about 1 KiB per gate/channel and 1/128 of RAM across tubes.
+    limit = min(1024, max(16, ram() // (128 * 1024 * len(session.masks))))
+    if (session.background and len(indices) > 1 and len(names) > 1
+            and gates == ["All"] and not methods & _GRAPH):
+        _prime_tubes(session, columns, methods, percentile, limit)
     axes = []
     for j, name in enumerate(names):
         extremes = [extrema(session,i,columns[i][j])
@@ -294,8 +361,6 @@ def summarize(session, opts, scales):
             continue
         wanted = [row["gate"] for _, row in pending]
         channels = cache.get(_CHANNELS, OrderedDict())
-        # Budget about 1 KiB per gate/channel and 1/128 of RAM across tubes.
-        limit = min(1024, max(16, ram() // (128 * 1024 * len(session.masks))))
         metrics = _tube_metrics(data[i], columns[i], axes, masks, wanted, percentile, methods, channels, limit)
         for (key, row), items in zip(pending, metrics, strict=True):
             for item in items:

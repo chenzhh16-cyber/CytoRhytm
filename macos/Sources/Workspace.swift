@@ -92,7 +92,7 @@ final class AnalysisActivity: ObservableObject {
 final class Workspace: ObservableObject {
     @Published var language = InterfaceLanguage.launch
     var languageDidChange: (() -> Void)?
-    var stopMCP:(() -> Void)?
+    var resetMCPProject:(() -> Void)?
     @Published var cellSuggestions = [UUID:[String:CellTypeSuggestion]]()
     var editEnded:((Bool) -> Void)?
     var trainingEnded:((Bool) -> Void)?
@@ -136,8 +136,7 @@ final class Workspace: ObservableObject {
         guard doc.tubeModes != project.tubeModes else {return}
         // Older clients must not silently discard a per-tube override.
         doc.schema = max(doc.schema,9)
-        doc.selected = i
-        doc.restoreFocus()
+        doc.selectPopulation(sample:i)
         load(doc,edit:true) {
             self.note = self.tr("Gates updated. Saved results unchanged.","已重算圈门，已保存的分析结果保持不变")
         }
@@ -651,31 +650,31 @@ final class Workspace: ObservableObject {
     }
     private func makeParent(_ doc: Project, previous: ParentPreview?, drawnOn: Frame?, token: Int) throws -> ParentPreview? {
         guard let gate = doc.activeGates.first(where:{ $0.id == doc.focus }), gate.kind != "membership" else { return nil }
-        var source = doc.plane(for:gate.parent,definedBy:gate)
-        source.density = true
+        let source = doc.plane(for:gate.parent,definedBy:gate)
         if let previous, previous.gate == gate, previous.source == source { return previous }
         // A newly drawn child has the current view as its exact parent.
         let parent = try drawnOn ?? bridge.render(source, token, selectedOnly:true)
         return ParentPreview(source:source, gate:gate, axes:parent.axes, count:parent.count,
-                             image:source.isHistogram ? nil : raster.image(parent, density:true, thumbnail:true),
+                             image:source.isHistogram ? nil : raster.image(parent, density:source.density, thumbnail:true, pointSize:source.dotSize),
                              histogram:source.isHistogram ? parent.histogram : nil)
     }
     func showParent() {
         if deferChoice(.parent, { $0.showParent() }) {return}
-        guard var source = parentPreview?.source else { return }
-        source.density = project.density
-        source.paths = project.paths; source.fingerprints = project.fingerprints
-        source.sampleGroups = project.sampleGroups
-        source.sampleGroupColors = project.sampleGroupColors
-        source.sampleGroupOrder = project.sampleGroupOrder
-        source.comparisonOrder = project.comparisonOrder
-        source.keepResults(from:project)
-        source.keepLayouts(from:project)
-        source.histogramMode = project.histogramMode
-        source.board = project.board
-        source.plotScale = project.plotScale
-        source.pointSize = project.pointSize
-        load(source)
+        guard let id = parentPreview?.gate.id else {return}
+        reviewGate(id)
+    }
+    func reviewGate(_ id:String) {
+        if deferChoice(.focus, { $0.reviewGate(id) }) {return}
+        guard let gate = project.activeGates.first(where:{$0.id == id}), project.hasPopulation(id) else {return}
+        if gate.kind == "membership" {
+            openFigure(project.gateFigure(id,definedBy:gate))
+            return
+        }
+        var source = project
+        source.rememberPlot()
+        source = source.plane(for:gate.parent,definedBy:gate)
+        if source == project {selectedOutline = id}
+        else {load(source) {self.selectedOutline = id}}
     }
     func load(_ doc: Project, edit: Bool = false, done: @escaping () -> Void = {}) {
         renderDocument(doc, edit:edit, onError:nil, done:done)
@@ -759,7 +758,7 @@ final class Workspace: ObservableObject {
                 self.resetMaps()
                 if !self.training { self.cancelTraining() }
             }
-            if opening {self.stopMCP?()}
+            if opening {self.resetMCPProject?()}
             self.project = next
             self.parentPreview = parent
             self.frame = f; self.image = bitmap; self.backend = backend
@@ -834,18 +833,11 @@ final class Workspace: ObservableObject {
     func choose(sample: Int? = nil, focus: String? = nil) {
         if deferChoice(sample == nil ? .focus : .sample, { $0.choose(sample:sample,focus:focus) }) {return}
         var d = project
-        if let s = sample {
-            guard d.paths.indices.contains(s) else { return }
-            d.selected = s; d.restoreFocus()
-        }
-        if let id = focus {
-            guard d.hasPopulation(id) else {return}
-            if d.gateAxes?.embedding == nil || d.originalMap(for:id) != nil {d.gateAxes = nil}
-            d.focus = id
-            if d.wspSource != nil, let gate = d.activeGates.first(where:{$0.parent == id}) ?? d.activeGates.first(where:{$0.id == id}) {
-                d = d.plane(for:id,definedBy:gate)
-            }
-        }
+        let index = sample ?? d.selected
+        guard d.paths.indices.contains(index) else {return}
+        if let focus, !d.hasPopulation(focus,in:index) {return}
+        guard index != d.selected || (focus ?? d.focus) != d.focus else {return}
+        d.selectPopulation(sample:sample,focus:focus)
         load(d)
     }
     func stepTube(_ offset: Int) {
@@ -994,6 +986,8 @@ final class Workspace: ObservableObject {
         // Amend the creation so one Undo removes the gate, including its chosen name.
         var next = project
         next.activeGates.removeLast(added.count)
+        for gate in added {next.activePlots.drawings[gate.id] = nil}
+        next.focus = added[0].parent
         if next.isHistogram { next.activeHistograms?.remove(added[0].id) }
         next.appendGates(updated)
         // A leaf rename never changes a completed analysis.
@@ -1008,6 +1002,7 @@ final class Workspace: ObservableObject {
                 }
             }
             if var parent = parentPreview {
+                parent.source.gatePlots = next.gatePlots
                 parent.source.activeGates = next.activeGates
                 parent.source.activeHistograms = next.activeHistograms
                 if parent.gate == added.first { parent.gate = updated[0] }
@@ -1032,9 +1027,12 @@ final class Workspace: ObservableObject {
         var doc = project
         if let index {
             guard doc.paths.indices.contains(index) else {return}
-            doc.selected = index
+            doc.selectPopulation(sample:index)
         }
-        doc.isolate(!doc.independent)
+        doc.rememberPlot()
+        let rejoining = doc.independent
+        doc.isolate(!rejoining)
+        if rejoining {doc.restorePlot()}
         load(doc,edit:true) { self.note = self.scopeNote }
     }
     func confirmShareTree() {
@@ -1103,7 +1101,7 @@ final class Workspace: ObservableObject {
     }
     func newProject() {
         guard !importing, busy == nil, discardOK() else { return }
-        stopMCP?()
+        resetMCPProject?()
         closeMap()
         lastAnalysis = .umap
         hasToolDrafts = false
@@ -1960,7 +1958,8 @@ extension Workspace {
             if map.gateOnly == true,let tube = map.filter.tube,let gate = map.filter.gate {
                 guard map.exists(in:project) else {note = tr("Missing gate","找不到来源门");return}
                 var doc = project
-                doc.selected = tube;doc.focus = gate;doc.gateAxes = GateAxes(gate:gate,embedding:map.run)
+                doc.selectPopulation(sample:tube,focus:gate)
+                doc.gateAxes = GateAxes(gate:gate,embedding:map.run)
                 load(doc) {self.panel = .gating}
                 return
             }
@@ -1979,7 +1978,9 @@ extension Workspace {
             return
         }
         if figure.overlay != nil {overlayDraft = figure; return}
-        guard var source = figure.source(project) else {return}
+        var doc = project
+        doc.rememberPlot()
+        guard var source = figure.source(doc) else {return}
         if source.gateMapID != nil {source.gateAxes = GateAxes(gate:source.focus,embedding:nil)}
         load(source,edit:source.scales != project.scales) { self.panel = .gating }
     }
@@ -2345,6 +2346,7 @@ extension Workspace {
     func addMembership(_ source:Gate,to indices:[Int],preferred:Int?,recluster:Bool = false) {
         guard busy == nil,!indices.isEmpty,validPopulationName(source.id,indices:indices) else {return}
         var doc = project,gate = source
+        doc.rememberPlot()
         doc.gateAxes = nil
         gate.freezeAxes(doc.scales)
         if indices.contains(where:{doc.strategy($0) == nil}) {doc.gates.append(gate)}
@@ -2388,18 +2390,27 @@ extension Workspace {
         project.clusterRuns?[i].heatmapSettings = settings == HeatmapSettings() ? nil : settings
     }
     func annotateGroup(_ id:UUID, _ index:Int, _ text:String) {
+        guard project.cluster?.id == id else {return}
+        _ = annotateGroups(id,[index:text])
+    }
+    func annotateGroups(_ id:UUID, _ labels:[Int:String]) -> Bool {
         var next = project
-        guard !importing, busy == nil, next.cluster?.id == id, let a = next.clusterRuns?.firstIndex(where:{$0.id == id}),
-              next.clusterRuns?[a].annotate(index,text) == true else {return}
+        guard !importing, busy == nil, let a = next.clusterRuns?.firstIndex(where:{$0.id == id}),
+              var run = next.clusterRuns?[a], !labels.isEmpty else {return false}
+        for (index,text) in labels {
+            guard run.annotate(index,text) else {return false}
+        }
+        next.clusterRuns?[a] = run
         var list = next.pages
         for p in list.indices {
             for i in list[p].figures.indices where list[p].figures[i].map?.cluster == id {
-                list[p].figures[i].map?.hasNamedGroups = next.cluster?.groupAnnotations != nil
+                list[p].figures[i].map?.hasNamedGroups = run.groupAnnotations != nil
             }
         }
         if list != next.pages {next.setPages(list,active:next.currentLayout.id)}
         project = next
         if panel == .layout {refreshLayout()}
+        return true
     }
     func renameClustering(_ text:String) {
         guard let run = project.cluster, let i = project.clusterRuns?.firstIndex(where:{$0.id == run.id}) else {return}

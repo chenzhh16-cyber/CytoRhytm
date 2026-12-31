@@ -1,13 +1,60 @@
 """Per-worker caches. No analysis ever uses a quantized event value."""
 from collections import OrderedDict, namedtuple
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 import os
 import sys
 from threading import Lock
+from time import monotonic, sleep
 
 import numpy as np
+
+if sys.platform == "darwin":
+    import fcntl
+
+
+@contextmanager
+def rendering(workspace):
+    """Advertise an active frame to the batch reader without waiting for it."""
+    fd = None
+    if workspace is not None and sys.platform == "darwin":
+        try:
+            # A private directory shared by both workers. Closing the handle
+            # (including process termination) also clears the advisory lock.
+            fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def yield_to_render(workspace, size):
+    """Bound the delay per read so continuous navigation cannot starve a report."""
+    if workspace is None or sys.platform != "darwin":
+        return
+    deadline = monotonic() + min(.35, size / (128 << 20))
+    try:
+        fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return  # Release immediately, before touching any data.
+                except BlockingIOError:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        return
+                    sleep(min(.01, remaining))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # Optional scheduling hint, never required for correctness.
 
 
 def config_key(value):

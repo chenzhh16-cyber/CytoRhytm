@@ -5,6 +5,10 @@ struct MCPSettings:View {
     @ObservedObject var service:MCPService
     @State private var copied = false
     @State private var rotate = false
+    private var status:String {
+        if service.ready {return m.frame == nil ? m.tr("Listening · No project","已监听 · 未打开项目") : m.tr("Listening","已监听")}
+        return service.enabled ? m.tr("Starting…","正在启动…") : m.tr("Off","已关闭")
+    }
     private func copy(_ text:String) {
         let board = NSPasteboard.general
         board.clearContents()
@@ -25,16 +29,15 @@ struct MCPSettings:View {
                     copied = false
                     if on {service.enable(m)} else {service.stop()}
                 })).labelsHidden().toggleStyle(.switch).tint(Theme.green)
-                    .disabled(!service.enabled && (service.port == nil || m.frame == nil || m.busy != nil || m.importing))
+                    .disabled(!service.enabled && service.port == nil)
                     .accessibilityLabel(m.tr("Enable MCP","启用 MCP"))
             }
-            Text(m.frame == nil ? m.tr("Open a project or import FCS files first.","请先打开项目或导入 FCS 文件。") :
-                m.tr("Share this project until you switch projects, turn sharing off or quit. Connected clients can read panel and gate labels, counts, tables and UMAP images, and suggest temporary cell labels.",
-                     "共享当前项目，切换项目、关闭共享或退出时停止。客户端可读取通道和门名、计数、统计表、UMAP 图片，并提供临时细胞类型建议。"))
+            Text(m.tr("Stays on across projects and restarts. Clients can read the current project’s channel and gate labels, counts, tables and UMAP plots. This Mac remembers the three permissions below for all projects.",
+                      "开启后，切换项目保持连接，重启应用自动恢复。客户端可读取当前项目的通道和门名、计数、统计表及 UMAP 图片。本机会记住下方三项权限，适用于所有项目。"))
                 .fixedSize(horizontal:false,vertical:true)
             HStack {
                 Circle().fill(service.ready ? Theme.green : Color.secondary).frame(width:8,height:8)
-                Text(service.ready ? m.tr("Listening","已连接到本机端口") : service.enabled ? m.tr("Starting…","正在启动…") : m.tr("Off","已关闭"))
+                Text(status)
                 Spacer()
                 if service.enabled {
                     Text(service.url).font(.system(.body,design:.monospaced)).textSelection(.enabled)

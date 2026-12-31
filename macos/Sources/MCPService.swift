@@ -114,13 +114,23 @@ final class MCPService:ObservableObject {
     static let versions = ["2025-11-25","2025-06-18","2025-03-26"]
     static let defaultPort = "48639"
     private static let portKey = "mcp.localPort"
+    private static let enabledKey = "mcp.enabled"
+    private static let namesKey = "mcp.shareNames"
+    private static let analysisKey = "mcp.allowAnalysis"
+    private static let editingKey = "mcp.allowEditing"
     private let defaults:UserDefaults
+    private let loadKey:(Bool) throws -> String
     @Published private(set) var portText:String
 
-    init(defaults:UserDefaults = .standard) {
+    init(defaults:UserDefaults = .standard, loadKey:@escaping (Bool) throws -> String = MCPAccessKey.load) {
+        self.loadKey = loadKey
         self.defaults = defaults
         let saved = defaults.string(forKey:Self.portKey) ?? ""
         portText = Self.parsePort(saved) == nil ? Self.defaultPort : saved
+        names = defaults.bool(forKey:Self.namesKey)
+        analysis = defaults.bool(forKey:Self.analysisKey)
+        editing = defaults.bool(forKey:Self.editingKey)
+        applyPermissions()
     }
 
     private static func parsePort(_ text:String) -> UInt16? {
@@ -139,9 +149,16 @@ final class MCPService:ObservableObject {
     @Published private(set) var problem:String?
     @Published private(set) var calls:[String] = []
     private var commands = MCPCommands()
-    @Published var analysis = false {didSet {commands.analysis = analysis}}
-    @Published var editing = false {didSet {commands.editing = editing}}
-    @Published var names = false {didSet {commands.names = names}}
+    @Published var analysis:Bool {didSet {defaults.set(analysis,forKey:Self.analysisKey); applyPermissions()}}
+    @Published var editing:Bool {didSet {defaults.set(editing,forKey:Self.editingKey); applyPermissions()}}
+    @Published var names:Bool {didSet {defaults.set(names,forKey:Self.namesKey); applyPermissions()}}
+
+    private func applyPermissions() {
+        commands.names = names
+        commands.analysis = analysis
+        commands.editing = editing
+    }
+
     private var listener:NWListener?
     private var clients = [ObjectIdentifier:MCPConnection]()
     private var secret = ""
@@ -156,11 +173,18 @@ final class MCPService:ObservableObject {
     }
     var authorization:String {"Bearer " + secret}
 
+    func restore(_ m:Workspace) {
+        if defaults.bool(forKey:Self.enabledKey), !enabled {enable(m)}
+    }
+
     func enable(_ m:Workspace,rotate:Bool = false) {
         guard port != nil else {return}
-        stop()
-        do {try start(m,secret:MCPAccessKey.load(rotate:rotate))}
-        catch {problem = m.tr("Check Keychain access and the local port.","请检查钥匙串访问权限和本机端口。")}
+        shutdown()
+        do {try start(m,secret:loadKey(rotate))}
+        catch {
+            stop()
+            problem = m.tr("Check Keychain access and the local port.","请检查钥匙串访问权限和本机端口。")
+        }
     }
 
     func start(_ m:Workspace,secret:String) throws {
@@ -171,11 +195,13 @@ final class MCPService:ObservableObject {
         listener = server; workspace = m; self.secret = secret
         enabled = true; problem = nil
         m.checkUMAP()
-        m.stopMCP = { [weak self] in self?.stop() }
+        m.resetMCPProject = { [weak self] in self?.resetProject() }
         server.stateUpdateHandler = { [weak self, weak server] state in
             guard let self, let server, self.listener === server else {return}
             switch state {
-            case .ready:self.ready = true
+            case .ready:
+                self.defaults.set(true,forKey:Self.enabledKey)
+                self.ready = true
             case .waiting(let error), .failed(let error):
                 self.stop()
                 if case .posix(.EADDRINUSE) = error {
@@ -211,18 +237,31 @@ final class MCPService:ObservableObject {
         server.start(queue:.main)
     }
 
-    func stop() {
+    // Permissions belong to this Mac. Requests, pending reviews and suggestions
+    // belong to the project that created them.
+    private func resetProject() {
         commands.revoke()
         commands = MCPCommands()
-        analysis = false; editing = false; names = false
+        applyPermissions()
         epoch = UUID()
-        listener?.cancel(); listener = nil
+        running = nil
         for client in clients.values {client.socket.cancel()}
         clients.removeAll()
-        workspace?.stopMCP = nil
+        calls = []
         workspace?.cellSuggestions.removeAll()
+    }
+
+    func stop() {
+        defaults.set(false,forKey:Self.enabledKey)
+        shutdown()
+    }
+
+    func shutdown() {
+        listener?.cancel(); listener = nil
+        resetProject()
+        workspace?.resetMCPProject = nil
         workspace = nil; secret = ""
-        ready = false; enabled = false; calls = []
+        ready = false; enabled = false
     }
 
     private static func response(_ id:Any,_ result:MCPObject,error:Bool = false) -> Data {

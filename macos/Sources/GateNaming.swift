@@ -124,7 +124,12 @@ final class GateNaming: ObservableObject, Identifiable {
 extension Project {
     mutating func appendGates(_ children: [Gate]) {
         guard let first = children.first else {return}
+        if focus == first.parent {rememberPlot()}
         beginLocalGateEdit()
+        if first.kind != "membership" {
+            let plot = GatePlot(self)
+            for child in children {activePlots.drawings[child.id] = plot}
+        }
         activeGates.append(contentsOf:children)
         focus = children.count == 1 ? first.id : first.parent
         if children.count > 1 { schema = max(schema,3) }

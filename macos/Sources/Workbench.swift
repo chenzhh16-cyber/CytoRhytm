@@ -254,16 +254,9 @@ struct Workbench: View {
             }
             .sheet(isPresented:$m.managingStorage) { LocalDataManager(m:m) }
             .sheet(isPresented:$m.showingExcel) { ExcelExportDialog(m:m) }
-            .alert(m.tr("Couldn’t complete the operation","无法完成操作"),isPresented:Binding(get:{ m.failure != nil },set:{ if !$0 { m.failure = nil } })) {
-                if let detail = m.failure, m.message(detail) != detail {
-                    Button(m.tr("Copy details","复制详情")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(detail,forType:.string)
-                        m.failure = nil
-                    }
-                }
-                Button(m.tr("OK","好")) { m.failure = nil }
-            } message:{ Text(m.message(m.failure ?? "")) }
+            .sheet(isPresented:Binding(get:{m.failure != nil},set:{if !$0 {m.failure = nil}})) {
+                OperationFailureView(m:m)
+            }
     }
 }
 
@@ -280,5 +273,81 @@ private struct PendingTubeSummary: View {
             }
             Button(m.tr("Continue gating","继续圈门")) { m.navigate(.gating) }
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+}
+
+// A batch import may report many lines per rejected tube. Only the details
+// scroll, keeping both actions visible even in the minimum workbench window.
+private struct OperationFailureView:View {
+    @ObservedObject var m:Workspace
+    @State private var copied = false
+    var body:some View {
+        let detail = m.failure ?? ""
+        let summary = m.message(detail)
+        VStack(alignment:.leading,spacing:16) {
+            Label(m.tr("Couldn’t complete the operation","无法完成操作"),systemImage:"exclamationmark.triangle")
+                .font(.headline)
+            if summary != detail {
+                Text(verbatim:summary).fixedSize(horizontal:false,vertical:true)
+            }
+            if detail.utf8.count > 300 || detail.split(omittingEmptySubsequences:false,whereSeparator:{$0.isNewline}).count > 5 {
+                DiagnosticText(text:detail,close:{m.failure = nil}).frame(height:252)
+                    .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(Theme.border))
+            } else {
+                Text(verbatim:detail).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            }
+            HStack {
+                Button(copied ? m.tr("Copied","已复制") : m.tr("Copy details","复制详情")) {
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(detail,forType:.string)
+                }
+                Spacer()
+                Button(m.tr("Close","关闭")) {m.failure = nil}
+                    .keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width:540).background(Theme.surface)
+            .onExitCommand {m.failure = nil}
+    }
+}
+
+private struct DiagnosticText:NSViewRepresentable {
+    let text:String
+    let close:()->Void
+
+    final class Details:NSTextView {
+        var close:()->Void = {}
+        override func keyDown(with event:NSEvent) {
+            if [36,76,53].contains(event.keyCode), event.modifierFlags.intersection([.command,.control,.option]).isEmpty {
+                close()
+            } else {super.keyDown(with:event)}
+        }
+    }
+
+    func makeNSView(context:Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.identifier = NSUserInterfaceItemIdentifier("operation.details")
+        scroll.hasHorizontalScroller = false
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        let view = Details(frame:scroll.contentView.bounds)
+        view.isVerticallyResizable = true
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.isEditable = false
+        view.isSelectable = true
+        view.isRichText = false
+        view.drawsBackground = false
+        view.textContainerInset = NSSize(width:6,height:8)
+        view.font = .systemFont(ofSize:13)
+        view.textColor = .labelColor
+        scroll.documentView = view
+        return scroll
+    }
+    func updateNSView(_ scroll:NSScrollView,context:Context) {
+        guard let view = scroll.documentView as? Details else {return}
+        view.close = close
+        guard view.string != text else {return}
+        view.string = text
+        view.scrollToBeginningOfDocument(nil)
     }
 }

@@ -1,4 +1,4 @@
-# CytoRhytm v0.5.1 Mac 工作台
+# CytoRhytm v0.6.0 Mac 工作台
 
 [本地构建](../README.md#build-for-macos)使用 Apple Silicon、Python 3.11 和 Xcode 工具链。应用目标为 macOS 14 及以上，目前只验证了本机的 macOS 27.0。构建产物位于 `build/CytoRhytm.app`，使用本机临时签名，尚未公证。内置分析进程独立运行，无需启动 Streamlit 或本地网络服务。
 
@@ -112,7 +112,9 @@
 
 绘图区固定为正方形，窗口变化时点、门框和鼠标选取范围一起等比缩放。两个通道仍使用各自的数值范围和变换。密度模式按邻近事件的密集程度着色，点所在的位置决定覆盖范围。图例表示当前图内的相对密度。
 
-点图右上角的右侧栏图标可收起或展开“门路径”。门路径按层级显示根门至当前门的所有上级门、当前门及完整下级分支。当前门以绿色标出。上下滚动查看缩略图、事件数和父门比例，点击任意层级可跳到对应图和坐标。
+**继续分析**时，点左侧门名、右侧卡片上的门名或双击图中轮廓。每个群体记住上次使用的 X、Y 通道、标度、范围模式、手动上下限和图形类型。新建子门先沿用当前图，之后单独调整。例如，在 T 细胞内调窄 CD8 轴，回到单细胞群时，CD8 仍用该群原来的范围。共享门树沿用同一套视图，独立门树分别保存。
+
+**回看圈门**时，点右侧缩略图，或右键左侧门名选「在父群中查看此门」。主图打开当时的父群和坐标，可直接拖动轮廓。右侧按顺序显示通往当前群体的门和它的直接子门，每张图只突出对应的门，列出通道、门内事件数和父门占比。成员门显示对应群体及可用的 UMAP。右上角的侧栏图标可收起或展开门路径。旧项目可从门定义找回通道和标度，未记录的历史手动范围无法还原。
 
 圈门按原始行对应的分析值判断。Metal 用于散点和密度绘图，无法使用时回退 CPU。光谱数据应先完成解混，当前不提供原始光谱解混或跨目录重新定位。
 
@@ -302,11 +304,15 @@ CYTO_TEST_OUTPUT="$(mktemp -d "$PWD/.cytorhytm/window.XXXXXXXX")" \
 
 ### 合成双管回归
 
-先用 README 中的命令准备示例。测试需要 Mac 图形会话，使用独立测试窗口，不修改示例项目。`CYTO_UI_STYLE` 检查圈门工具、侧栏、搜索框及页面快捷键，分别在 1400 × 900 的中文窗口和 1040 × 645 的英文窗口保存各页截图。`CYTO_EXPLORE` 检查分析和导出。
+先用 README 中的命令准备示例。测试需要 Mac 图形会话，使用独立测试窗口，不修改示例项目。`CYTO_FAILURE_SHEET=1` 检查 1000 行错误详情的滚动、Esc 和回车关闭以及项目内容保持不变。`CYTO_GROUPS=drag` 在工作区表格发送鼠标按下、拖动和松开事件，核对多选移入空组和单管移回未分组。`CYTO_UI_STYLE` 检查圈门工具、侧栏、搜索框及页面快捷键，分别在 1400 × 900 的中文窗口和 1040 × 645 的英文窗口保存各页截图。`CYTO_EXPLORE` 检查分析和导出。
 
 ```sh
 bash macos/build-worker.sh
 bash macos/build.sh --ui-test
+CYTO_TEST_OUTPUT="$(mktemp -d "$PWD/.cytorhytm/failure.XXXXXXXX")" CYTO_FAILURE_SHEET=1 \
+  build/WorkspaceTest.app/Contents/MacOS/CytoRhytm --project "$PWD/.cytorhytm/demo/Two tubes.cytorhytm"
+CYTO_TEST_OUTPUT="$(mktemp -d "$PWD/.cytorhytm/groups.XXXXXXXX")" CYTO_GROUPS=drag \
+  build/WorkspaceTest.app/Contents/MacOS/CytoRhytm --project "$PWD/.cytorhytm/demo/Two tubes.cytorhytm"
 CYTO_TEST_OUTPUT="$(mktemp -d "$PWD/.cytorhytm/sort.XXXXXXXX")" CYTO_SAMPLE_SORT=1 \
   build/WorkspaceTest.app/Contents/MacOS/CytoRhytm --project "$PWD/.cytorhytm/demo/Two tubes.cytorhytm"
 CYTO_TEST_OUTPUT="$(mktemp -d "$PWD/.cytorhytm/progress.XXXXXXXX")" CYTO_PROGRESS=1 \

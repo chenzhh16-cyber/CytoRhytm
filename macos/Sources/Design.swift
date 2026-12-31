@@ -295,6 +295,9 @@ struct NavigationRail: View {
             if inside {hoveredGate = id} else if hoveredGate == id {hoveredGate = nil}
         }
         .contextMenu {
+            if depth > 0 && type != "membership" {
+                Button(m.tr("Show gate on parent","在父群中查看此门")) {m.reviewGate(id)}
+            }
             if depth > 0 { Button(m.tr("Delete gate and descendants","删除此门及子门"),role:.destructive) { m.delete(id) } }
         }
     }

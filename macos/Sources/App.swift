@@ -92,6 +92,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #if UITEST
         runUITest()
         #elseif !MAPTEST
+        mcp.restore(workspace)
         updates.checkIfDue()
         #endif
     }
@@ -108,7 +109,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !workspace.savingProject else { return false }
         if workspace.busy != nil { workspace.cancel() }
         closing = workspace.discardOK()
-        if closing { workspace.stopMCP?(); workspace.cancelTraining(); workspace.boardWindow?.close() }
+        if closing { mcp.shutdown(); workspace.cancelTraining(); workspace.boardWindow?.close() }
         return closing
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -117,7 +118,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if workspace.busy != nil { workspace.cancel() }
         return (closing || workspace.discardOK()) ? .terminateNow : .terminateCancel
     }
-    func applicationWillTerminate(_ notification: Notification) { workspace.stopMCP?(); workspace.shutdownWorkers() }
+    func applicationWillTerminate(_ notification: Notification) { mcp.shutdown(); workspace.shutdownWorkers() }
 
     @objc private func showAbout() {
         let paragraph = NSMutableParagraphStyle()

@@ -16,9 +16,10 @@ from time import monotonic
 import numpy as np
 from flowutils import transforms
 
-from .cache import ColumnCache, GateSnapshot, config_key as _config_key, ram, worker_budget
+from .cache import ColumnCache, GateSnapshot, config_key as _config_key, ram, rendering, worker_budget
 from .analysis import prepare, _compensate, adjust, automatic_mode, logicle_column
-from .fcs import AnalysisError, PanelPreload, align, channel_bounds, read_sample
+from .fcs import AnalysisError, ColumnMatrix, PanelPreload, align, channel_bounds, read_sample
+from .display_columns import DisplayColumns
 from .gates import gate_column, populations, statistics
 from .run import run, _unique_keys
 
@@ -54,6 +55,14 @@ def scale_rule(scale):
         parameters(scale)
         return dict(kind="wsp",key=scale)
     raise AnalysisError(f"未知坐标变换 {scale}")
+
+
+def scale_name(rule):
+    if rule is None:
+        return "linear"
+    if rule.get("kind") == "wsp":
+        return rule["key"]
+    return next(key for key, value in SCALES.items() if value == rule)
 
 
 def gate_rule(gate, scales):
@@ -169,6 +178,24 @@ def initial_scale(sample, index):
 # Only the viewport estimator samples. Histogram, XY and all masks use every row.
 AXIS_PROBE = 8192
 AXIS_PROBE_BYTES = 64 << 20
+
+
+def _viewport_budget(panel_bytes, memory):
+    # A new axis otherwise faults scattered rows from every large snapshot.
+    # Borrow only for the existing deterministic samples during the DATA scan.
+    if panel_bytes < 2 << 30 or memory <= 8 << 30:
+        return AXIS_PROBE_BYTES
+    return max(AXIS_PROBE_BYTES, min(384 << 20, memory // 40))
+
+
+def _viewport_bytes(samples):
+    total = 0
+    for sample in samples:
+        probe = getattr(sample.acquired, "probe", None)
+        if probe is not None:
+            total += probe.nbytes
+        total += sum(a.nbytes for a in getattr(sample.acquired, "axis_samples", {}).values())
+    return total
 
 
 @lru_cache(maxsize=32)
@@ -465,6 +492,26 @@ class Session:
     focused_rows: tuple | None = None
     links: dict = field(default_factory=dict)
     background: bool = False
+    display_store: DisplayColumns | None = None
+    rendered: bool = False
+
+    def large_workspace(self):
+        if self.gate_store is not None and self.key and sum(k[3] for k in self.key) >= 2 << 30:
+            return self.gate_store
+        return None
+
+    def prepare_display(self, project, axes):
+        index = project["selected"]
+        if (self.background or not self.rendered or index >= len(project["fingerprints"])
+                or self.prepared[index].corrected is not self.prepared[index].sample.acquired):
+            return
+        with self.columns.lock:
+            missing = [name for name, scale in axes.items()
+                       if (index, name, scale) not in self.columns.entries]
+        if missing:
+            if self.display_store is None:
+                self.display_store = DisplayColumns(self.directory)
+            self.display_store.request(self.prepared[index], missing, project["fingerprints"][index])
 
     def trim_caches(self):
         """Called between requests only. Keep the verified panel and gate state."""
@@ -473,6 +520,8 @@ class Session:
         self.cluster_cache.clear()
         self.focused_rows = None
         self.views.clear()
+        if self.display_store is not None:
+            self.display_store.trim()
         if self.columns is not None:
             self.columns.trim_inactive()
         for item in self.prepared:
@@ -484,6 +533,8 @@ class Session:
         # Bounded per-session cache. Skip transforms on unused channels, especially
         # on first load of an unmixed panel with many fluorescence parameters.
         session = weakref.proxy(self)
+        self.rendered = False
+        self.display_store = None
         self.views.clear()
         self.focused_rows = None
         self.panel_axes.clear()
@@ -646,13 +697,6 @@ class Session:
         return None, False
 
     def compute(self, index, gates, exclusion=None, *, packed=False, previous=None, snapshot=None, axis_pool=None):
-        def scale_name(rule):
-            if rule is None:
-                return "linear"
-            if rule.get("kind") == "wsp":
-                return rule["key"]
-            return next(key for key, value in SCALES.items() if value == rule)
-
         def get(name, rule):
             return self.columns(index, name, scale_name(rule))
 
@@ -790,12 +834,8 @@ class Session:
             if prefetch:
                 # Reserve space for new tubes only. Keep the selected tube's
                 # full precision display columns and existing storage policy.
-                remaining = AXIS_PROBE_BYTES - sum(p.nbytes for p in self.axis_probes.values())
-                for sample in previous.values():
-                    probe = getattr(sample.acquired, "probe", None)
-                    if probe is not None:
-                        remaining -= probe.nbytes
-                    remaining -= sum(a.nbytes for a in getattr(sample.acquired, "axis_samples", {}).values())
+                remaining = _viewport_budget(panel_bytes, ram()) - _viewport_bytes(previous.values())
+                remaining -= sum(p.nbytes for p in self.axis_probes.values())
                 new = sum(k not in previous for k in key)
                 preload = PanelPreload(axes, panel_bytes, _probe_rows, max(0,remaining)//max(new,1))
                 primary = PanelPreload(axes, panel_bytes, _probe_rows, preload.probe_budget, primary=True)
@@ -859,6 +899,10 @@ class Session:
                 # at least 256 MiB for switching tubes and extra markers.
                 compact = sum(getattr(s.acquired, "preload_bytes", 0) for s in samples)
                 self.columns.resize(max(memory // 32, min(memory // 16, memory // 8 - compact)))
+            elif self.gate_store is not None and not self.background and sum(k[3] for k in key) >= 2 << 30:
+                # Keep the combined reservation unchanged, including on append.
+                borrowed = max(0, _viewport_bytes(samples) - AXIS_PROBE_BYTES)
+                self.columns.resize(min(2 << 30, memory // 16) - borrowed)
             if self.background and not prefetch_axes and self.gate_store is not None:
                 self.columns.resize(min(self.columns.budget, memory // 64))
         rules = tuple(plan.get("sample_gates", {}).get(s.id, plan["gates"]) for s in samples)
@@ -1059,6 +1103,8 @@ class Session:
         if command == "preview":
             if not draft or draft.get("parent") != focused:
                 raise AnalysisError("已切换父门，请重新绘制")
+            transforms = gate_rule(draft, project["scales"])["axis_transforms"]
+            self.prepare_display(project, {name: scale_name(rule) for name, rule in transforms.items()})
             # The same inclusion rules are used for previews, save and CLI export.
             regions = ["Q1", "Q2", "Q3", "Q4"] if draft["kind"] == "quadrant" else ["selection"]
             counts = []
@@ -1082,6 +1128,8 @@ class Session:
             if prior["pointToken"] in point_tokens:
                 self.views.move_to_end(view)
                 return dict(prior, samples=summaries())
+        self.prepare_display(project, {name: project["scales"].get(name, "linear")
+                                       for name in (project["x"], project["y"])})
         masks = self.masks[selected]
         record = masks.records[focused]
         count = record.count
@@ -1156,6 +1204,7 @@ class Session:
             self.views.move_to_end(view)
             while len(self.views) > 6:
                 self.views.popitem(last=False)
+        self.rendered = True
         return result
 
     def dispatch(self, message, *, progress=None):
@@ -1216,6 +1265,15 @@ class Session:
             else:
                 self.evaluate(project)
                 view = self
+            # A batch worker may inherit several GiB of decoded gate axes
+            # from summaries. Keep the active tube, compact preloads and
+            # transposed markers. Never trim a rendering session here.
+            if (self.background and not self.rendered and opts["kind"] in ("clusters", "statistics")
+                    and sum(key[3] for key in self.key) >= 2 << 30):
+                self.columns.trim_inactive()
+                for i, item in enumerate(self.prepared):
+                    if i != self.columns.active and isinstance(item.corrected, ColumnMatrix):
+                        item.corrected.trim_decoded(keep_markers=True)
             if "prototype" in message:
                 opts["prototype"] = message["prototype"]
             if opts["kind"] == "clusters" and message.get("options"):
@@ -1239,9 +1297,11 @@ class Session:
             # previous output inode retained by the incremental reader.
             (self.directory / "linked.f32").unlink(missing_ok=True)
             return reduction.link(self, project, message)
-        return self.execute(message["command"], project, message.get("draft"),
-                            point_tokens=message.get("pointTokens"), selected_only=message.get("selectedOnly") is True,
-                            progress=progress)
+        drawing = not self.background and self.rendered and message["command"] in ("render", "preview")
+        with rendering(self.large_workspace()) if drawing else nullcontext():
+            return self.execute(message["command"], project, message.get("draft"),
+                                point_tokens=message.get("pointTokens"), selected_only=message.get("selectedOnly") is True,
+                                progress=progress)
 
 
 def progress_reporter(serial, stream=None):

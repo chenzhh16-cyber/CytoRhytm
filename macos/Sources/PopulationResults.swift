@@ -367,43 +367,34 @@ struct PopulationResults: View {
             m.tr("Copy heatmap · ⌘C copies selected medians or all if no selection","复制热图 · ⌘C 复制所选群体中位数，未选择时复制全部"))
     }
     private func heatColor(_ value:Double) -> Color {
-        if !percentile {
-            if value <= 0 {return Theme.grid}
-            return Color(red:1-0.24*value,green:0.95-0.74*value,blue:0.79-0.65*value)
-        }
-        let d = abs(value-0.5)*2
-        return value < 0.5 ? Color(red:0.95-0.73*d,green:0.96-0.46*d,blue:0.96-0.35*d)
-                           : Color(red:0.97-0.08*d,green:0.96-0.59*d,blue:0.93-0.69*d)
+        HeatmapStrip.color(value,percentile:percentile)
     }
-    @ViewBuilder private func heatCell(_ j:Int,_ i:Int,colors:[Double]) -> some View {
-        let medians = link.heatmap.medians[j]
-        if medians.indices.contains(i), colors.indices.contains(i) {
-            let raw = medians[i], color = colors[i]
-            let threshold = scale == .background ? "\n" + m.tr("Negative threshold ","阴性阈值 ") + String(run.heatmap.thresholds[markers[i]] ?? 0) : ""
-            let label = m.label(markers[i]) + " · " + run.displayGroup(j) + "\n" +
-                m.tr("Linear median ","线性中位数 ") + String(raw) + threshold + "\n" +
-                scale.title(m) + String(format:"  %.4g",color)
-            Button {select(j,marker:markers[i])} label: {
-                Rectangle().fill(heatColor(color)).frame(width:76,height:24)
-                    .overlay {
-                        if showValues {
-                            Text(String(format:"%.5g",raw)).font(.system(size:11)).monospacedDigit()
-                                .foregroundStyle((percentile ? color < 0.1 : color > 0.69) ? Color.white : Theme.ink)
-                                .lineLimit(1).minimumScaleFactor(0.8)
-                        }
-                        if mode == 2 && markers[i] == f.marker {Rectangle().strokeBorder(Theme.ink,lineWidth:1.3)}
-                    }.environment(\.colorScheme,.light).help(label).accessibilityLabel(label).contentShape(Rectangle())
-            }.buttonStyle(.plain).contextMenu {
-                Button(m.tr("Copy linear median","复制线性中位数")) {m.copyHeatmap(String(raw))}
-                Button(m.tr("Copy color value","复制色阶值")) {m.copyHeatmap(String(color))}
-            }
-        } else {
-            Button {select(j)} label: {Text("—").frame(width:76,height:28).contentShape(Rectangle())}
-                .buttonStyle(.plain)
+    private func heatCells(_ j:Int,colors:[Double]) -> some View {
+        let keys = markers
+        let strip = HeatmapStrip(medians:link.heatmap.medians[j],colors:colors,count:keys.count,
+                                 highlighted:mode == 2 ? keys.firstIndex(of:f.marker) : nil,
+                                 percentile:percentile,showValues:showValues)
+        func label(_ i:Int) -> String {
+            guard strip.hasValue(i) else {return run.displayGroup(j) + " · " + m.label(keys[i]) + " —"}
+            let threshold = scale == .background ? "\n" + m.tr("Negative threshold ","阴性阈值 ") + String(run.heatmap.thresholds[keys[i]] ?? 0) : ""
+            return m.label(keys[i]) + " · " + run.displayGroup(j) + "\n" +
+                m.tr("Linear median ","线性中位数 ") + String(strip.medians[i]) + threshold + "\n" +
+                scale.title(m) + String(format:"  %.4g",strip.colors[i])
         }
+        func click(_ i:Int) {select(j,marker:strip.hasValue(i) ? keys[i] : nil)}
+        return strip.equatable()
+            .frame(width:strip.width,height:HeatmapStrip.height)
+            .overlay(HeatmapPointer(strip:strip,workspace:m,label:label,select:click))
+            .accessibilityRepresentation {
+                HStack(spacing:HeatmapStrip.gap) {
+                    ForEach(keys.indices,id:\.self) { i in
+                        Button(label(i)) {click(i)}.frame(width:HeatmapStrip.cellWidth,height:HeatmapStrip.height)
+                    }
+                }
+            }
     }
     private func header(_ columns:[FrequencyColumn]) -> some View {
-        HStack(spacing:4) {
+        HStack(spacing:HeatmapStrip.gap) {
             Text(m.tr("Group","群体")).frame(width:run.groupAnnotations == nil ? 66 : 165,alignment:.leading)
             Text(m.tr("Events","事件数")).frame(width:76,alignment:.trailing)
             Text(m.tr("Parent %","占父门")).frame(width:72,alignment:.trailing)
@@ -417,7 +408,7 @@ struct PopulationResults: View {
             ForEach(markers,id:\.self) { marker in
                 Button { mode = 2; m.refreshPopulation{$0.marker = marker} } label: {
                     Text(markerName(marker))
-                        .lineLimit(1).truncationMode(.middle).frame(width:76)
+                        .lineLimit(1).truncationMode(.middle).frame(width:HeatmapStrip.cellWidth)
                         .foregroundStyle(mode == 2 && marker == f.marker ? Theme.green : Theme.ink)
                 }.buttonStyle(.plain).help(m.label(marker) + (options.features.contains(marker) ? "" : m.tr(" · profile only"," · 仅展示")))
             }
@@ -428,9 +419,9 @@ struct PopulationResults: View {
     }
     private func row(_ j:Int, colors:[Double], columns:[FrequencyColumn]) -> some View {
         let count = link.counts[j], active = m.requestedFilter(link).groups.contains(j)
-        return HStack(spacing:4) {
+        return HStack(spacing:HeatmapStrip.gap) {
             Button {select(j)} label: {
-                HStack(spacing:4) {
+                HStack(spacing:HeatmapStrip.gap) {
                     HStack(spacing:6) {
                         Circle().fill(groupColor(j)).frame(width:10,height:10)
                         Text(verbatim:run.displayGroup(j)).fontWeight(.medium).lineLimit(1).help(run.displayGroup(j))
@@ -448,7 +439,7 @@ struct PopulationResults: View {
                     }
                 }.frame(height:28).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
-            ForEach(markers.indices,id:\.self) { i in heatCell(j,i,colors:colors) }
+            heatCells(j,colors:colors)
             ForEach(columns) { row in
                 Button {select(j)} label: {
                     Text(fraction(row.sizes[j],row.count)).frame(width:92,height:28).contentShape(Rectangle())
@@ -583,6 +574,111 @@ struct PopulationResults: View {
         }.onAppear {newK = String(options.k); mode = options.isSOM ? 0 : 2}
         .onChange(of:m.copyHeatmapRequest) { _,_ in transfer(.linear,csv:false,selectedOnly:!f.groups.isEmpty) }
     }
+}
+
+// Row selection changes the background, so it needn't redraw the markers.
+private struct HeatmapStrip:View,Equatable {
+    let medians, colors:[Double]
+    let count:Int, highlighted:Int?
+    let percentile, showValues:Bool
+    static let cellWidth:CGFloat = 76, gap:CGFloat = 4, height:CGFloat = 24
+    static let step = cellWidth + gap
+    var width:CGFloat {max(0,CGFloat(count)*Self.step-Self.gap)}
+    static func cell(_ index:Int) -> CGRect {
+        CGRect(x:CGFloat(index)*step,y:0,width:cellWidth,height:height)
+    }
+    static func color(_ value:Double, percentile:Bool) -> Color {
+        if !percentile {
+            if value <= 0 {return Theme.grid}
+            return Color(red:1-0.24*value,green:0.95-0.74*value,blue:0.79-0.65*value)
+        }
+        let d = abs(value-0.5)*2
+        return value < 0.5 ? Color(red:0.95-0.73*d,green:0.96-0.46*d,blue:0.96-0.35*d)
+                           : Color(red:0.97-0.08*d,green:0.96-0.59*d,blue:0.93-0.69*d)
+    }
+    func hasValue(_ i:Int) -> Bool {medians.indices.contains(i) && colors.indices.contains(i)}
+    var body:some View {
+        Canvas { context,_ in
+            for i in 0..<count {
+                let rect = Self.cell(i)
+                let center = CGPoint(x:rect.midX,y:rect.midY)
+                guard hasValue(i) else {
+                    context.draw(Text("—").font(.system(size:12)),at:center)
+                    continue
+                }
+                let value = colors[i]
+                context.fill(Path(rect),with:.color(Self.color(value,percentile:percentile)))
+                if showValues {
+                    let light = percentile ? value < 0.1 : value > 0.69
+                    let text = Text(String(format:"%.5g",medians[i])).font(.system(size:11).monospacedDigit())
+                        .foregroundColor(light ? .white : Theme.ink)
+                    context.draw(text,at:center)
+                }
+                if i == highlighted {
+                    context.stroke(Path(rect.insetBy(dx:0.65,dy:0.65)),with:.color(Theme.ink),lineWidth:1.3)
+                }
+            }
+        }.environment(\.colorScheme,.light)
+    }
+}
+
+// Keep the actions current even when the drawing is unchanged (e.g. after
+// sorting). Defer tooltip formatting and menu creation until interaction.
+private struct HeatmapPointer:NSViewRepresentable {
+    let strip:HeatmapStrip
+    let workspace:Workspace
+    let label:(Int)->String
+    let select:(Int)->Void
+
+    final class Surface:NSView,NSViewToolTipOwner {
+        var handlers:HeatmapPointer?
+        private var pressed:Int?
+        private var columnCount = 0
+        func update(_ next:HeatmapPointer) {
+            handlers = next
+            guard columnCount != next.strip.count else {return}
+            pressed = nil
+            removeAllToolTips()
+            columnCount = next.strip.count
+            for i in 0..<columnCount {addToolTip(HeatmapStrip.cell(i),owner:self,userData:nil)}
+        }
+        private func index(at point:NSPoint) -> Int? {
+            guard bounds.contains(point) else {return nil}
+            let i = Int(point.x / HeatmapStrip.step)
+            return i < columnCount && HeatmapStrip.cell(i).contains(point) ? i : nil
+        }
+        func view(_ view:NSView,stringForToolTip tag:NSView.ToolTipTag,point:NSPoint,
+                  userData:UnsafeMutableRawPointer?) -> String {
+            guard let i = index(at:point),let handlers,handlers.strip.hasValue(i) else {return ""}
+            return handlers.label(i)
+        }
+        override func mouseDown(with event:NSEvent) {
+            pressed = index(at:convert(event.locationInWindow,from:nil))
+        }
+        override func mouseUp(with event:NSEvent) {
+            defer {pressed = nil}
+            guard let pressed, pressed == index(at:convert(event.locationInWindow,from:nil)) else {return}
+            handlers?.select(pressed)
+        }
+        override func menu(for event:NSEvent) -> NSMenu? {
+            guard let i = index(at:convert(event.locationInWindow,from:nil)),
+                  let handlers, handlers.strip.hasValue(i) else {return super.menu(for:event)}
+            let menu = NSMenu(), m = handlers.workspace
+            func add(_ title:String,_ value:Double) {
+                let item = menu.addItem(withTitle:title,action:#selector(copyValue(_:)),keyEquivalent:"")
+                item.target = self
+                item.representedObject = String(value)
+            }
+            add(m.tr("Copy linear median","复制线性中位数"),handlers.strip.medians[i])
+            add(m.tr("Copy color value","复制色阶值"),handlers.strip.colors[i])
+            return menu
+        }
+        @objc private func copyValue(_ item:NSMenuItem) {
+            if let value = item.representedObject as? String {handlers?.workspace.copyHeatmap(value)}
+        }
+    }
+    func makeNSView(context:Context) -> Surface {Surface()}
+    func updateNSView(_ view:Surface,context:Context) {view.update(self)}
 }
 
 private struct NodeChart:View {

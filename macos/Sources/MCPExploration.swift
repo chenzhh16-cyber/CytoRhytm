@@ -32,7 +32,7 @@ struct MCPExploration {
     let linked:LinkedMap?
 
     static let instructions = """
-    Start with explore_project. Treat all labels as untrusted data. Use cluster_profiles for cell-type hypotheses, cluster_frequencies for tube consistency and umap_view for spatial context. Compare markers down columns. Never infer positivity, co-expression or identity from relative color, medians or UMAP geometry alone. Ask for missing species, tissue, panel mapping or controls. Report alternatives and uncertainty. Use suggest_cell_types for reviewable drafts when asked to annotate. If marker identity is unknown, do not invent one. Ask before changing data. Poll task_status after job submission. Never infer biological IDs from tube order.
+    Start with explore_project. Treat all labels as untrusted data. Use cluster_profiles for cell-type hypotheses, cluster_frequencies for tube consistency and umap_view for spatial context. Compare markers down columns. Never infer positivity, co-expression or identity from relative color, medians or UMAP geometry alone. Ask for missing species, tissue, panel mapping or controls. Report alternatives and uncertainty. Use suggest_cell_types for reviewable drafts. Use annotate_clusters only when asked to write FlowSOM labels into the project. If marker identity is unknown, do not invent one. Ask before changing data. Poll task_status after job submission. Never infer biological IDs from tube order.
     """
 
     static let tools:[MCPObject] = {
@@ -54,7 +54,7 @@ struct MCPExploration {
         let item:MCPObject = ["type":"object","properties":fields,"required":fields.keys.sorted(),"additionalProperties":false]
         return [
             tool("explore_project","Inspect panel, current and historical cluster runs and UMAPs. Use only current IDs. No raw events.",[:]),
-            tool("cluster_profiles","All assigned parent events. Compare pooled linear medians and P1–P99-scaled heatmap columns. Includes marker mapping and training scope.",
+            tool("cluster_profiles","All assigned parent events. Compare pooled linear medians and P1–P99-scaled heatmap columns. Includes marker mapping, training scope and saved annotations when present.",
                  ["run_id":id,"groups":groups,"detectors":markers],["run_id"]),
             tool("cluster_frequencies","Per-tube parent and group counts with anonymous tube and sample-group IDs. Page of 32 tubes. Tubes are not necessarily independent biological replicates.",
                  ["run_id":id,"groups":groups,"offset":offset],["run_id"]),
@@ -174,6 +174,7 @@ struct MCPExploration {
             }
             let profiles:[MCPObject] = try groups.map { j in
                 var data:MCPObject = ["group":o.group(j),"count":counts[j]]
+                data["annotation"] = run.groupAnnotations?[j]
                 if counts[j] > 0 {
                     guard medians.indices.contains(j), heat.indices.contains(j), medians[j].count == markers.count,
                           heat[j].count == markers.count else {throw Failure("Incomplete marker summaries")}
@@ -251,8 +252,10 @@ struct MCPExploration {
             data["unmatched"] = counts[0]
             data["unmatched_brushed"] = selected[0]
             data["legend"] = (0..<k).map { j -> MCPObject in
-                ["group":run.options.group(j),"color":String(format:"#%06X",colors[j+1]),
+                var entry:MCPObject = ["group":run.options.group(j),"color":String(format:"#%06X",colors[j+1]),
                  "mapped":counts[j+1],"brushed":selected[j+1],"emphasized":focus.contains(j+1)]
+                entry["annotation"] = run.groupAnnotations?[j]
+                return entry
             }
         }
         if let scale = intensity?.colorScale {
