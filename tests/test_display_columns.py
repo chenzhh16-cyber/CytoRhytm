@@ -5,7 +5,7 @@ import gc
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 import numpy as np
@@ -17,13 +17,16 @@ from engine.display_columns import DisplayColumns
 from examples.make_samples import create
 
 
-class DisplayTests(TestCase):
+class ViewportTests(TestCase):
     def test_viewport_budget_preserves_small_panels_and_low_memory(self):
         self.assertEqual(desktop._viewport_budget((2 << 30) - 1, 16 << 30), 64 << 20)
         self.assertEqual(desktop._viewport_budget(10 << 30, 8 << 30), 64 << 20)
         self.assertEqual(desktop._viewport_budget(10 << 30, 16 << 30), 384 << 20)
         self.assertEqual(desktop._viewport_budget(10 << 30, 64 << 30), 384 << 20)
 
+
+@skipUnless(hasattr(os, "pread"), "Display snapshot cache requires POSIX pread")
+class DisplayTests(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         create(self.root / "input")
@@ -170,7 +173,19 @@ class DisplayTests(TestCase):
         gc.collect()
         self.assertFalse(folder.exists())
 
-    def test_session_first_plot_point_tokens_trim_and_new_worker(self):
+    def test_low_memory_first_tube_has_a_private_snapshot(self):
+        doc = dict(schema=3, paths=self.paths, fingerprints=[], selected=0, mode="unmixed",
+                   gates=[], focus="All", scales={}, x="FSC-A", y="SSC-A")
+        session = Session(self.root, gate_store=self.root)
+        with patch.object(desktop, "ram", return_value=8 << 30):
+            first = session.execute("render", doc)
+            self.assertIsNone(session.display_store)
+            doc.update(fingerprints=[s["sha"] for s in first["samples"]], x="FITC-A", y="PE-A")
+            session.execute("render", doc)
+            self.assertEqual(len(session.display_store.files), 2)
+
+    @patch.object(desktop, "ram", return_value=16 << 30)
+    def test_session_first_plot_point_tokens_trim_and_new_worker(self, _ram):
         doc = dict(schema=3, paths=self.paths, fingerprints=[], selected=0, mode="unmixed",
                    gates=[], focus="All", scales={}, x="FSC-A", y="SSC-A")
         session = Session(self.root, gate_store=self.root)

@@ -1959,6 +1959,11 @@ extension DesktopDelegate {
         try await click(51,y+58,modifiers:.shift)
         guard m.population?.filter.groups == [0,1,2] else {throw Failure("Shift click \(String(describing:m.population?.filter.groups))")}
         try capture("heatmap-selected",in:dir)
+        // An inactive AppKit window may consume the first mouse-down to activate.
+        NSApp.activate(ignoringOtherApps:true)
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(nanoseconds:250_000_000)
+        guard NSApp.isActive,window.isKeyWindow else {throw Failure("Heatmap window lost focus")}
         try await click(markerX,y+29,modifiers:.shift)
         guard m.population?.filter.groups == [0,1], m.population?.filter.marker == run.options.features[1]
         else {throw Failure("Shift heatmap click \(String(describing:m.population?.filter))")}
